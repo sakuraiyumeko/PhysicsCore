@@ -1,6 +1,8 @@
 #ifndef PCORE_WORLD_H
 #define PCORE_WORLD_H
+
 #include "pcore_types.h"
+
 typedef struct PCoreWorld
 {
     PCoreMaterial materials[PCORE_MAX_MATERIALS];
@@ -18,25 +20,32 @@ typedef struct PCoreWorld
     double gravity;
     double medium_density;
 } PCoreWorld;
+
 void pcore_init_tables(PCoreWorld *w);
 void pcore_register_material(PCoreWorld *w, int id, PCoreMaterial mat);
 void pcore_set_pair(PCoreWorld *w, int id_a, int id_b, double e, double mu);
+
 void pcore_world_init(PCoreWorld *w, double gravity, double medium_density);
 int pcore_world_add_sphere(PCoreWorld *w, Vec3 pos, double radius, double mass, int mat_id);
 int pcore_world_add_capsule(PCoreWorld *w, Vec3 pos, double radius, double half_height, double mass, int mat_id);
 int pcore_world_add_box(PCoreWorld *w, Vec3 pos, Vec3 half_extents, double mass, int mat_id);
 int pcore_world_add_plane(PCoreWorld *w, Vec3 point, Vec3 normal, int mat_id);
+
 int pcore_world_add_ball_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anchor_a, Vec3 anchor_b);
 int pcore_world_add_distance_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anchor_a, Vec3 anchor_b, double rest_length);
 int pcore_world_add_hinge_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anchor_a, Vec3 anchor_b, Vec3 axis_a, Vec3 axis_b);
-void pcore_world_set_joint_limit(PCoreWorld *w, int joint_id, bool enable, double lower_limit, double upper_limit);
-void pcore_world_set_joint_motor(PCoreWorld *w, int joint_id, bool enable, double motor_speed, double max_motor_force);int pcore_world_add_slider_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anchor_a, Vec3 anchor_b, Vec3 axis_a, Vec3 axis_b, double rest_offset);
+int pcore_world_add_slider_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anchor_a, Vec3 anchor_b, Vec3 axis_a, Vec3 axis_b, double rest_offset);
 void pcore_world_set_joint_softness(PCoreWorld *w, int joint_id, double frequency_hz, double damping, bool tension_only);
+void pcore_world_set_joint_limit(PCoreWorld *w, int joint_id, bool enable, double lower_limit, double upper_limit);
+void pcore_world_set_joint_motor(PCoreWorld *w, int joint_id, bool enable, double motor_speed, double max_motor_force);
+
 void pcore_world_set_mass(PCoreWorld *w, int body_id, double mass);
 void pcore_world_set_collision_filter(PCoreWorld *w, int body_id, uint32_t category_bits, uint32_t mask_bits);
+bool pcore_world_get_body_aabb(const PCoreWorld *w, int body_id, PCoreAABB *out_aabb);
 void pcore_world_apply_impulse(PCoreWorld *w, int body_id, Vec3 impulse, Vec3 contact_r);
 void pcore_world_apply_force(PCoreWorld *w, int body_id, Vec3 force, Vec3 contact_r);
 void pcore_world_apply_torque(PCoreWorld *w, int body_id, Vec3 torque);
 void pcore_world_clear_forces(PCoreWorld *w);
 void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations);
+
 #endif

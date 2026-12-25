@@ -18,6 +18,44 @@ static inline double v3_dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z
 static inline double v3_len_sq(Vec3 a) { return v3_dot(a, a); }
 static inline double v3_len(Vec3 a) { return sqrt(v3_len_sq(a)); }
 
+static bool ray_intersect_aabb_fast(Vec3 orig, Vec3 dir, double max_dist, const PCoreAABB *box)
+{
+    double o[3] = {orig.x, orig.y, orig.z};
+    double d[3] = {dir.x, dir.y, dir.z};
+    double bmin[3] = {box->min.x, box->min.y, box->min.z};
+    double bmax[3] = {box->max.x, box->max.y, box->max.z};
+
+    double t_min = 0.0;
+    double t_max = max_dist;
+    for (int i = 0; i < 3; ++i)
+    {
+        if (fabs(d[i]) <= 1e-12)
+        {
+            if (o[i] < bmin[i] || o[i] > bmax[i])
+                return false;
+        }
+        else
+        {
+            double inv_d = 1.0 / d[i];
+            double t1 = (bmin[i] - o[i]) * inv_d;
+            double t2 = (bmax[i] - o[i]) * inv_d;
+            if (t1 > t2)
+            {
+                double tmp = t1;
+                t1 = t2;
+                t2 = tmp;
+            }
+            if (t1 > t_min)
+                t_min = t1;
+            if (t2 < t_max)
+                t_max = t2;
+            if (t_min > t_max)
+                return false;
+        }
+    }
+    return true;
+}
+
 static bool ray_intersect_plane(Vec3 orig, Vec3 dir, double max_dist, const PCorePlane *pl,
                                 double *out_t, Vec3 *out_n)
 {
@@ -251,6 +289,10 @@ bool pcore_world_raycast(const PCoreWorld *w, Vec3 origin, Vec3 dir, double max_
         if (!b->active || (b->category_bits & layer_mask) == 0)
             continue;
 
+        // 宽相世界 AABB 快速剔除
+        if (!ray_intersect_aabb_fast(origin, ndir, best_t, &b->aabb))
+            continue;
+
         double t;
         Vec3 n;
         bool hit_b = false;
@@ -292,9 +334,11 @@ int pcore_world_overlap_sphere(const PCoreWorld *w, Vec3 center, double radius,
     if (!w || radius < 0.0 || !out_body_ids || max_results <= 0)
         return 0;
 
+    PCoreAABB query_box = {
+        {center.x - radius, center.y - radius, center.z - radius},
+        {center.x + radius, center.y + radius, center.z + radius}};
     int count = 0;
     double r_sq = radius * radius;
-
     for (int i = 0; i < w->body_count; ++i)
     {
         if (count >= max_results)
@@ -302,7 +346,11 @@ int pcore_world_overlap_sphere(const PCoreWorld *w, Vec3 center, double radius,
         const PCoreBody *b = &w->bodies[i];
         if (!b->active || (b->category_bits & layer_mask) == 0)
             continue;
-
+        // 宽相 AABB 预过滤
+        if (b->aabb.max.x < query_box.min.x || b->aabb.min.x > query_box.max.x ||
+            b->aabb.max.y < query_box.min.y || b->aabb.min.y > query_box.max.y ||
+            b->aabb.max.z < query_box.min.z || b->aabb.min.z > query_box.max.z)
+            continue;
         if (b->shape == PCORE_SHAPE_SPHERE)
         {
             double r_sum = radius + b->radius;
@@ -352,6 +400,28 @@ int pcore_world_overlap_sphere(const PCoreWorld *w, Vec3 center, double radius,
             {
                 out_body_ids[count++] = i;
             }
+        }
+    }
+    return count;
+}
+int pcore_world_overlap_aabb(const PCoreWorld *w, PCoreAABB box,
+                             uint32_t layer_mask, int *out_body_ids, int max_results)
+{
+    if (!w || !out_body_ids || max_results <= 0)
+        return 0;
+    int count = 0;
+    for (int i = 0; i < w->body_count; ++i)
+    {
+        if (count >= max_results)
+            break;
+        const PCoreBody *b = &w->bodies[i];
+        if (!b->active || (b->category_bits & layer_mask) == 0)
+            continue;
+        if (b->aabb.min.x <= box.max.x && b->aabb.max.x >= box.min.x &&
+            b->aabb.min.y <= box.max.y && b->aabb.max.y >= box.min.y &&
+            b->aabb.min.z <= box.max.z && b->aabb.max.z >= box.min.z)
+        {
+            out_body_ids[count++] = i;
         }
     }
     return count;

@@ -2,10 +2,12 @@
 #include "pcore_query.h"
 #include "pcore_world.h"
 #include <stdlib.h>
+
 static inline Vec3 to_v3(PCoreVec3 v) { return (Vec3){v.x, v.y, v.z}; }
+
 PCORE_API PCoreWorld *pcore_sdk_create_world(double gravity, double medium_density)
 {
-    PCoreWorld *w = (PCoreWorld *)calloc(1, sizeof(PCoreWorld));
+    PCoreWorld *w = (PCoreWorld *)malloc(sizeof(PCoreWorld));
     if (w)
     {
         pcore_init_tables(w);
@@ -13,10 +15,17 @@ PCORE_API PCoreWorld *pcore_sdk_create_world(double gravity, double medium_densi
     }
     return w;
 }
+
+PCORE_API void pcore_sdk_world_init(PCoreWorld *w, double gravity, double medium_density)
+{
+    pcore_world_init(w, gravity, medium_density);
+}
+
 PCORE_API void pcore_sdk_destroy_world(PCoreWorld *w)
 {
     free(w);
 }
+
 PCORE_API void pcore_sdk_step(PCoreWorld *w, double dt, int sub_steps, int solver_iterations)
 {
     if (!w || dt <= 0.0)
@@ -29,23 +38,29 @@ PCORE_API void pcore_sdk_step(PCoreWorld *w, double dt, int sub_steps, int solve
         pcore_world_step(w, sub_dt, solver_iterations);
     }
 }
+
 PCORE_API void pcore_sdk_init_tables(PCoreWorld *w)
 {
     pcore_init_tables(w);
 }
+
 PCORE_API void pcore_sdk_register_material(PCoreWorld *w, int id, double e, double mu, double cd1, double cd2, double rot_drag)
 {
     pcore_register_material(w, id, (PCoreMaterial){e, mu, cd1, cd2, rot_drag});
 }
+
 PCORE_API void pcore_sdk_set_pair(PCoreWorld *w, int id_a, int id_b, double e, double mu)
 {
     pcore_set_pair(w, id_a, id_b, e, mu);
 }
+
 PCORE_API int pcore_sdk_add_sphere(PCoreWorld *w, PCoreVec3 pos, double radius, double mass, int mat_id)
 {
     return pcore_world_add_sphere(w, to_v3(pos), radius, mass, mat_id);
 }
-PCORE_API int pcore_sdk_add_capsule(PCoreWorld* w, PCoreVec3 pos, double radius, double half_height, double mass, int mat_id) {
+
+PCORE_API int pcore_sdk_add_capsule(PCoreWorld *w, PCoreVec3 pos, double radius, double half_height, double mass, int mat_id)
+{
     return pcore_world_add_capsule(w, to_v3(pos), radius, half_height, mass, mat_id);
 }
 
@@ -53,34 +68,42 @@ PCORE_API int pcore_sdk_add_box(PCoreWorld *w, PCoreVec3 pos, PCoreVec3 half_ext
 {
     return pcore_world_add_box(w, to_v3(pos), to_v3(half_extents), mass, mat_id);
 }
+
 PCORE_API int pcore_sdk_add_plane(PCoreWorld *w, PCoreVec3 point, PCoreVec3 normal, int mat_id)
 {
     return pcore_world_add_plane(w, to_v3(point), to_v3(normal), mat_id);
 }
+
 PCORE_API void pcore_sdk_set_collision_filter(PCoreWorld *w, int body_id, uint32_t category_bits, uint32_t mask_bits)
 {
     pcore_world_set_collision_filter(w, body_id, category_bits, mask_bits);
 }
+
 PCORE_API int pcore_sdk_add_ball_joint(PCoreWorld *w, int body_a, int body_b, PCoreVec3 anchor_a, PCoreVec3 anchor_b)
 {
     return pcore_world_add_ball_joint(w, body_a, body_b, to_v3(anchor_a), to_v3(anchor_b));
 }
+
 PCORE_API int pcore_sdk_add_distance_joint(PCoreWorld *w, int body_a, int body_b, PCoreVec3 anchor_a, PCoreVec3 anchor_b, double rest_len)
 {
     return pcore_world_add_distance_joint(w, body_a, body_b, to_v3(anchor_a), to_v3(anchor_b), rest_len);
 }
+
 PCORE_API int pcore_sdk_add_hinge_joint(PCoreWorld *w, int body_a, int body_b, PCoreVec3 anchor_a, PCoreVec3 anchor_b, PCoreVec3 axis_a, PCoreVec3 axis_b)
 {
     return pcore_world_add_hinge_joint(w, body_a, body_b, to_v3(anchor_a), to_v3(anchor_b), to_v3(axis_a), to_v3(axis_b));
 }
+
 PCORE_API int pcore_sdk_add_slider_joint(PCoreWorld *w, int body_a, int body_b, PCoreVec3 anchor_a, PCoreVec3 anchor_b, PCoreVec3 axis_a, PCoreVec3 axis_b, double rest_offset)
 {
     return pcore_world_add_slider_joint(w, body_a, body_b, to_v3(anchor_a), to_v3(anchor_b), to_v3(axis_a), to_v3(axis_b), rest_offset);
 }
+
 PCORE_API void pcore_sdk_set_joint_softness(PCoreWorld *w, int joint_id, double freq_hz, double damping, bool tension_only)
 {
     pcore_world_set_joint_softness(w, joint_id, freq_hz, damping, tension_only);
 }
+
 PCORE_API void pcore_sdk_set_joint_limit(PCoreWorld *w, int joint_id, bool enable, double lower_limit, double upper_limit)
 {
     pcore_world_set_joint_limit(w, joint_id, enable, lower_limit, upper_limit);
@@ -95,34 +118,41 @@ PCORE_API void pcore_sdk_apply_impulse(PCoreWorld *w, int body_id, PCoreVec3 imp
 {
     pcore_world_apply_impulse(w, body_id, to_v3(impulse), to_v3(local_offset));
 }
+
 PCORE_API void pcore_sdk_apply_force(PCoreWorld *w, int body_id, PCoreVec3 force, PCoreVec3 local_offset)
 {
     pcore_world_apply_force(w, body_id, to_v3(force), to_v3(local_offset));
 }
+
 PCORE_API void pcore_sdk_apply_torque(PCoreWorld *w, int body_id, PCoreVec3 torque)
 {
     pcore_world_apply_torque(w, body_id, to_v3(torque));
 }
+
 PCORE_API void pcore_sdk_set_momentum(PCoreWorld *w, int body_id, PCoreVec3 mom)
 {
     if (!w || body_id < 0 || body_id >= w->body_count)
         return;
     w->bodies[body_id].mom = to_v3(mom);
 }
+
 PCORE_API void pcore_sdk_set_mass(PCoreWorld *w, int body_id, double mass)
 {
     pcore_world_set_mass(w, body_id, mass);
 }
+
 PCORE_API double pcore_sdk_get_mass(const PCoreWorld *w, int body_id)
 {
     if (!w || body_id < 0 || body_id >= w->body_count)
         return 0.0;
     return w->bodies[body_id].mass;
 }
+
 PCORE_API int pcore_sdk_get_body_count(const PCoreWorld *w)
 {
     return w ? w->body_count : 0;
 }
+
 PCORE_API bool pcore_sdk_get_transform(const PCoreWorld *w, int body_id, PCoreVec3 *out_pos, PCoreQuat *out_rot)
 {
     if (!w || body_id < 0 || body_id >= w->body_count)
@@ -134,10 +164,47 @@ PCORE_API bool pcore_sdk_get_transform(const PCoreWorld *w, int body_id, PCoreVe
         *out_rot = (PCoreQuat){b->rot.w, b->rot.x, b->rot.y, b->rot.z};
     return true;
 }
+
+PCORE_API bool pcore_sdk_get_body_render_data(const PCoreWorld *w, int body_id, int *out_shape, PCoreVec3 *out_pos, PCoreQuat *out_rot, PCoreVec3 *out_half_ext)
+{
+    if (!w || body_id < 0 || body_id >= w->body_count)
+        return false;
+    const PCoreBody *b = &w->bodies[body_id];
+    if (out_shape)
+        *out_shape = (int)b->shape;
+    if (out_pos)
+        *out_pos = (PCoreVec3){b->pos.x, b->pos.y, b->pos.z};
+    if (out_rot)
+        *out_rot = (PCoreQuat){b->rot.w, b->rot.x, b->rot.y, b->rot.z};
+    if (out_half_ext)
+    {
+        if (b->shape == PCORE_SHAPE_SPHERE)
+            *out_half_ext = (PCoreVec3){b->radius, b->radius, b->radius};
+        else if (b->shape == PCORE_SHAPE_CAPSULE)
+            *out_half_ext = (PCoreVec3){b->radius, b->half_extents.y, b->radius};
+        else
+            *out_half_ext = (PCoreVec3){b->half_extents.x, b->half_extents.y, b->half_extents.z};
+    }
+    return true;
+}
+
+PCORE_API bool pcore_sdk_get_body_aabb(const PCoreWorld *w, int body_id, PCoreAABBInfo *out_aabb)
+{
+    if (!w || !out_aabb)
+        return false;
+    PCoreAABB box;
+    if (!pcore_world_get_body_aabb(w, body_id, &box))
+        return false;
+    out_aabb->min = (PCoreVec3){box.min.x, box.min.y, box.min.z};
+    out_aabb->max = (PCoreVec3){box.max.x, box.max.y, box.max.z};
+    return true;
+}
+
 PCORE_API int pcore_sdk_get_contact_count(const PCoreWorld *w)
 {
     return w ? w->manifold_count : 0;
 }
+
 PCORE_API bool pcore_sdk_get_contact(const PCoreWorld *w, int index, PCoreContactInfo *out_info)
 {
     if (!w || !out_info || index < 0 || index >= w->manifold_count)
@@ -170,6 +237,7 @@ PCORE_API bool pcore_sdk_get_contact(const PCoreWorld *w, int index, PCoreContac
     out_info->normal_impulse = sum_jn;
     return true;
 }
+
 PCORE_API bool pcore_sdk_raycast(const PCoreWorld *w, PCoreVec3 origin, PCoreVec3 dir, double max_dist, uint32_t layer_mask, PCoreRayHitInfo *out_hit)
 {
     if (!w || !out_hit)
@@ -192,4 +260,10 @@ PCORE_API bool pcore_sdk_raycast(const PCoreWorld *w, PCoreVec3 origin, PCoreVec
 PCORE_API int pcore_sdk_overlap_sphere(const PCoreWorld *w, PCoreVec3 center, double radius, uint32_t layer_mask, int *out_body_ids, int max_results)
 {
     return pcore_world_overlap_sphere(w, to_v3(center), radius, layer_mask, out_body_ids, max_results);
+}
+
+PCORE_API int pcore_sdk_overlap_aabb(const PCoreWorld *w, PCoreAABBInfo box, uint32_t layer_mask, int *out_body_ids, int max_results)
+{
+    PCoreAABB b = {to_v3(box.min), to_v3(box.max)};
+    return pcore_world_overlap_aabb(w, b, layer_mask, out_body_ids, max_results);
 }

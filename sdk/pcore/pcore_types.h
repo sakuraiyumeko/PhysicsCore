@@ -6,9 +6,9 @@
 
 #define PCORE_MAX_MATERIALS 32
 #define PCORE_PAIR_TABLE_SIZE ((PCORE_MAX_MATERIALS * (PCORE_MAX_MATERIALS + 1)) / 2)
-#define PCORE_MAX_BODIES 256
+#define PCORE_MAX_BODIES 1024
 #define PCORE_MAX_PLANES 32
-#define PCORE_MAX_JOINTS 128
+#define PCORE_MAX_JOINTS 256
 #define PCORE_MAX_MANIFOLD_POINTS 4
 
 typedef struct
@@ -21,13 +21,18 @@ typedef struct
     double w, x, y, z;
 } Quat;
 
+typedef struct
+{
+    Vec3 min;
+    Vec3 max;
+} PCoreAABB;
+
 typedef enum
 {
     PCORE_SHAPE_SPHERE = 0,
     PCORE_SHAPE_BOX = 1,
     PCORE_SHAPE_CAPSULE = 2
 } PCoreShape;
-
 
 typedef struct
 {
@@ -63,6 +68,7 @@ typedef struct
     double radius;
     Vec3 half_extents;
     Vec3 inv_inertia_b;
+    PCoreAABB aabb;
 } PCoreBody;
 
 typedef struct
@@ -93,14 +99,13 @@ typedef struct
     double damping;
     bool tension_only;
 
-    // 电机与限位通用纯力学参数（适用于 HINGE 角度/角力矩 和 SLIDER 位移/推力）
     bool enable_limit;
     double lower_limit;
     double upper_limit;
 
     bool enable_motor;
     double motor_speed;
-    double max_motor_force; // HINGE 下为最大力矩(N*m)，SLIDER 下为最大推力(N)
+    double max_motor_force;
 
     union
     {
@@ -117,7 +122,7 @@ typedef struct
         {
             Vec3 local_axis_a;
             Vec3 local_axis_b;
-            Vec3 local_ref_a; // 初始参考垂直向量（用于精确测量有符号转角）
+            Vec3 local_ref_a;
             Vec3 local_ref_b;
             double acc_j[3];
             double acc_ang_j[2];

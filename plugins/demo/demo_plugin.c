@@ -19,12 +19,13 @@ typedef struct
 
 static BaseHost *g_host = NULL;
 static void *g_world = NULL;
-static int g_scene_mode = 0;
+static int g_scene_mode = 8;
 
 static bool k_was_down[10] = {false};
 static bool g_space_was_down = false;
 static bool g_r_was_down = false;
 static bool g_t_was_down = false;
+static bool g_p_was_down = false;
 
 static DemoMatMeta g_mat_meta[DEMO_MAX_MATS];
 static int g_mat_meta_count = 0;
@@ -34,6 +35,10 @@ static double g_rocket_fuel = 0.0;
 
 static int g_wheel_motors[4] = {-1, -1, -1, -1};
 static int g_lift_slider = -1;
+
+static LARGE_INTEGER g_perf_freq;
+static double g_perf_accum_ms = 0.0;
+static int g_perf_frames = 0;
 
 static char *trim_line(char *s)
 {
@@ -198,8 +203,8 @@ static void trigger_radial_blast(PCoreService *pc)
         }
     }
 
-    double max_radius = 22.0;
-    double base_impulse = 16000.0;
+    double max_radius = 28.0;
+    double base_impulse = 22000.0;
     int count = pc->world_get_body_count(g_world);
 
     for (int i = 0; i < count; ++i)
@@ -246,6 +251,9 @@ static void build_scene(void)
     for (int i = 0; i < 4; ++i)
         g_wheel_motors[i] = -1;
 
+    g_perf_accum_ms = 0.0;
+    g_perf_frames = 0;
+
     load_config(pc);
 
     int mat_oak = find_mat_id("oak_wood");
@@ -261,7 +269,6 @@ static void build_scene(void)
         pc->world_init(g_world, 9.8, 0.15);
         pc->world_add_plane(g_world, (BaseVec3){0.0, 0.0, 0.0}, (BaseVec3){0.0, 1.0, 0.0}, mat_concrete);
 
-        // 底盘半宽 hz = 0.65，轮子挂在 z = ±1.15 外侧（与球半径 0.45 完全分离，视觉零穿模）
         BaseVec3 car_pos = {-6.0, 1.15, 0.0};
         int chassis = pc->world_add_box(g_world, car_pos, (BaseVec3){1.4, 0.20, 0.65}, 35.0, mat_steel);
         g_host->tracked_body_id = chassis;
@@ -281,7 +288,6 @@ static void build_scene(void)
             g_wheel_motors[i] = hj;
         }
 
-        // 车顶液压升降推杆（Slider Motor + Limit，放置在车身正上方 y + 0.56 避免视觉交叠）
         BaseVec3 mast_pos = {car_pos.x + 0.6, car_pos.y + 0.56, car_pos.z};
         int lifter = pc->world_add_box(g_world, mast_pos, (BaseVec3){0.25, 0.35, 0.55}, 5.0, mat_oak);
         BaseVec3 y_axis = {0.0, 1.0, 0.0};
@@ -298,20 +304,18 @@ static void build_scene(void)
             {
                 double cx = 3.0 + row * 1.1;
                 double cz = col * 0.95;
+
                 spawn_capsule_by_mat(pc, (BaseVec3){cx, 1.15, cz}, 0.28, 0.55, mat_oak, false);
             }
         }
         spawn_capsule_by_mat(pc, (BaseVec3){0.5, 2.8, -1.8}, 0.32, 0.65, mat_rubber, false);
         spawn_capsule_by_mat(pc, (BaseVec3){0.5, 4.2, -1.6}, 0.32, 0.65, mat_pine, false);
-
         int gate = pc->world_add_box(g_world, (BaseVec3){7.5, 1.4, 0.0}, (BaseVec3){0.12, 1.1, 1.2}, 15.0, mat_steel);
         int gate_hinge = pc->world_add_hinge_joint(g_world, gate, -1,
                                                    (BaseVec3){0.0, 0.0, -1.2},
                                                    (BaseVec3){7.5, 1.4, -1.2},
                                                    y_axis, y_axis);
         pc->world_set_joint_limit(g_world, gate_hinge, true, -0.05, 1.45);
-        if (g_host->log_info)
-            g_host->log_info("DEMO", "[0] Motor Rover + Slider Lift + Capsule Array + Limited Hinge Gate");
     }
     else if (g_scene_mode == 1)
     {
@@ -403,14 +407,66 @@ static void build_scene(void)
     }
     else if (g_scene_mode == 8)
     {
-        pc->world_init(g_world, 9.8, 0.2);
+        // [8] 560+ 刚体极限烤机测试场：三座巨型金字塔 + 胶囊体兵团 + 密集球雨 + 5 门齐射攻城重炮！
+        pc->world_init(g_world, 9.8, 0.15);
         pc->world_add_plane(g_world, (BaseVec3){0.0, 0.0, 0.0}, (BaseVec3){0.0, 1.0, 0.0}, mat_concrete);
-        for (int i = 0; i < 10; ++i)
+        // 1. 三座 14 层巨型木箱金字塔（3 × 105 = 315 个木箱）
+        double hx = 0.40, hy = 0.24, hz = 0.40;
+        double py_x[3] = {1.5, 5.5, 9.5};
+        for (int p_idx = 0; p_idx < 3; ++p_idx)
         {
-            double y = 0.41 + i * 0.81;
-            int box = spawn_box_by_mat(pc, (BaseVec3){0.0, y, 0.0}, (BaseVec3){0.6, 0.4, 0.6}, mat_oak, false);
-            if (i == 9)
-                g_host->tracked_body_id = box;
+            for (int row = 0; row < 14; ++row)
+            {
+                int cols = 14 - row;
+                double y = hy + row * (hy * 2.0 + 0.005);
+                double start_z = -(cols - 1) * (hz + 0.02);
+                for (int c = 0; c < cols; ++c)
+                {
+                    double z = start_z + c * (hz * 2.0 + 0.04);
+                    spawn_box_by_mat(pc, (BaseVec3){py_x[p_idx], y, z}, (BaseVec3){hx, hy, hz}, (row % 2 == 0) ? mat_oak : mat_pine, false);
+                }
+            }
+        }
+        // 2. 四角重装胶囊体军团（4 组 × 30 个 = 120 个胶囊体）
+        for (int sx = -1; sx <= 1; sx += 2)
+        {
+            for (int sz = -1; sz <= 1; sz += 2)
+            {
+                for (int ix = 0; ix < 6; ++ix)
+                {
+                    for (int iz = 0; iz < 5; ++iz)
+                    {
+                        double x = sx * 4.5 + ix * 0.85;
+                        double z = sz * (7.5 + iz * 0.85);
+                        spawn_capsule_by_mat(pc, (BaseVec3){x, 0.85, z}, 0.22, 0.42, mat_rubber, false);
+                    }
+                }
+            }
+        }
+        // 3. 高空倾泻的 120 个高弹力球雨
+        for (int i = 0; i < 120; ++i)
+        {
+            double rx = -4.0 + (i % 12) * 1.4;
+            double rz = -7.0 + (i / 12) * 1.5;
+            double ry = 9.0 + (i % 6) * 1.3;
+            spawn_sphere_by_mat(pc, (BaseVec3){rx, ry, rz}, 0.26, mat_rubber, false);
+        }
+        // 4. 5 门齐射的巨型钢制攻城炮弹
+        int main_cannon = -1;
+        for (int k = -2; k <= 2; ++k)
+        {
+            int cb = spawn_sphere_by_mat(pc, (BaseVec3){-14.0, 2.2 + abs(k) * 0.6, k * 2.2}, 0.85, mat_steel, false);
+            double cm = pc->world_get_mass(g_world, cb);
+            pc->world_set_momentum(g_world, cb, (BaseVec3){28.0 * cm, 2.0 * cm, 0.0});
+            if (k == 0)
+                main_cannon = cb;
+        }
+        g_host->tracked_body_id = main_cannon;
+        if (g_host->log_info)
+        {
+            char buf[160];
+            snprintf(buf, sizeof(buf), "[8] EXTREME STRESS TEST: %d / 1024 active rigid bodies spawned!", pc->world_get_body_count(g_world));
+            g_host->log_info("PERF", buf);
         }
     }
     else if (g_scene_mode == 9)
@@ -436,6 +492,7 @@ static void build_scene(void)
 static bool on_load(BaseHost *host)
 {
     g_host = host;
+    QueryPerformanceFrequency(&g_perf_freq);
     if (!host->pcore)
         return false;
     g_world = host->pcore->create_world();
@@ -444,7 +501,7 @@ static bool on_load(BaseHost *host)
     build_scene();
     if (host->log_info)
     {
-        host->log_info("DEMO", "[0]~[9] Scenes | [I/K] Drive Motors | [U/O] Lift Slider | [T] Raycast Probe | [Space] Blast");
+        host->log_info("DEMO", "[8] 560+ Extreme SAP Test | [0] Rover | [P] Print Perf | [T] Raycast | [Space] Camera Blast");
     }
     return true;
 }
@@ -452,6 +509,20 @@ static void on_update(BaseHost *host, double dt)
 {
     if (!host || !host->pcore || !g_world)
         return;
+    g_perf_accum_ms += dt * 1000.0;
+    g_perf_frames++;
+    if (g_perf_frames >= 60)
+    {
+        double avg_ms = g_perf_accum_ms / (double)g_perf_frames;
+        int b_cnt = host->pcore->world_get_body_count(g_world);
+        char pmsg[160];
+        snprintf(pmsg, sizeof(pmsg), "Bodies: %d | Avg Frame Time: %.2f ms (%.1f FPS)",
+                 b_cnt, avg_ms, (avg_ms > 0.01) ? (1000.0 / avg_ms) : 999.0);
+        if (host->log_info)
+            host->log_info("PERF", pmsg);
+        g_perf_accum_ms = 0.0;
+        g_perf_frames = 0;
+    }
     if (g_scene_mode == 3 && g_rocket_id >= 0 && g_rocket_fuel > 0.0)
     {
         double burn_rate = 2.5;
@@ -469,16 +540,15 @@ static void on_update(BaseHost *host, double dt)
     }
     if (!host->renderer)
         return;
-        if (g_scene_mode == 0)
+    if (g_scene_mode == 0)
     {
-        double target_w = -6.0; // 默认自动向前巡航，启动就能看到小车开动撞飞胶囊体！
+        double target_w = -6.0;
         if (host->renderer->is_key_pressed('I'))
-            target_w = -18.0; // [I] 加速冲刺
+            target_w = -18.0;
         else if (host->renderer->is_key_pressed('K'))
-            target_w = 12.0;  // [K] 倒车
+            target_w = 12.0;
         else if (host->renderer->is_key_pressed('B'))
-            target_w = 0.0;   // [B] 驻车刹车
-
+            target_w = 0.0;
         for (int i = 0; i < 4; ++i)
         {
             if (g_wheel_motors[i] >= 0)
@@ -486,7 +556,6 @@ static void on_update(BaseHost *host, double dt)
                 host->pcore->world_set_joint_motor(g_world, g_wheel_motors[i], true, target_w, 3500.0);
             }
         }
-
         if (g_lift_slider >= 0)
         {
             double lift_v = 0.0;
@@ -496,8 +565,15 @@ static void on_update(BaseHost *host, double dt)
                 lift_v = -2.5;
             host->pcore->world_set_joint_motor(g_world, g_lift_slider, true, lift_v, 3500.0);
         }
-
     }
+    bool p_down = host->renderer->is_key_pressed('P');
+    if (p_down && !g_p_was_down && host->log_info)
+    {
+        char pmsg[160];
+        snprintf(pmsg, sizeof(pmsg), "Manual Snapshot -> Active Bodies: %d / 1024", host->pcore->world_get_body_count(g_world));
+        host->log_info("PERF", pmsg);
+    }
+    g_p_was_down = p_down;
     bool t_down = host->renderer->is_key_pressed('T');
     if (t_down && !g_t_was_down && host->pcore->world_raycast)
     {

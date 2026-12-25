@@ -5,6 +5,13 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+if(MINGW OR CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    set(CMAKE_C_FLAGS_RELEASE "-O3 -march=native -DNDEBUG -ffast-math")
+elseif(MSVC)
+    set(CMAKE_C_FLAGS_RELEASE "/O2 /DNDEBUG /fp:fast")
+endif()
+
 include_directories(include)
 
 function(apply_static_mingw target)
@@ -13,7 +20,19 @@ function(apply_static_mingw target)
     endif()
 endfunction()
 
-# 1. Bootloader executable
+# 1. Pure Standalone Physics SDK (libpcore_sdk.a + pcore_api.h)
+file(GLOB PCORE_SDK_SOURCES CONFIGURE_DEPENDS "sdk/pcore/*.c")
+add_library(pcore_sdk STATIC ${PCORE_SDK_SOURCES})
+target_include_directories(pcore_sdk PRIVATE "sdk/pcore")
+set_target_properties(pcore_sdk PROPERTIES
+    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/bin/sdk/lib"
+)
+add_custom_command(TARGET pcore_sdk POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_SOURCE_DIR}/bin/sdk/include"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/include/pcore_api.h" "${CMAKE_SOURCE_DIR}/bin/sdk/include/pcore_api.h"
+)
+
+# 2. Bootloader executable
 file(GLOB BASE_SOURCES CONFIGURE_DEPENDS "base/*.c")
 add_executable(base ${BASE_SOURCES})
 apply_static_mingw(base)
@@ -21,7 +40,7 @@ set_target_properties(base PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_D
 
 set(PLUGIN_DIR "${CMAKE_SOURCE_DIR}/bin/plugins")
 
-# 2. Auto-discover and build every subfolder under plugins/ as <folder_name>.dll
+# 3. Auto-discover and build every subfolder under plugins/ as <folder_name>.dll
 file(GLOB PLUGIN_SUBDIRS RELATIVE "${CMAKE_SOURCE_DIR}/plugins" "${CMAKE_SOURCE_DIR}/plugins/*")
 
 foreach(PLUGIN_NAME ${PLUGIN_SUBDIRS})
@@ -42,7 +61,7 @@ foreach(PLUGIN_NAME ${PLUGIN_SUBDIRS})
                 target_link_libraries(${TARGET_NAME} PRIVATE opengl32 glu32 gdi32 user32)
             endif()
             if(PLUGIN_NAME STREQUAL "pcore")
-                target_compile_definitions(${TARGET_NAME} PRIVATE PCORE_BUILD_DLL)
+                target_link_libraries(${TARGET_NAME} PRIVATE pcore_sdk)
             endif()
         endif()
     endif()
