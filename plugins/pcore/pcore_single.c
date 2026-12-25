@@ -73,6 +73,20 @@ static double compute_projected_area(const PCoreBody *b, const Vec3 axes[AX_DIM]
     {
         return 3.14159265358979323846 * b->radius * b->radius;
     }
+    if (b->shape == PCORE_SHAPE_CAPSULE)
+    {
+        double r = b->radius;
+        double h = b->half_extents.y;
+        double circle_area = 3.14159265358979323846 * r * r;
+        double side_area = 4.0 * r * h;
+        double p_len = v3_len(b->mom);
+        if (p_len < 1e-9)
+            return circle_area + 0.5 * side_area;
+        Vec3 dir = v3_scale(b->mom, 1.0 / p_len);
+        double cos_theta = fabs(v3_dot(axes[AX_Y], dir));
+        double sin_theta = sqrt((1.0 - cos_theta * cos_theta > 0.0) ? (1.0 - cos_theta * cos_theta) : 0.0);
+        return circle_area + side_area * sin_theta;
+    }
     double ax = 4.0 * b->half_extents.y * b->half_extents.z;
     double ay = 4.0 * b->half_extents.x * b->half_extents.z;
     double az = 4.0 * b->half_extents.x * b->half_extents.y;
@@ -82,6 +96,7 @@ static double compute_projected_area(const PCoreBody *b, const Vec3 axes[AX_DIM]
     Vec3 dir = v3_scale(b->mom, 1.0 / p_len);
     return ax * fabs(v3_dot(axes[AX_X], dir)) + ay * fabs(v3_dot(axes[AX_Y], dir)) + az * fabs(v3_dot(axes[AX_Z], dir));
 }
+
 void pcore_single_step(PCoreBody *b, const PCoreMaterial *mat, double dt, double g, double density)
 {
     if (!b->active || b->mass <= 0.0 || b->sleeping)

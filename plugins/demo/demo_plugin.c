@@ -14,22 +14,26 @@ typedef struct
 {
     char name[DEMO_NAME_LEN];
     char surface_key[DEMO_NAME_LEN];
-    double density; // g/cm^3
+    double density;
 } DemoMatMeta;
 
 static BaseHost *g_host = NULL;
 static void *g_world = NULL;
-static int g_scene_mode = 1;
+static int g_scene_mode = 0;
 
 static bool k_was_down[10] = {false};
 static bool g_space_was_down = false;
 static bool g_r_was_down = false;
+static bool g_t_was_down = false;
 
 static DemoMatMeta g_mat_meta[DEMO_MAX_MATS];
 static int g_mat_meta_count = 0;
 
 static int g_rocket_id = -1;
 static double g_rocket_fuel = 0.0;
+
+static int g_wheel_motors[4] = {-1, -1, -1, -1};
+static int g_lift_slider = -1;
 
 static char *trim_line(char *s)
 {
@@ -132,31 +136,19 @@ static void load_config(PCoreService *pc)
     snprintf(mat_path, sizeof(mat_path), "%s\\assets\\materials.mat", exe_dir);
     snprintf(pair_path, sizeof(pair_path), "%s\\assets\\interactions.matpair", exe_dir);
     if (demo_load_materials(pc, mat_path, pair_path))
-    {
-        if (g_host && g_host->log_info)
-            g_host->log_info("DEMO", "Loaded config from bin/assets/");
         return;
-    }
 
     snprintf(mat_path, sizeof(mat_path), "%s\\materials.mat", exe_dir);
     snprintf(pair_path, sizeof(pair_path), "%s\\interactions.matpair", exe_dir);
     if (demo_load_materials(pc, mat_path, pair_path))
-    {
-        if (g_host && g_host->log_info)
-            g_host->log_info("DEMO", "Loaded config from bin/");
         return;
-    }
 
-    if (g_host && g_host->log_info)
-    {
-        g_host->log_info("DEMO", "WARNING: materials.mat not found, using fallback default.");
-    }
     pc->init_tables();
     g_mat_meta_count = 1;
     strcpy(g_mat_meta[0].name, "default");
     strcpy(g_mat_meta[0].surface_key, "default");
     g_mat_meta[0].density = 1.0;
-    pc->register_material(0, 0.35, 0.45, 0.02, 0.002, 0.02);
+    pc->register_material(0, 0.35, 0.65, 0.02, 0.002, 0.02);
 }
 
 static int spawn_sphere_by_mat(PCoreService *pc, BaseVec3 pos, double radius, int mat_id, bool is_static)
@@ -181,11 +173,33 @@ static int spawn_box_by_mat(PCoreService *pc, BaseVec3 pos, BaseVec3 h, int mat_
     return pc->world_add_box(g_world, pos, h, mass, mat_id);
 }
 
+static int spawn_capsule_by_mat(PCoreService *pc, BaseVec3 pos, double radius, double half_height, int mat_id, bool is_static)
+{
+    double mass = 0.0;
+    if (!is_static && mat_id >= 0 && mat_id < g_mat_meta_count)
+    {
+        double cyl_v = PI_VAL * radius * radius * (2.0 * half_height);
+        double sph_v = (4.0 / 3.0) * PI_VAL * radius * radius * radius;
+        mass = (cyl_v + sph_v) * (g_mat_meta[mat_id].density * 1000.0);
+    }
+    return pc->world_add_capsule(g_world, pos, radius, half_height, mass, mat_id);
+}
+
 static void trigger_radial_blast(PCoreService *pc)
 {
     BaseVec3 blast_pos = {0.0, 1.0, 0.0};
-    double max_radius = 18.0;
-    double base_impulse = 14000.0;
+    if (g_host && g_host->player && g_host->player->update_player)
+    {
+        CameraView cam = {0};
+        g_host->player->update_player(0.0, &cam);
+        if (cam.valid)
+        {
+            blast_pos = cam.eye;
+        }
+    }
+
+    double max_radius = 22.0;
+    double base_impulse = 16000.0;
     int count = pc->world_get_body_count(g_world);
 
     for (int i = 0; i < count; ++i)
@@ -214,7 +228,7 @@ static void trigger_radial_blast(PCoreService *pc)
                               : (BaseVec3){0.0, 1.0, 0.0};
 
         double mag = base_impulse * falloff;
-        BaseVec3 imp = {radial.x * mag, (radial.y + 0.45) * mag, radial.z * mag};
+        BaseVec3 imp = {radial.x * mag, (radial.y + 0.35) * mag, radial.z * mag};
         BaseVec3 r_offset = {radial.z * 0.12, 0.05, -radial.x * 0.12};
         pc->world_apply_impulse(g_world, i, imp, r_offset);
     }
@@ -228,6 +242,9 @@ static void build_scene(void)
 
     g_rocket_id = -1;
     g_rocket_fuel = 0.0;
+    g_lift_slider = -1;
+    for (int i = 0; i < 4; ++i)
+        g_wheel_motors[i] = -1;
 
     load_config(pc);
 
@@ -239,25 +256,77 @@ static void build_scene(void)
     int mat_concrete = find_mat_id("concrete");
     int mat_foam = find_mat_id("feather_foam");
 
-    if (g_scene_mode == 1)
+    if (g_scene_mode == 0)
+    {
+        pc->world_init(g_world, 9.8, 0.15);
+        pc->world_add_plane(g_world, (BaseVec3){0.0, 0.0, 0.0}, (BaseVec3){0.0, 1.0, 0.0}, mat_concrete);
+
+        // 底盘半宽 hz = 0.65，轮子挂在 z = ±1.15 外侧（与球半径 0.45 完全分离，视觉零穿模）
+        BaseVec3 car_pos = {-6.0, 1.15, 0.0};
+        int chassis = pc->world_add_box(g_world, car_pos, (BaseVec3){1.4, 0.20, 0.65}, 35.0, mat_steel);
+        g_host->tracked_body_id = chassis;
+
+        double wx[4] = {-1.05, 1.05, -1.05, 1.05};
+        double wz[4] = {-1.15, -1.15, 1.15, 1.15};
+        BaseVec3 z_axis = {0.0, 0.0, 1.0};
+        for (int i = 0; i < 4; ++i)
+        {
+            BaseVec3 w_pos = {car_pos.x + wx[i], car_pos.y - 0.35, car_pos.z + wz[i]};
+            int wheel = pc->world_add_sphere(g_world, w_pos, 0.45, 6.0, mat_rubber);
+            int hj = pc->world_add_hinge_joint(g_world, chassis, wheel,
+                                               (BaseVec3){wx[i], -0.35, wz[i]},
+                                               (BaseVec3){0.0, 0.0, 0.0},
+                                               z_axis, z_axis);
+            pc->world_set_joint_motor(g_world, hj, true, -8.0, 3500.0);
+            g_wheel_motors[i] = hj;
+        }
+
+        // 车顶液压升降推杆（Slider Motor + Limit，放置在车身正上方 y + 0.56 避免视觉交叠）
+        BaseVec3 mast_pos = {car_pos.x + 0.6, car_pos.y + 0.56, car_pos.z};
+        int lifter = pc->world_add_box(g_world, mast_pos, (BaseVec3){0.25, 0.35, 0.55}, 5.0, mat_oak);
+        BaseVec3 y_axis = {0.0, 1.0, 0.0};
+        g_lift_slider = pc->world_add_slider_joint(g_world, lifter, chassis,
+                                                   (BaseVec3){0.0, 0.0, 0.0},
+                                                   (BaseVec3){0.6, 0.56, 0.0},
+                                                   y_axis, y_axis, 0.0);
+        pc->world_set_joint_limit(g_world, g_lift_slider, true, -1.6, 0.0);
+        pc->world_set_joint_motor(g_world, g_lift_slider, true, 0.0, 2500.0);
+
+        for (int row = 0; row < 3; ++row)
+        {
+            for (int col = -row; col <= row; ++col)
+            {
+                double cx = 3.0 + row * 1.1;
+                double cz = col * 0.95;
+                spawn_capsule_by_mat(pc, (BaseVec3){cx, 1.15, cz}, 0.28, 0.55, mat_oak, false);
+            }
+        }
+        spawn_capsule_by_mat(pc, (BaseVec3){0.5, 2.8, -1.8}, 0.32, 0.65, mat_rubber, false);
+        spawn_capsule_by_mat(pc, (BaseVec3){0.5, 4.2, -1.6}, 0.32, 0.65, mat_pine, false);
+
+        int gate = pc->world_add_box(g_world, (BaseVec3){7.5, 1.4, 0.0}, (BaseVec3){0.12, 1.1, 1.2}, 15.0, mat_steel);
+        int gate_hinge = pc->world_add_hinge_joint(g_world, gate, -1,
+                                                   (BaseVec3){0.0, 0.0, -1.2},
+                                                   (BaseVec3){7.5, 1.4, -1.2},
+                                                   y_axis, y_axis);
+        pc->world_set_joint_limit(g_world, gate_hinge, true, -0.05, 1.45);
+        if (g_host->log_info)
+            g_host->log_info("DEMO", "[0] Motor Rover + Slider Lift + Capsule Array + Limited Hinge Gate");
+    }
+    else if (g_scene_mode == 1)
     {
         pc->world_init(g_world, 9.8, 1.0);
         pc->world_add_plane(g_world, (BaseVec3){0.0, 0.0, 0.0}, (BaseVec3){0.0, 1.0, 0.0}, mat_concrete);
-
         int tracked = spawn_box_by_mat(pc, (BaseVec3){-4.0, 4.5, 0.0}, (BaseVec3){0.9, 0.15, 0.6}, mat_oak, false);
         g_host->tracked_body_id = tracked;
         double plank_m = pc->world_get_mass(g_world, tracked);
         pc->world_apply_impulse(g_world, tracked, (BaseVec3){5.0 * plank_m, 1.5 * plank_m, 0.5 * plank_m}, (BaseVec3){0.25, 0.0, 0.15});
-
         int s1 = spawn_sphere_by_mat(pc, (BaseVec3){-3.5, 3.5, -2.7}, 0.40, mat_steel, false);
         int s2 = spawn_sphere_by_mat(pc, (BaseVec3){3.5, 3.5, -2.25}, 0.40, mat_steel, false);
         double m1 = pc->world_get_mass(g_world, s1);
         double m2 = pc->world_get_mass(g_world, s2);
         pc->world_set_momentum(g_world, s1, (BaseVec3){6.0 * m1, 0.8 * m1, 0.0});
         pc->world_set_momentum(g_world, s2, (BaseVec3){-5.0 * m2, 0.8 * m2, 0.0});
-
-        if (g_host->log_info)
-            g_host->log_info("DEMO", "[1] Data-Driven Oak Plank + Steel Spheres");
     }
     else if (g_scene_mode == 2)
     {
@@ -265,32 +334,23 @@ static void build_scene(void)
         int plate = spawn_box_by_mat(pc, (BaseVec3){0.0, 3.0, 0.0}, (BaseVec3){0.9, 0.6, 0.15}, mat_pine, false);
         g_host->tracked_body_id = plate;
         double m = pc->world_get_mass(g_world, plate);
-
         pc->world_apply_impulse(g_world, plate, (BaseVec3){0.0, 0.0, 2.25 * m}, (BaseVec3){0.85, 0.0, 0.0});
         pc->world_apply_impulse(g_world, plate, (BaseVec3){0.0, 0.0, -2.25 * m}, (BaseVec3){-0.85, 0.0, 0.0});
         pc->world_apply_impulse(g_world, plate, (BaseVec3){0.0, 0.025 * m, 0.0}, (BaseVec3){0.0, 0.0, 0.15});
         pc->world_apply_impulse(g_world, plate, (BaseVec3){0.0, -0.025 * m, 0.0}, (BaseVec3){0.0, 0.0, -0.15});
-
-        if (g_host->log_info)
-            g_host->log_info("DEMO", "[2] Zero-G Dzhanibekov Flip");
     }
     else if (g_scene_mode == 3)
     {
         pc->world_init(g_world, 9.8, 0.2);
         pc->world_add_plane(g_world, (BaseVec3){0.0, 0.0, 0.0}, (BaseVec3){0.0, 1.0, 0.0}, mat_concrete);
-
         g_rocket_fuel = 8.0;
         g_rocket_id = pc->world_add_box(g_world, (BaseVec3){0.0, 1.2, 0.0}, (BaseVec3){0.25, 1.2, 0.25}, 10.0, mat_steel);
         g_host->tracked_body_id = g_rocket_id;
-
-        if (g_host->log_info)
-            g_host->log_info("DEMO", "[3] Variable-Mass Rocket Ascent");
     }
     else if (g_scene_mode == 4)
     {
         pc->world_init(g_world, 9.8, 1.2);
         pc->world_add_plane(g_world, (BaseVec3){0.0, 0.0, 0.0}, (BaseVec3){0.0, 1.0, 0.0}, mat_concrete);
-
         int feather_ball = spawn_sphere_by_mat(pc, (BaseVec3){-2.0, 12.0, 0.0}, 0.55, mat_foam, false);
         int steel_ball = spawn_sphere_by_mat(pc, (BaseVec3){2.0, 12.0, 0.0}, 0.55, mat_steel, false);
         double mf = pc->world_get_mass(g_world, feather_ball);
@@ -298,9 +358,6 @@ static void build_scene(void)
         pc->world_set_momentum(g_world, feather_ball, (BaseVec3){35.0 * mf, 0.0, 0.0});
         pc->world_set_momentum(g_world, steel_ball, (BaseVec3){5.0 * ms, 0.0, 0.0});
         g_host->tracked_body_id = feather_ball;
-
-        if (g_host->log_info)
-            g_host->log_info("DEMO", "[4] Extreme Air Drag: Feather Foam vs Steel Sphere");
     }
     else if (g_scene_mode == 5)
     {
@@ -311,22 +368,14 @@ static void build_scene(void)
             double x = -3.75 + i * 1.5;
             int link = spawn_box_by_mat(pc, (BaseVec3){x, 5.0, 0.0}, (BaseVec3){0.7, 0.12, 0.4}, mat_oak, false);
             if (i == 0)
-            {
                 pc->world_add_ball_joint(g_world, link, -1, (BaseVec3){-0.75, 0.0, 0.0}, (BaseVec3){-4.5, 5.0, 0.0});
-            }
             else
-            {
                 pc->world_add_ball_joint(g_world, prev_id, link, (BaseVec3){0.75, 0.0, 0.0}, (BaseVec3){-0.75, 0.0, 0.0});
-            }
             if (i == 5)
-            {
                 pc->world_add_ball_joint(g_world, link, -1, (BaseVec3){0.75, 0.0, 0.0}, (BaseVec3){4.5, 5.0, 0.0});
-            }
             prev_id = link;
         }
         g_host->tracked_body_id = 2;
-        if (g_host->log_info)
-            g_host->log_info("DEMO", "[5] 3D Ball-Socket Suspension Bridge");
     }
     else if (g_scene_mode == 6)
     {
@@ -337,11 +386,8 @@ static void build_scene(void)
         double start_x = -3.0;
         double start_y = (-slope_n.x * start_x) / slope_n.y + 0.36;
         int ice_box = spawn_box_by_mat(pc, (BaseVec3){start_x, start_y, -1.5}, (BaseVec3){0.6, 0.2, 0.6}, mat_ice, false);
-        int rubber_box = spawn_box_by_mat(pc, (BaseVec3){start_x, start_y, 1.5}, (BaseVec3){0.6, 0.2, 0.6}, mat_rubber, false);
+        spawn_box_by_mat(pc, (BaseVec3){start_x, start_y, 1.5}, (BaseVec3){0.6, 0.2, 0.6}, mat_rubber, false);
         g_host->tracked_body_id = ice_box;
-        (void)rubber_box;
-        if (g_host->log_info)
-            g_host->log_info("DEMO", "[6] Inclined Slope Friction: Ice vs Rubber");
     }
     else if (g_scene_mode == 7)
     {
@@ -354,8 +400,6 @@ static void build_scene(void)
         pc->world_add_hinge_joint(g_world, b1, b2, (BaseVec3){1.0, 0.0, 0.0}, (BaseVec3){0.0, -0.9, 0.0}, z_axis, z_axis);
         pc->world_apply_impulse(g_world, b2, (BaseVec3){2.5 * m2, 0.0, 1.5 * m2}, (BaseVec3){0.0, 0.8, 0.0});
         g_host->tracked_body_id = b2;
-        if (g_host->log_info)
-            g_host->log_info("DEMO", "[7] Single-Axis Hinge Chaotic Double Pendulum");
     }
     else if (g_scene_mode == 8)
     {
@@ -368,8 +412,6 @@ static void build_scene(void)
             if (i == 9)
                 g_host->tracked_body_id = box;
         }
-        if (g_host->log_info)
-            g_host->log_info("DEMO", "[8] Warm-Started 10-Story Oak Tower Stack");
     }
     else if (g_scene_mode == 9)
     {
@@ -389,8 +431,6 @@ static void build_scene(void)
         int bungee_ball = spawn_sphere_by_mat(pc, (BaseVec3){3.5, 8.5, 0.0}, 0.45, mat_steel, false);
         int j_bungee = pc->world_add_distance_joint(g_world, bungee_ball, -1, (BaseVec3){0, 0, 0}, (BaseVec3){3.5, 9.0, 0.0}, 2.5);
         pc->world_set_joint_softness(g_world, j_bungee, 1.4, 300.0, true);
-        if (g_host->log_info)
-            g_host->log_info("DEMO", "[9] High-Drop McPherson Slider Suspension + Bungee Ball");
     }
 }
 static bool on_load(BaseHost *host)
@@ -403,7 +443,9 @@ static bool on_load(BaseHost *host)
     host->on_reset_scene = build_scene;
     build_scene();
     if (host->log_info)
-        host->log_info("DEMO", "Press [1]~[9] switch scenes | [Space] Radial Blast | [R] Hot-Reload Config");
+    {
+        host->log_info("DEMO", "[0]~[9] Scenes | [I/K] Drive Motors | [U/O] Lift Slider | [T] Raycast Probe | [Space] Blast");
+    }
     return true;
 }
 static void on_update(BaseHost *host, double dt)
@@ -427,7 +469,63 @@ static void on_update(BaseHost *host, double dt)
     }
     if (!host->renderer)
         return;
-    for (int num = 1; num <= 9; ++num)
+        if (g_scene_mode == 0)
+    {
+        double target_w = -6.0; // 默认自动向前巡航，启动就能看到小车开动撞飞胶囊体！
+        if (host->renderer->is_key_pressed('I'))
+            target_w = -18.0; // [I] 加速冲刺
+        else if (host->renderer->is_key_pressed('K'))
+            target_w = 12.0;  // [K] 倒车
+        else if (host->renderer->is_key_pressed('B'))
+            target_w = 0.0;   // [B] 驻车刹车
+
+        for (int i = 0; i < 4; ++i)
+        {
+            if (g_wheel_motors[i] >= 0)
+            {
+                host->pcore->world_set_joint_motor(g_world, g_wheel_motors[i], true, target_w, 3500.0);
+            }
+        }
+
+        if (g_lift_slider >= 0)
+        {
+            double lift_v = 0.0;
+            if (host->renderer->is_key_pressed('U'))
+                lift_v = 2.5;
+            else if (host->renderer->is_key_pressed('O'))
+                lift_v = -2.5;
+            host->pcore->world_set_joint_motor(g_world, g_lift_slider, true, lift_v, 3500.0);
+        }
+
+    }
+    bool t_down = host->renderer->is_key_pressed('T');
+    if (t_down && !g_t_was_down && host->pcore->world_raycast)
+    {
+        BaseVec3 origin = {0.0, 1.2, 0.0};
+        BaseQuat rot = {1, 0, 0, 0};
+        if (host->tracked_body_id >= 0)
+        {
+            host->pcore->get_body_transform(host->tracked_body_id, &origin, &rot);
+            origin.x += 1.6;
+        }
+        BaseRayHit hit = {0};
+        if (host->pcore->world_raycast(g_world, origin, (BaseVec3){1.0, -0.05, 0.0}, 30.0, 0xFFFFFFFFu, &hit))
+        {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "RAYCAST HIT -> body:%d plane:%d dist:%.3fm pt:(%.2f,%.2f,%.2f) n:(%.2f,%.2f,%.2f)",
+                     hit.body_id, hit.plane_id, hit.distance,
+                     hit.point.x, hit.point.y, hit.point.z,
+                     hit.normal.x, hit.normal.y, hit.normal.z);
+            if (host->log_info)
+                host->log_info("RAY", msg);
+        }
+        else if (host->log_info)
+        {
+            host->log_info("RAY", "RAYCAST MISS (within 30m)");
+        }
+    }
+    g_t_was_down = t_down;
+    for (int num = 0; num <= 9; ++num)
     {
         bool down = host->renderer->is_key_pressed('0' + num);
         if (down && !k_was_down[num])
@@ -443,7 +541,7 @@ static void on_update(BaseHost *host, double dt)
         build_scene();
     }
     g_r_was_down = r_down;
-    bool space_down = host->renderer->is_key_pressed(0x20); // VK_SPACE
+    bool space_down = host->renderer->is_key_pressed(0x20);
     if (space_down && !g_space_was_down)
     {
         trigger_radial_blast(host->pcore);

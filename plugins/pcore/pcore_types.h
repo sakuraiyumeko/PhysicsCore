@@ -24,8 +24,10 @@ typedef struct
 typedef enum
 {
     PCORE_SHAPE_SPHERE = 0,
-    PCORE_SHAPE_BOX = 1
+    PCORE_SHAPE_BOX = 1,
+    PCORE_SHAPE_CAPSULE = 2
 } PCoreShape;
+
 
 typedef struct
 {

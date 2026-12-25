@@ -27,6 +27,10 @@ static inline Vec3 v3_norm(Vec3 a)
     double l = v3_len(a);
     return (l > 1e-12) ? v3_scale(a, 1.0 / l) : (Vec3){0.0, 1.0, 0.0};
 }
+static inline double clamp_d(double v, double lo, double hi)
+{
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
 
 static void build_tangent_basis(Vec3 n, Vec3 *t1, Vec3 *t2)
 {
@@ -71,26 +75,23 @@ static Vec3 box_closest_point(const PCoreBody *b, const Vec3 axes[AX_DIM], Vec3 
     Vec3 res = b->pos;
     for (int i = 0; i < AX_DIM; ++i)
     {
-        double dist = v3_dot(d, axes[i]);
-        if (dist > h[i])
-            dist = h[i];
-        if (dist < -h[i])
-            dist = -h[i];
+        double dist = clamp_d(v3_dot(d, axes[i]), -h[i], h[i]);
         res = v3_add(res, v3_scale(axes[i], dist));
     }
     return res;
 }
 
-static bool point_inside_box(const PCoreBody *b, const Vec3 axes[AX_DIM], Vec3 pt, double margin)
+static Vec3 segment_closest_point(Vec3 a, Vec3 b, Vec3 p)
 {
-    Vec3 d = v3_sub(pt, b->pos);
-    return fabs(v3_dot(d, axes[AX_X])) <= b->half_extents.x + margin &&
-           fabs(v3_dot(d, axes[AX_Y])) <= b->half_extents.y + margin &&
-           fabs(v3_dot(d, axes[AX_Z])) <= b->half_extents.z + margin;
+    Vec3 ab = v3_sub(b, a);
+    double len_sq = v3_len_sq(ab);
+    if (len_sq <= 1e-12)
+        return a;
+    double t = clamp_d(v3_dot(v3_sub(p, a), ab) / len_sq, 0.0, 1.0);
+    return v3_add(a, v3_scale(ab, t));
 }
 
-// 计算两条空间线段 (p1, q1) 与 (p2, q2) 的最近点中点（用于棱-棱交叉碰撞）
-static Vec3 segment_closest_midpoint(Vec3 p1, Vec3 q1, Vec3 p2, Vec3 q2)
+static void segment_closest_points(Vec3 p1, Vec3 q1, Vec3 p2, Vec3 q2, Vec3 *out_c1, Vec3 *out_c2)
 {
     Vec3 d1 = v3_sub(q1, p1);
     Vec3 d2 = v3_sub(q2, p2);
@@ -102,26 +103,20 @@ static Vec3 segment_closest_midpoint(Vec3 p1, Vec3 q1, Vec3 p2, Vec3 q2)
 
     if (a <= 1e-12 && e <= 1e-12)
     {
-        return v3_scale(v3_add(p1, p2), 0.5);
+        *out_c1 = p1;
+        *out_c2 = p2;
+        return;
     }
     if (a <= 1e-12)
     {
-        t = f / e;
-        if (t < 0.0)
-            t = 0.0;
-        if (t > 1.0)
-            t = 1.0;
+        t = clamp_d(f / e, 0.0, 1.0);
     }
     else
     {
         double c = v3_dot(d1, r);
         if (e <= 1e-12)
         {
-            s = -c / a;
-            if (s < 0.0)
-                s = 0.0;
-            if (s > 1.0)
-                s = 1.0;
+            s = clamp_d(-c / a, 0.0, 1.0);
         }
         else
         {
@@ -129,36 +124,118 @@ static Vec3 segment_closest_midpoint(Vec3 p1, Vec3 q1, Vec3 p2, Vec3 q2)
             double denom = a * e - b * b;
             if (denom > 1e-12)
             {
-                s = (b * f - c * e) / denom;
-                if (s < 0.0)
-                    s = 0.0;
-                if (s > 1.0)
-                    s = 1.0;
+                s = clamp_d((b * f - c * e) / denom, 0.0, 1.0);
             }
             t = (b * s + f) / e;
             if (t < 0.0)
             {
                 t = 0.0;
-                s = -c / a;
-                if (s < 0.0)
-                    s = 0.0;
-                if (s > 1.0)
-                    s = 1.0;
+                s = clamp_d(-c / a, 0.0, 1.0);
             }
             else if (t > 1.0)
             {
                 t = 1.0;
-                s = (b - c) / a;
-                if (s < 0.0)
-                    s = 0.0;
-                if (s > 1.0)
-                    s = 1.0;
+                s = clamp_d((b - c) / a, 0.0, 1.0);
             }
         }
     }
-    Vec3 c1 = v3_add(p1, v3_scale(d1, s));
-    Vec3 c2 = v3_add(p2, v3_scale(d2, t));
+    *out_c1 = v3_add(p1, v3_scale(d1, s));
+    *out_c2 = v3_add(p2, v3_scale(d2, t));
+}
+
+static Vec3 segment_closest_midpoint(Vec3 p1, Vec3 q1, Vec3 p2, Vec3 q2)
+{
+    Vec3 c1, c2;
+    segment_closest_points(p1, q1, p2, q2, &c1, &c2);
     return v3_scale(v3_add(c1, c2), 0.5);
+}
+
+static void capsule_endpoints(const PCoreBody *cap, Vec3 *out_p0, Vec3 *out_p1)
+{
+    Vec3 axes[AX_DIM];
+    pcore_single_quat_axes(cap->rot, axes);
+    Vec3 offset = v3_scale(axes[AX_Y], cap->half_extents.y);
+    *out_p0 = v3_sub(cap->pos, offset);
+    *out_p1 = v3_add(cap->pos, offset);
+}
+
+// 求解局部 AABB [-ext, +ext] 与局部线段 [p0, p1] 的最近点对
+static void segment_aabb_closest_local(Vec3 p0, Vec3 p1, Vec3 ext, Vec3 *out_seg_pt, Vec3 *out_box_pt)
+{
+    double e[3] = {ext.x, ext.y, ext.z};
+    double a[3] = {p0.x, p0.y, p0.z};
+    double b[3] = {p1.x, p1.y, p1.z};
+    double d[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+
+    // 采样候选参数 t：端点 0, 1 以及线段与 AABB 6 个平面的交点参数
+    double cand_t[16];
+    int cand_cnt = 0;
+    cand_t[cand_cnt++] = 0.0;
+    cand_t[cand_cnt++] = 1.0;
+
+    for (int i = 0; i < 3; ++i)
+    {
+        if (fabs(d[i]) > 1e-12)
+        {
+            double t_neg = (-e[i] - a[i]) / d[i];
+            double t_pos = (e[i] - a[i]) / d[i];
+            if (t_neg > 0.0 && t_neg < 1.0)
+                cand_t[cand_cnt++] = t_neg;
+            if (t_pos > 0.0 && t_pos < 1.0)
+                cand_t[cand_cnt++] = t_pos;
+        }
+    }
+
+    // 对每段区间中点，若在 box 外部则把点投影到 box 表面并反求最近线段 t
+    for (int i = 0; i < cand_cnt; ++i)
+    {
+        for (int j = i + 1; j < cand_cnt; ++j)
+        {
+            if (cand_t[j] < cand_t[i])
+            {
+                double tmp = cand_t[i];
+                cand_t[i] = cand_t[j];
+                cand_t[j] = tmp;
+            }
+        }
+    }
+
+    double best_d2 = 1e30;
+    Vec3 best_s = p0;
+    Vec3 best_b = {clamp_d(p0.x, -ext.x, ext.x), clamp_d(p0.y, -ext.y, ext.y), clamp_d(p0.z, -ext.z, ext.z)};
+
+    int total_samples = cand_cnt;
+    for (int i = 0; i + 1 < total_samples; ++i)
+    {
+        double tm = 0.5 * (cand_t[i] + cand_t[i + 1]);
+        Vec3 sp = v3_add(p0, v3_scale(v3_sub(p1, p0), tm));
+        Vec3 bp = {clamp_d(sp.x, -ext.x, ext.x), clamp_d(sp.y, -ext.y, ext.y), clamp_d(sp.z, -ext.z, ext.z)};
+        Vec3 refine_s = segment_closest_point(p0, p1, bp);
+        Vec3 refine_b = {clamp_d(refine_s.x, -ext.x, ext.x), clamp_d(refine_s.y, -ext.y, ext.y), clamp_d(refine_s.z, -ext.z, ext.z)};
+        double d2 = v3_len_sq(v3_sub(refine_s, refine_b));
+        if (d2 < best_d2)
+        {
+            best_d2 = d2;
+            best_s = refine_s;
+            best_b = refine_b;
+        }
+    }
+
+    for (int i = 0; i < cand_cnt; ++i)
+    {
+        Vec3 sp = v3_add(p0, v3_scale(v3_sub(p1, p0), cand_t[i]));
+        Vec3 bp = {clamp_d(sp.x, -ext.x, ext.x), clamp_d(sp.y, -ext.y, ext.y), clamp_d(sp.z, -ext.z, ext.z)};
+        double d2 = v3_len_sq(v3_sub(sp, bp));
+        if (d2 < best_d2)
+        {
+            best_d2 = d2;
+            best_s = sp;
+            best_b = bp;
+        }
+    }
+
+    *out_seg_pt = best_s;
+    *out_box_pt = best_b;
 }
 
 bool pcore_pair_detect_plane(const PCoreBody *a, int idx_a, const PCorePlane *pl, int idx_pl,
@@ -186,6 +263,25 @@ bool pcore_pair_detect_plane(const PCoreBody *a, int idx_a, const PCorePlane *pl
         return false;
     }
 
+    if (a->shape == PCORE_SHAPE_CAPSULE)
+    {
+        Vec3 p0, p1;
+        capsule_endpoints(a, &p0, &p1);
+        double d0 = v3_dot(v3_sub(p0, pl->point), pl->normal);
+        double d1 = v3_dot(v3_sub(p1, pl->point), pl->normal);
+        if (d0 < a->radius)
+        {
+            Vec3 cp0 = v3_sub(p0, v3_scale(pl->normal, d0));
+            manifold_add_point(out_m, cp0, a->radius - d0);
+        }
+        if (d1 < a->radius)
+        {
+            Vec3 cp1 = v3_sub(p1, v3_scale(pl->normal, d1));
+            manifold_add_point(out_m, cp1, a->radius - d1);
+        }
+        return out_m->point_count > 0;
+    }
+
     Vec3 axes[AX_DIM];
     pcore_single_quat_axes(a->rot, axes);
     for (int sx = -1; sx <= 1; sx += 2)
@@ -209,6 +305,69 @@ bool pcore_pair_detect_plane(const PCoreBody *a, int idx_a, const PCorePlane *pl
     return out_m->point_count > 0;
 }
 
+static bool detect_capsule_vs_box(const PCoreBody *cap, const PCoreBody *box, bool cap_is_a, PCoreManifold *out_m)
+{
+    Vec3 p0_w, p1_w;
+    capsule_endpoints(cap, &p0_w, &p1_w);
+
+    Vec3 ax_box[AX_DIM];
+    pcore_single_quat_axes(box->rot, ax_box);
+
+    Vec3 rel0 = v3_sub(p0_w, box->pos);
+    Vec3 rel1 = v3_sub(p1_w, box->pos);
+    Vec3 p0_loc = {v3_dot(rel0, ax_box[AX_X]), v3_dot(rel0, ax_box[AX_Y]), v3_dot(rel0, ax_box[AX_Z])};
+    Vec3 p1_loc = {v3_dot(rel1, ax_box[AX_X]), v3_dot(rel1, ax_box[AX_Y]), v3_dot(rel1, ax_box[AX_Z])};
+
+    Vec3 seg_loc, box_loc;
+    segment_aabb_closest_local(p0_loc, p1_loc, box->half_extents, &seg_loc, &box_loc);
+    Vec3 seg_w = v3_add(box->pos, v3_add(v3_add(v3_scale(ax_box[AX_X], seg_loc.x), v3_scale(ax_box[AX_Y], seg_loc.y)), v3_scale(ax_box[AX_Z], seg_loc.z)));
+    Vec3 box_w = v3_add(box->pos, v3_add(v3_add(v3_scale(ax_box[AX_X], box_loc.x), v3_scale(ax_box[AX_Y], box_loc.y)), v3_scale(ax_box[AX_Z], box_loc.z)));
+    Vec3 diff = v3_sub(box_w, seg_w);
+    double d2 = v3_len_sq(diff);
+    if (d2 >= cap->radius * cap->radius)
+        return false;
+    Vec3 n_cap_to_box;
+    double pen = 0.0;
+    if (d2 > 1e-12)
+    {
+        double d = sqrt(d2);
+        n_cap_to_box = v3_scale(diff, 1.0 / d);
+        pen = cap->radius - d;
+    }
+    else
+    {
+        // 线段中心已穿入 Box 内部，取局部最近表面外法线（从 Box 指向 Capsule 的反方向）
+        double ext[3] = {box->half_extents.x, box->half_extents.y, box->half_extents.z};
+        double sl[3] = {seg_loc.x, seg_loc.y, seg_loc.z};
+        double min_face_dist = 1e18;
+        int best_ax = 1;
+        double best_sgn = 1.0;
+        for (int i = 0; i < 3; ++i)
+        {
+            double dp = ext[i] - sl[i];
+            double dn = sl[i] + ext[i];
+            if (dp < min_face_dist)
+            {
+                min_face_dist = dp;
+                best_ax = i;
+                best_sgn = 1.0;
+            }
+            if (dn < min_face_dist)
+            {
+                min_face_dist = dn;
+                best_ax = i;
+                best_sgn = -1.0;
+            }
+        }
+        // Box 外法线指向 Capsule，因此 Cap -> Box 法线为 -best_sgn * ax_box[best_ax]
+        n_cap_to_box = v3_scale(ax_box[best_ax], -best_sgn);
+        pen = cap->radius + min_face_dist;
+    }
+    out_m->normal = cap_is_a ? n_cap_to_box : v3_scale(n_cap_to_box, -1.0);
+    build_tangent_basis(out_m->normal, &out_m->tangent1, &out_m->tangent2);
+    manifold_add_point(out_m, box_w, pen);
+    return true;
+}
 bool pcore_pair_detect_bodies(const PCoreBody *a, int idx_a, const PCoreBody *b, int idx_b,
                               PCorePairProp prop, PCoreManifold *out_m)
 {
@@ -216,13 +375,12 @@ bool pcore_pair_detect_bodies(const PCoreBody *a, int idx_a, const PCoreBody *b,
         return false;
     if (a->sleeping && b->sleeping)
         return false;
-
     memset(out_m, 0, sizeof(PCoreManifold));
     out_m->body_a = idx_a;
     out_m->body_b = idx_b;
     out_m->plane_idx = -1;
     out_m->prop = prop;
-
+    // 1. Sphere - Sphere
     if (a->shape == PCORE_SHAPE_SPHERE && b->shape == PCORE_SHAPE_SPHERE)
     {
         Vec3 diff = v3_sub(b->pos, a->pos);
@@ -236,7 +394,57 @@ bool pcore_pair_detect_bodies(const PCoreBody *a, int idx_a, const PCoreBody *b,
         manifold_add_point(out_m, v3_add(a->pos, v3_scale(out_m->normal, a->radius)), r_sum - d);
         return true;
     }
-
+    // 2. Capsule - Capsule
+    if (a->shape == PCORE_SHAPE_CAPSULE && b->shape == PCORE_SHAPE_CAPSULE)
+    {
+        Vec3 a0, a1, b0, b1;
+        capsule_endpoints(a, &a0, &a1);
+        capsule_endpoints(b, &b0, &b1);
+        Vec3 ca, cb;
+        segment_closest_points(a0, a1, b0, b1, &ca, &cb);
+        Vec3 diff = v3_sub(cb, ca);
+        double d2 = v3_len_sq(diff);
+        double r_sum = a->radius + b->radius;
+        if (d2 >= r_sum * r_sum || d2 < 1e-12)
+            return false;
+        double d = sqrt(d2);
+        out_m->normal = v3_scale(diff, 1.0 / d);
+        build_tangent_basis(out_m->normal, &out_m->tangent1, &out_m->tangent2);
+        Vec3 cp = v3_add(ca, v3_scale(out_m->normal, a->radius));
+        manifold_add_point(out_m, cp, r_sum - d);
+        return true;
+    }
+    // 3. Capsule - Sphere
+    if ((a->shape == PCORE_SHAPE_CAPSULE && b->shape == PCORE_SHAPE_SPHERE) ||
+        (a->shape == PCORE_SHAPE_SPHERE && b->shape == PCORE_SHAPE_CAPSULE))
+    {
+        bool a_is_cap = (a->shape == PCORE_SHAPE_CAPSULE);
+        const PCoreBody *cap = a_is_cap ? a : b;
+        const PCoreBody *sph = a_is_cap ? b : a;
+        Vec3 p0, p1;
+        capsule_endpoints(cap, &p0, &p1);
+        Vec3 closest_seg = segment_closest_point(p0, p1, sph->pos);
+        Vec3 diff = v3_sub(sph->pos, closest_seg);
+        double d2 = v3_len_sq(diff);
+        double r_sum = cap->radius + sph->radius;
+        if (d2 >= r_sum * r_sum || d2 < 1e-12)
+            return false;
+        double d = sqrt(d2);
+        Vec3 n_cap_to_sph = v3_scale(diff, 1.0 / d);
+        out_m->normal = a_is_cap ? n_cap_to_sph : v3_scale(n_cap_to_sph, -1.0);
+        build_tangent_basis(out_m->normal, &out_m->tangent1, &out_m->tangent2);
+        Vec3 cp = v3_add(closest_seg, v3_scale(n_cap_to_sph, cap->radius));
+        manifold_add_point(out_m, cp, r_sum - d);
+        return true;
+    }
+    // 4. Capsule - Box
+    if ((a->shape == PCORE_SHAPE_CAPSULE && b->shape == PCORE_SHAPE_BOX) ||
+        (a->shape == PCORE_SHAPE_BOX && b->shape == PCORE_SHAPE_CAPSULE))
+    {
+        bool a_is_cap = (a->shape == PCORE_SHAPE_CAPSULE);
+        return detect_capsule_vs_box(a_is_cap ? a : b, a_is_cap ? b : a, a_is_cap, out_m);
+    }
+    // 5. Sphere - Box
     if (a->shape != b->shape)
     {
         bool a_is_sph = (a->shape == PCORE_SHAPE_SPHERE);
@@ -256,16 +464,14 @@ bool pcore_pair_detect_bodies(const PCoreBody *a, int idx_a, const PCoreBody *b,
         manifold_add_point(out_m, closest, sph->radius - d);
         return true;
     }
-
+    // 6. Box - Box (SAT + Sutherland-Hodgman Clipping)
     Vec3 ax_a[AX_DIM], ax_b[AX_DIM];
     pcore_single_quat_axes(a->rot, ax_a);
     pcore_single_quat_axes(b->rot, ax_b);
-
     Vec3 test_axes[SAT_MAX];
     int axis_edge_a[SAT_MAX];
     int axis_edge_b[SAT_MAX];
     int axis_count = 0;
-
     for (int i = 0; i < AX_DIM; ++i)
     {
         axis_edge_a[axis_count] = -1;
@@ -291,7 +497,6 @@ bool pcore_pair_detect_bodies(const PCoreBody *a, int idx_a, const PCoreBody *b,
             }
         }
     }
-
     Vec3 center_diff = v3_sub(b->pos, a->pos);
     double min_pen = 1e18;
     int best_idx = 0;
@@ -302,7 +507,6 @@ bool pcore_pair_detect_bodies(const PCoreBody *a, int idx_a, const PCoreBody *b,
         double pen = (box_proj_radius(a, ax_a, axis) + box_proj_radius(b, ax_b, axis)) - fabs(v3_dot(center_diff, axis));
         if (pen <= 0.0)
             return false;
-
         if (pen < min_pen)
         {
             min_pen = pen;
@@ -312,7 +516,6 @@ bool pcore_pair_detect_bodies(const PCoreBody *a, int idx_a, const PCoreBody *b,
     }
     out_m->normal = best_axis;
     build_tangent_basis(out_m->normal, &out_m->tangent1, &out_m->tangent2);
-    // 1. 如果是棱-棱交叉分离轴，直接求两条支撑棱的真实最近点
     if (axis_edge_a[best_idx] >= 0 && axis_edge_b[best_idx] >= 0)
     {
         int ea = axis_edge_a[best_idx];
@@ -341,7 +544,6 @@ bool pcore_pair_detect_bodies(const PCoreBody *a, int idx_a, const PCoreBody *b,
         manifold_add_point(out_m, segment_closest_midpoint(p1, q1, p2, q2), min_pen);
         return true;
     }
-    // 2. Face-to-Face Reference Plane Clipping (Sutherland-Hodgman) for rock-solid stacking
     bool ref_is_a = (best_idx < 3);
     const PCoreBody *ref_b = ref_is_a ? a : b;
     const PCoreBody *inc_b = ref_is_a ? b : a;
@@ -349,11 +551,8 @@ bool pcore_pair_detect_bodies(const PCoreBody *a, int idx_a, const PCoreBody *b,
     const Vec3 *inc_ax = ref_is_a ? ax_b : ax_a;
     int ref_axis_idx = ref_is_a ? best_idx : (best_idx - 3);
     Vec3 ref_normal = ref_is_a ? best_axis : v3_scale(best_axis, -1.0);
-
     double ref_h[AX_DIM] = {ref_b->half_extents.x, ref_b->half_extents.y, ref_b->half_extents.z};
     double inc_h[AX_DIM] = {inc_b->half_extents.x, inc_b->half_extents.y, inc_b->half_extents.z};
-
-    // Find incident face on inc_b most anti-parallel to ref_normal
     int inc_axis_idx = 0;
     double min_dot = 1e18;
     for (int i = 0; i < AX_DIM; ++i)
@@ -371,25 +570,20 @@ bool pcore_pair_detect_bodies(const PCoreBody *a, int idx_a, const PCoreBody *b,
         }
     }
     double inc_sign = (v3_dot(inc_ax[inc_axis_idx], ref_normal) > 0.0) ? -1.0 : 1.0;
-
     int inc_u = (inc_axis_idx + 1) % 3;
     int inc_v = (inc_axis_idx + 2) % 3;
     Vec3 inc_center = v3_add(inc_b->pos, v3_scale(inc_ax[inc_axis_idx], inc_sign * inc_h[inc_axis_idx]));
     Vec3 du = v3_scale(inc_ax[inc_u], inc_h[inc_u]);
     Vec3 dv = v3_scale(inc_ax[inc_v], inc_h[inc_v]);
-
     Vec3 poly[16];
     int poly_cnt = 4;
     poly[0] = v3_sub(v3_sub(inc_center, du), dv);
     poly[1] = v3_add(v3_sub(inc_center, du), dv);
     poly[2] = v3_add(v3_add(inc_center, du), dv);
     poly[3] = v3_sub(v3_add(inc_center, du), dv);
-
-    // Clip incident quad against the 4 side planes of the reference face
     int ref_u = (ref_axis_idx + 1) % 3;
     int ref_v = (ref_axis_idx + 2) % 3;
     int side_axes[2] = {ref_u, ref_v};
-
     for (int sa = 0; sa < 2; ++sa)
     {
         int ax_i = side_axes[sa];
@@ -422,7 +616,6 @@ bool pcore_pair_detect_bodies(const PCoreBody *a, int idx_a, const PCoreBody *b,
         if (poly_cnt == 0)
             break;
     }
-
     double ref_plane_offset = v3_dot(ref_b->pos, ref_normal) + ref_h[ref_axis_idx];
     for (int i = 0; i < poly_cnt; ++i)
     {
@@ -433,7 +626,6 @@ bool pcore_pair_detect_bodies(const PCoreBody *a, int idx_a, const PCoreBody *b,
             manifold_add_point(out_m, proj_pt, pen > 0.0 ? pen : 0.0);
         }
     }
-
     if (out_m->point_count == 0)
     {
         Vec3 mid = v3_scale(v3_add(box_closest_point(a, ax_a, b->pos), box_closest_point(b, ax_b, a->pos)), 0.5);
@@ -468,7 +660,6 @@ static void eval_dir_terms(const PCoreBody *a, const PCoreBody *b, const Vec3 ax
         *out_denom = 1.0 + b->mass * pcore_single_rot_inv_inertia(b, ax_b, r_b, dir);
     }
 }
-
 void pcore_pair_warm_start(PCoreBody *bodies, const PCoreManifold *m)
 {
     PCoreBody *a = &bodies[m->body_a];
@@ -477,16 +668,13 @@ void pcore_pair_warm_start(PCoreBody *bodies, const PCoreManifold *m)
     bool b_dyn = (b && b->mass > 0.0 && !b->sleeping);
     if (!a_dyn && !b_dyn)
         return;
-
     for (int i = 0; i < m->point_count; ++i)
     {
         const PCoreContactPoint *cp = &m->points[i];
         if (cp->acc_jn <= 0.0 && cp->acc_jt1 == 0.0 && cp->acc_jt2 == 0.0)
             continue;
-
         Vec3 r_a = a_dyn ? v3_sub(cp->world_pt, a->pos) : (Vec3){0, 0, 0};
         Vec3 r_b = b_dyn ? v3_sub(cp->world_pt, b->pos) : (Vec3){0, 0, 0};
-
         Vec3 imp = v3_add(v3_scale(m->normal, cp->acc_jn),
                           v3_add(v3_scale(m->tangent1, cp->acc_jt1),
                                  v3_scale(m->tangent2, cp->acc_jt2)));
@@ -502,7 +690,6 @@ void pcore_pair_warm_start(PCoreBody *bodies, const PCoreManifold *m)
         }
     }
 }
-
 void pcore_pair_solve_velocity(PCoreBody *bodies, PCoreManifold *m, double restitution_slop)
 {
     PCoreBody *a = &bodies[m->body_a];
@@ -517,7 +704,6 @@ void pcore_pair_solve_velocity(PCoreBody *bodies, PCoreManifold *m, double resti
     if (b_dyn)
         pcore_single_quat_axes(b->rot, ax_b);
     double base_m = (a_dyn && b_dyn) ? (a->mass + b->mass) : (a_dyn ? a->mass : b->mass);
-
     for (int i = 0; i < m->point_count; ++i)
     {
         PCoreContactPoint *cp = &m->points[i];
@@ -543,7 +729,6 @@ void pcore_pair_solve_velocity(PCoreBody *bodies, PCoreManifold *m, double resti
             b->ang_mom = v3_add(b->ang_mom, v3_cross(r_b, imp_n));
         }
     }
-
     for (int i = 0; i < m->point_count; ++i)
     {
         PCoreContactPoint *cp = &m->points[i];
@@ -581,7 +766,6 @@ void pcore_pair_solve_velocity(PCoreBody *bodies, PCoreManifold *m, double resti
         }
     }
 }
-
 void pcore_pair_solve_position(PCoreBody *bodies, const PCoreManifold *m)
 {
     PCoreBody *a = &bodies[m->body_a];

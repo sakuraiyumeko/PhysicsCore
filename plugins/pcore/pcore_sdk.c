@@ -45,6 +45,10 @@ PCORE_API int pcore_sdk_add_sphere(PCoreWorld *w, PCoreVec3 pos, double radius, 
 {
     return pcore_world_add_sphere(w, to_v3(pos), radius, mass, mat_id);
 }
+PCORE_API int pcore_sdk_add_capsule(PCoreWorld* w, PCoreVec3 pos, double radius, double half_height, double mass, int mat_id) {
+    return pcore_world_add_capsule(w, to_v3(pos), radius, half_height, mass, mat_id);
+}
+
 PCORE_API int pcore_sdk_add_box(PCoreWorld *w, PCoreVec3 pos, PCoreVec3 half_extents, double mass, int mat_id)
 {
     return pcore_world_add_box(w, to_v3(pos), to_v3(half_extents), mass, mat_id);

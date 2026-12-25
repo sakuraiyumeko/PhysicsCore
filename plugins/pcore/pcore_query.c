@@ -47,7 +47,7 @@ static bool ray_intersect_sphere(Vec3 orig, Vec3 dir, double max_dist, const PCo
 
     double t = -b_proj - sqrt(discr);
     if (t < 0.0)
-        t = 0.0; // 射线起点在球体内部
+        t = 0.0;
     if (t > max_dist)
         return false;
 
@@ -117,7 +117,6 @@ static bool ray_intersect_obb(Vec3 orig, Vec3 dir, double max_dist, const PCoreB
     }
     else
     {
-        // 射线起点就在 OBB 内部，取最近表面法线
         double min_pen = 1e18;
         int best_ax = 0;
         double best_sgn = 1.0;
@@ -141,6 +140,77 @@ static bool ray_intersect_obb(Vec3 orig, Vec3 dir, double max_dist, const PCoreB
         *out_n = v3_scale(axes[best_ax], best_sgn);
     }
     return true;
+}
+
+static bool ray_intersect_capsule(Vec3 orig, Vec3 dir, double max_dist, const PCoreBody *b,
+                                  double *out_t, Vec3 *out_n)
+{
+    Vec3 axes[AX_DIM];
+    pcore_single_quat_axes(b->rot, axes);
+
+    Vec3 rel = v3_sub(orig, b->pos);
+    Vec3 o = {v3_dot(rel, axes[AX_X]), v3_dot(rel, axes[AX_Y]), v3_dot(rel, axes[AX_Z])};
+    Vec3 d = {v3_dot(dir, axes[AX_X]), v3_dot(dir, axes[AX_Y]), v3_dot(dir, axes[AX_Z])};
+
+    double r = b->radius;
+    double h = b->half_extents.y;
+    double best_t = max_dist + 1.0;
+    Vec3 best_n_loc = {0.0, 1.0, 0.0};
+    bool hit = false;
+
+    double a_cyl = d.x * d.x + d.z * d.z;
+    if (a_cyl > 1e-12)
+    {
+        double b_cyl = o.x * d.x + o.z * d.z;
+        double c_cyl = o.x * o.x + o.z * o.z - r * r;
+        double discr = b_cyl * b_cyl - a_cyl * c_cyl;
+        if (discr >= 0.0)
+        {
+            double t = (-b_cyl - sqrt(discr)) / a_cyl;
+            if (t >= 0.0 && t <= max_dist)
+            {
+                double y_hit = o.y + d.y * t;
+                if (y_hit >= -h && y_hit <= h)
+                {
+                    best_t = t;
+                    best_n_loc = (Vec3){(o.x + d.x * t) / r, 0.0, (o.z + d.z * t) / r};
+                    hit = true;
+                }
+            }
+        }
+    }
+
+    double cap_y[2] = {-h, h};
+    for (int k = 0; k < 2; ++k)
+    {
+        Vec3 oc = {o.x, o.y - cap_y[k], o.z};
+        double b_proj = v3_dot(oc, d);
+        double c_sph = v3_len_sq(oc) - r * r;
+        double discr = b_proj * b_proj - c_sph;
+        if (discr >= 0.0)
+        {
+            double t = -b_proj - sqrt(discr);
+            if (t < 0.0 && c_sph <= 0.0)
+                t = 0.0;
+            if (t >= 0.0 && t < best_t && t <= max_dist)
+            {
+                Vec3 hp = v3_add(o, v3_scale(d, t));
+                Vec3 n_loc = {hp.x, hp.y - cap_y[k], hp.z};
+                double nl = v3_len(n_loc);
+                best_t = t;
+                best_n_loc = (nl > 1e-12) ? v3_scale(n_loc, 1.0 / nl) : (Vec3){0.0, (k == 0 ? -1.0 : 1.0), 0.0};
+                hit = true;
+            }
+        }
+    }
+
+    if (hit)
+    {
+        *out_t = best_t;
+        *out_n = v3_add(v3_add(v3_scale(axes[AX_X], best_n_loc.x), v3_scale(axes[AX_Y], best_n_loc.y)),
+                        v3_scale(axes[AX_Z], best_n_loc.z));
+    }
+    return hit;
 }
 
 bool pcore_world_raycast(const PCoreWorld *w, Vec3 origin, Vec3 dir, double max_dist,
@@ -191,6 +261,10 @@ bool pcore_world_raycast(const PCoreWorld *w, Vec3 origin, Vec3 dir, double max_
         else if (b->shape == PCORE_SHAPE_BOX)
         {
             hit_b = ray_intersect_obb(origin, ndir, best_t, b, &t, &n);
+        }
+        else if (b->shape == PCORE_SHAPE_CAPSULE)
+        {
+            hit_b = ray_intersect_capsule(origin, ndir, best_t, b, &t, &n);
         }
 
         if (hit_b)
@@ -254,6 +328,27 @@ int pcore_world_overlap_sphere(const PCoreWorld *w, Vec3 center, double radius,
                 closest = v3_add(closest, v3_scale(axes[k], dist));
             }
             if (v3_len_sq(v3_sub(center, closest)) <= r_sq)
+            {
+                out_body_ids[count++] = i;
+            }
+        }
+        else if (b->shape == PCORE_SHAPE_CAPSULE)
+        {
+            Vec3 axes[AX_DIM];
+            pcore_single_quat_axes(b->rot, axes);
+            Vec3 off = v3_scale(axes[AX_Y], b->half_extents.y);
+            Vec3 p0 = v3_sub(b->pos, off);
+            Vec3 p1 = v3_add(b->pos, off);
+            Vec3 ab = v3_sub(p1, p0);
+            double ab2 = v3_len_sq(ab);
+            double t = (ab2 > 1e-12) ? (v3_dot(v3_sub(center, p0), ab) / ab2) : 0.0;
+            if (t < 0.0)
+                t = 0.0;
+            if (t > 1.0)
+                t = 1.0;
+            Vec3 closest = v3_add(p0, v3_scale(ab, t));
+            double r_sum = radius + b->radius;
+            if (v3_len_sq(v3_sub(center, closest)) <= r_sum * r_sum)
             {
                 out_body_ids[count++] = i;
             }

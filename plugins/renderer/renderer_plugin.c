@@ -60,7 +60,6 @@ static void r_draw_body(const RenderBodyDesc* b) {
     glPushMatrix();
     glTranslatef((float)b->pos.x, (float)b->pos.y, (float)b->pos.z);
 
-    // 直接使用四元数构造标准右手旋转矩阵（与物理内核 100% 同步，消除 acos 误差）
     double qw = b->rot.w, qx = b->rot.x, qy = b->rot.y, qz = b->rot.z;
     double mat[MAT_SIZE] = {
         1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qy + qw * qz),       2.0 * (qx * qz - qw * qy),       0.0,
@@ -75,6 +74,30 @@ static void r_draw_body(const RenderBodyDesc* b) {
         GLUquadric* q = gluNewQuadric();
         gluQuadricDrawStyle(q, GLU_LINE);
         gluSphere(q, b->half_ext.x, 16, 12);
+        gluDeleteQuadric(q);
+    } else if (b->shape == 2) {
+        float r = (float)b->half_ext.x;
+        float h = (float)b->half_ext.y;
+        glColor3f(b->color[COL_R], b->color[COL_G], b->color[COL_B]);
+        GLUquadric* q = gluNewQuadric();
+        gluQuadricDrawStyle(q, GLU_LINE);
+
+        glPushMatrix();
+        glTranslatef(0.0f, -h, 0.0f);
+        glRotatef(-90.0f, 1.0f, 0.0f, 0.0f);
+        gluCylinder(q, r, r, 2.0f * h, 16, 4);
+        glPopMatrix();
+
+        glPushMatrix();
+        glTranslatef(0.0f, h, 0.0f);
+        gluSphere(q, r, 16, 8);
+        glPopMatrix();
+
+        glPushMatrix();
+        glTranslatef(0.0f, -h, 0.0f);
+        gluSphere(q, r, 16, 8);
+        glPopMatrix();
+
         gluDeleteQuadric(q);
     } else {
         float hx = (float)b->half_ext.x, hy = (float)b->half_ext.y, hz = (float)b->half_ext.z;

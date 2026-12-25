@@ -23,6 +23,7 @@ void pcore_register_material(PCoreWorld *w, int id, PCoreMaterial mat);
 void pcore_set_pair(PCoreWorld *w, int id_a, int id_b, double e, double mu);
 void pcore_world_init(PCoreWorld *w, double gravity, double medium_density);
 int pcore_world_add_sphere(PCoreWorld *w, Vec3 pos, double radius, double mass, int mat_id);
+int pcore_world_add_capsule(PCoreWorld *w, Vec3 pos, double radius, double half_height, double mass, int mat_id);
 int pcore_world_add_box(PCoreWorld *w, Vec3 pos, Vec3 half_extents, double mass, int mat_id);
 int pcore_world_add_plane(PCoreWorld *w, Vec3 point, Vec3 normal, int mat_id);
 int pcore_world_add_ball_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anchor_a, Vec3 anchor_b);

@@ -65,6 +65,30 @@ static void update_body_inertia(PCoreBody *b)
         double inv_i = (r2 > 1e-12) ? (2.5 / (b->mass * r2)) : 0.0;
         b->inv_inertia_b = (Vec3){inv_i, inv_i, inv_i};
     }
+    else if (b->shape == PCORE_SHAPE_CAPSULE)
+    {
+        double r = b->radius;
+        double h = b->half_extents.y;
+        double r2 = r * r;
+        double cyl_vol = 3.14159265358979323846 * r2 * (2.0 * h);
+        double sph_vol = (4.0 / 3.0) * 3.14159265358979323846 * r2 * r;
+        double tot_vol = cyl_vol + sph_vol;
+        if (tot_vol > 1e-12)
+        {
+            double m_cyl = b->mass * (cyl_vol / tot_vol);
+            double m_sph = b->mass * (sph_vol / tot_vol);
+            double iy = 0.5 * m_cyl * r2 + 0.4 * m_sph * r2;
+            double ixz = m_cyl * (3.0 * r2 + 4.0 * h * h) / 12.0 +
+                         m_sph * (0.4 * r2 + h * h + 0.75 * r * h);
+            b->inv_inertia_b.x = (ixz > 1e-12) ? (1.0 / ixz) : 0.0;
+            b->inv_inertia_b.y = (iy > 1e-12) ? (1.0 / iy) : 0.0;
+            b->inv_inertia_b.z = (ixz > 1e-12) ? (1.0 / ixz) : 0.0;
+        }
+        else
+        {
+            b->inv_inertia_b = (Vec3){0.0, 0.0, 0.0};
+        }
+    }
     else
     {
         Vec3 h = b->half_extents;
@@ -107,6 +131,27 @@ int pcore_world_add_sphere(PCoreWorld *w, Vec3 pos, double radius, double mass, 
     update_body_inertia(b);
     return id;
 }
+int pcore_world_add_capsule(PCoreWorld *w, Vec3 pos, double radius, double half_height, double mass, int mat_id)
+{
+    if (!w || w->body_count >= PCORE_MAX_BODIES)
+        return -1;
+    int id = w->body_count++;
+    PCoreBody *b = &w->bodies[id];
+    memset(b, 0, sizeof(PCoreBody));
+    b->active = true;
+    b->shape = PCORE_SHAPE_CAPSULE;
+    b->mat_id = mat_id;
+    b->category_bits = 0xFFFFFFFFu;
+    b->mask_bits = 0xFFFFFFFFu;
+    b->pos = pos;
+    b->rot = (Quat){1, 0, 0, 0};
+    b->mass = mass;
+    b->radius = radius;
+    b->half_extents = (Vec3){radius, half_height, radius};
+    update_body_inertia(b);
+    return id;
+}
+
 int pcore_world_add_box(PCoreWorld *w, Vec3 pos, Vec3 h, double mass, int mat_id)
 {
     if (!w || w->body_count >= PCORE_MAX_BODIES)
@@ -197,13 +242,26 @@ int pcore_world_add_hinge_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anch
     // 构造初始参考方向（用于 0 弧度基准）
     Vec3 na = axis_a;
     double la = sqrt(na.x * na.x + na.y * na.y + na.z * na.z);
-    if (la > 1e-12) { na.x /= la; na.y /= la; na.z /= la; }
-    else { na = (Vec3){0.0, 0.0, 1.0}; }
+    if (la > 1e-12)
+    {
+        na.x /= la;
+        na.y /= la;
+        na.z /= la;
+    }
+    else
+    {
+        na = (Vec3){0.0, 0.0, 1.0};
+    }
 
     Vec3 up = (fabs(na.x) < 0.7) ? (Vec3){1.0, 0.0, 0.0} : (Vec3){0.0, 1.0, 0.0};
     Vec3 ref_a = {na.y * up.z - na.z * up.y, na.z * up.x - na.x * up.z, na.x * up.y - na.y * up.x};
     double lr = sqrt(ref_a.x * ref_a.x + ref_a.y * ref_a.y + ref_a.z * ref_a.z);
-    if (lr > 1e-12) { ref_a.x /= lr; ref_a.y /= lr; ref_a.z /= lr; }
+    if (lr > 1e-12)
+    {
+        ref_a.x /= lr;
+        ref_a.y /= lr;
+        ref_a.z /= lr;
+    }
     j->data.hinge.local_ref_a = ref_a;
 
     // 将 body_a 的参考方向转到世界，再逆变换到 body_b 的局部坐标，确保创建瞬间转角严格为 0.0 rad
@@ -212,8 +270,7 @@ int pcore_world_add_hinge_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anch
     Vec3 w_ref = {
         ax_a[0].x * ref_a.x + ax_a[1].x * ref_a.y + ax_a[2].x * ref_a.z,
         ax_a[0].y * ref_a.x + ax_a[1].y * ref_a.y + ax_a[2].y * ref_a.z,
-        ax_a[0].z * ref_a.x + ax_a[1].z * ref_a.y + ax_a[2].z * ref_a.z
-    };
+        ax_a[0].z * ref_a.x + ax_a[1].z * ref_a.y + ax_a[2].z * ref_a.z};
     if (body_b >= 0)
     {
         Vec3 ax_b[3];
@@ -221,8 +278,7 @@ int pcore_world_add_hinge_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anch
         j->data.hinge.local_ref_b = (Vec3){
             ax_b[0].x * w_ref.x + ax_b[0].y * w_ref.y + ax_b[0].z * w_ref.z,
             ax_b[1].x * w_ref.x + ax_b[1].y * w_ref.y + ax_b[1].z * w_ref.z,
-            ax_b[2].x * w_ref.x + ax_b[2].y * w_ref.y + ax_b[2].z * w_ref.z
-        };
+            ax_b[2].x * w_ref.x + ax_b[2].y * w_ref.y + ax_b[2].z * w_ref.z};
     }
     else
     {
@@ -402,7 +458,7 @@ static void reset_joint_accumulators(PCoreJoint *j)
         j->data.hinge.acc_j[2] = 0.0;
         j->data.hinge.acc_ang_j[0] = 0.0;
         j->data.hinge.acc_ang_j[1] = 0.0;
-        j->data.hinge.acc_motor_j = 0.0; 
+        j->data.hinge.acc_motor_j = 0.0;
         j->data.hinge.acc_limit_j = 0.0;
     }
     else if (j->type == PCORE_JOINT_SLIDER)
@@ -413,7 +469,7 @@ static void reset_joint_accumulators(PCoreJoint *j)
         j->data.slider.acc_ang_j[0] = 0.0;
         j->data.slider.acc_ang_j[1] = 0.0;
         j->data.slider.acc_ang_j[2] = 0.0;
-        j->data.slider.acc_motor_j = 0.0; 
+        j->data.slider.acc_motor_j = 0.0;
         j->data.slider.acc_limit_j = 0.0;
     }
 }

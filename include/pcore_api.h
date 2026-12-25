@@ -58,6 +58,7 @@ extern "C"
     PCORE_API void pcore_sdk_set_pair(PCoreWorld *w, int id_a, int id_b, double e, double mu);
     // Atomic rigid bodies & filters
     PCORE_API int pcore_sdk_add_sphere(PCoreWorld *w, PCoreVec3 pos, double radius, double mass, int mat_id);
+    PCORE_API int pcore_sdk_add_capsule(PCoreWorld* w, PCoreVec3 pos, double radius, double half_height, double mass, int mat_id);
     PCORE_API int pcore_sdk_add_box(PCoreWorld *w, PCoreVec3 pos, PCoreVec3 half_extents, double mass, int mat_id);
     PCORE_API int pcore_sdk_add_plane(PCoreWorld *w, PCoreVec3 point, PCoreVec3 normal, int mat_id);
     PCORE_API void pcore_sdk_set_collision_filter(PCoreWorld *w, int body_id, uint32_t category_bits, uint32_t mask_bits);
