@@ -27,9 +27,9 @@ typedef struct
     char name[PCORE_MAT_NAME_LEN];
     char surface_key[PCORE_MAT_NAME_LEN];
     int surface_id;
-    double density;     // g/cm^3 (multiplied by 1000.0 for kg/m^3)
-    double restitution; // default e [0, 1]
-    double friction;    // default mu >= 0
+    double density;
+    double restitution;
+    double friction;
     double drag_cd1;
     double drag_cd2;
     double rot_drag;
@@ -75,10 +75,31 @@ typedef struct
     int body_b;
     Vec3 local_anchor_a;
     Vec3 local_anchor_b;
-    Vec3 local_axis_a;
-    Vec3 local_axis_b;
-    double rest_length;
-    double acc_j;
+
+    // Universal Route-B Soft Constraint Parameters (frequency_hz <= 0 means rigid)
+    double frequency_hz; // Natural frequency in Hz (auto-scales stiffness k with effective mass)
+    double damping;      // Physical damping in N*s/m
+    bool tension_only;   // True: pulls only when stretched (bungee/rope), zero compression force
+
+    union
+    {
+        struct
+        {
+            double rest_length;
+            double acc_j;
+        } dist;
+        struct
+        {
+            double acc_j[3];
+        } ball;
+        struct
+        {
+            Vec3 local_axis_a;
+            Vec3 local_axis_b;
+            double acc_j[3];
+            double acc_ang_j[2];
+        } hinge;
+    } data;
 } PCoreJoint;
 typedef struct
 {

@@ -9,7 +9,7 @@ static BaseHost *g_host = NULL;
 static void *g_world = NULL;
 static int g_scene_mode = 1;
 
-static bool k_was_down[9] = {false};
+static bool k_was_down[10] = {false};
 
 static int g_rocket_id = -1;
 static double g_rocket_fuel = 0.0;
@@ -25,7 +25,6 @@ static void load_or_fallback_materials(PCoreService *pc)
     char mat_path[MAX_PATH];
     char pair_path[MAX_PATH];
 
-    // 1. Primary: bin/assets/
     snprintf(mat_path, sizeof(mat_path), "%s\\assets\\materials.mat", exe_dir);
     snprintf(pair_path, sizeof(pair_path), "%s\\assets\\interactions.matpair", exe_dir);
     if (pc->load_materials(mat_path, pair_path))
@@ -35,7 +34,6 @@ static void load_or_fallback_materials(PCoreService *pc)
         return;
     }
 
-    // 2. Fallback: bin/
     snprintf(mat_path, sizeof(mat_path), "%s\\materials.mat", exe_dir);
     snprintf(pair_path, sizeof(pair_path), "%s\\interactions.matpair", exe_dir);
     if (pc->load_materials(mat_path, pair_path))
@@ -47,8 +45,10 @@ static void load_or_fallback_materials(PCoreService *pc)
 
     if (g_host && g_host->log_info)
     {
-        g_host->log_info("DEMO", "WARNING: materials.mat not found in bin/assets/ or bin/!");
+        g_host->log_info("DEMO", "WARNING: materials.mat not found, using fallback tables.");
     }
+    pc->init_tables();
+    pc->register_material(0, 0.35, 0.45, 0.02, 0.002, 0.02);
 }
 
 static void build_scene(void)
@@ -75,13 +75,11 @@ static void build_scene(void)
         pc->world_init(g_world, 9.8, 1.0);
         pc->world_add_plane(g_world, (BaseVec3){0.0, 0.0, 0.0}, (BaseVec3){0.0, 1.0, 0.0}, mat_concrete);
 
-        // 1.8m x 0.3m x 1.2m oak plank -> auto volume * 750 kg/m^3 = 486 kg
         int tracked = pc->world_add_box_auto(g_world, (BaseVec3){-4.0, 4.5, 0.0}, (BaseVec3){0.9, 0.15, 0.6}, mat_oak, false);
         g_host->tracked_body_id = tracked;
         double plank_m = pc->world_get_mass(g_world, tracked);
         pc->world_apply_impulse(g_world, tracked, (BaseVec3){5.0 * plank_m, 1.5 * plank_m, 0.5 * plank_m}, (BaseVec3){0.25, 0.0, 0.15});
 
-        // Two steel spheres (r=0.4m -> vol ~0.268 m^3 -> ~2104 kg)
         int s1 = pc->world_add_sphere_auto(g_world, (BaseVec3){-3.5, 3.5, -2.7}, 0.40, mat_steel, false);
         int s2 = pc->world_add_sphere_auto(g_world, (BaseVec3){3.5, 3.5, -2.25}, 0.40, mat_steel, false);
         double m1 = pc->world_get_mass(g_world, s1);
@@ -170,14 +168,14 @@ static void build_scene(void)
         pc->world_add_plane(g_world, (BaseVec3){0.0, 0.0, 0.0}, slope_n, mat_concrete);
 
         double start_x = -3.0;
-        double start_y = (-slope_n.x * start_x) / slope_n.y + 0.55;
-        int ice_box = pc->world_add_box_auto(g_world, (BaseVec3){start_x, start_y, -1.5}, (BaseVec3){0.5, 0.4, 0.5}, mat_ice, false);
-        int rubber_box = pc->world_add_box_auto(g_world, (BaseVec3){start_x, start_y, 1.5}, (BaseVec3){0.5, 0.4, 0.5}, mat_rubber, false);
+        double start_y = (-slope_n.x * start_x) / slope_n.y + 0.36;
+        int ice_box = pc->world_add_box_auto(g_world, (BaseVec3){start_x, start_y, -1.5}, (BaseVec3){0.6, 0.2, 0.6}, mat_ice, false);
+        int rubber_box = pc->world_add_box_auto(g_world, (BaseVec3){start_x, start_y, 1.5}, (BaseVec3){0.6, 0.2, 0.6}, mat_rubber, false);
         g_host->tracked_body_id = ice_box;
         (void)rubber_box;
 
         if (g_host->log_info)
-            g_host->log_info("DEMO", "[6] Data-Driven Slope Test: Ice vs Rubber on Concrete");
+            g_host->log_info("DEMO", "[6] Data-Driven Slope Test: Ice (Slides) vs Rubber (Grips)");
     }
     else if (g_scene_mode == 7)
     {
@@ -209,8 +207,29 @@ static void build_scene(void)
         if (g_host->log_info)
             g_host->log_info("DEMO", "[8] Warm-Started 10-Story Oak Tower Stack (Press [Space] to Blast!)");
     }
-}
+    else if (g_scene_mode == 9) {
+        pc->world_init(g_world, 9.8, 0.2);
+        pc->world_add_plane(g_world, (BaseVec3){0.0, 0.0, 0.0}, (BaseVec3){0.0, 1.0, 0.0}, mat_concrete);
 
+        // Left: 4-Wheel Soft Ball-Socket Suspension Rig (Route-B soft 3D ball joints never fold!)
+        int chassis = pc->world_add_box_auto(g_world, (BaseVec3){-2.5, 3.0, 0.0}, (BaseVec3){1.3, 0.2, 0.8}, mat_oak, false);
+        g_host->tracked_body_id = chassis;
+        double wx[4] = {-1.1,  1.1, -1.1,  1.1};
+        double wz[4] = {-0.85, -0.85, 0.85, 0.85};
+        for (int i = 0; i < 4; ++i) {
+            int wheel = pc->world_add_sphere_auto(g_world, (BaseVec3){-2.5 + wx[i], 2.3, wz[i]}, 0.42, mat_rubber, false);
+            int j_strut = pc->world_add_ball_joint(g_world, chassis, wheel, (BaseVec3){wx[i], -0.6, wz[i]}, (BaseVec3){0, 0, 0});
+            pc->world_set_joint_softness(g_world, j_strut, 3.2, 1800.0, false);
+        }
+
+        // Right: High-Drop Tension-Only Bungee Steel Sphere (free-falls then bounces!)
+        int bungee_ball = pc->world_add_sphere_auto(g_world, (BaseVec3){3.5, 9.5, 0.0}, 0.45, mat_steel, false);
+        int j_bungee = pc->world_add_distance_joint(g_world, bungee_ball, -1, (BaseVec3){0, 0, 0}, (BaseVec3){3.5, 10.0, 0.0}, 3.0);
+        pc->world_set_joint_softness(g_world, j_bungee, 1.2, 2200.0, true);
+
+        if (g_host->log_info) g_host->log_info("DEMO", "[9] Route-B Soft Ball-Joint Suspension + Tension-Only Bungee!");
+    }
+}
 static bool on_load(BaseHost *host)
 {
     g_host = host;
@@ -221,15 +240,13 @@ static bool on_load(BaseHost *host)
     host->on_reset_scene = build_scene;
     build_scene();
     if (host->log_info)
-        host->log_info("DEMO", "Press [1]~[7] to switch physics experiments, [R] to hot-reload .mat/.matpair!");
+        host->log_info("DEMO", "Press [1]~[9] to switch physics experiments, [R] to hot-reload!");
     return true;
 }
-
 static void on_update(BaseHost *host, double dt)
 {
     if (!host || !host->pcore || !g_world)
         return;
-
     if (g_scene_mode == 3 && g_rocket_id >= 0 && g_rocket_fuel > 0.0)
     {
         double burn_rate = 2.5;
@@ -238,7 +255,6 @@ static void on_update(BaseHost *host, double dt)
         if (dm > g_rocket_fuel)
             dm = g_rocket_fuel;
         g_rocket_fuel -= dm;
-
         double cur_m = host->pcore->world_get_mass(g_world, g_rocket_id);
         if (cur_m - dm > 0.5)
         {
@@ -246,11 +262,9 @@ static void on_update(BaseHost *host, double dt)
         }
         host->pcore->world_apply_impulse(g_world, g_rocket_id, (BaseVec3){0.0, dm * exhaust_vel, 0.0}, (BaseVec3){0.0, 0.0, 0.0});
     }
-
     if (!host->renderer)
         return;
-
-    for (int num = 1; num <= 8; ++num)
+    for (int num = 1; num <= 9; ++num)
     {
         bool down = host->renderer->is_key_pressed('0' + num);
         if (down && !k_was_down[num])
@@ -261,7 +275,6 @@ static void on_update(BaseHost *host, double dt)
         k_was_down[num] = down;
     }
 }
-
 static void on_unload(BaseHost *host)
 {
     if (host && host->pcore && g_world)
@@ -272,6 +285,5 @@ static void on_unload(BaseHost *host)
     }
     g_host = NULL;
 }
-
 static PluginDescriptor g_desc = {"demo", "pcore", on_load, on_update, on_unload};
 PLUGIN_EXPORT PluginDescriptor *get_plugin_descriptor(void) { return &g_desc; }

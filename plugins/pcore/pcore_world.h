@@ -34,4 +34,5 @@ int  pcore_world_add_distance_joint(PCoreWorld *w, int body_a, int body_b, Vec3 
 int  pcore_world_add_hinge_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anchor_a, Vec3 anchor_b, Vec3 axis_a, Vec3 axis_b);
 void pcore_world_apply_impulse(PCoreWorld *w, int body_id, Vec3 impulse, Vec3 contact_r);
 void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations);
+void pcore_world_set_joint_softness(PCoreWorld *w, int joint_id, double frequency_hz, double damping, bool tension_only);
 #endif
