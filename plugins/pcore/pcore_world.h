@@ -1,7 +1,7 @@
 #ifndef PCORE_WORLD_H
 #define PCORE_WORLD_H
 #include "pcore_types.h"
-typedef struct
+typedef struct PCoreWorld
 {
     PCoreBody bodies[PCORE_MAX_BODIES];
     int body_count;
