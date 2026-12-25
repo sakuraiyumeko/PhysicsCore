@@ -67,6 +67,9 @@ extern "C"
     PCORE_API int pcore_sdk_add_hinge_joint(PCoreWorld *w, int body_a, int body_b, PCoreVec3 anchor_a, PCoreVec3 anchor_b, PCoreVec3 axis_a, PCoreVec3 axis_b);
     PCORE_API int pcore_sdk_add_slider_joint(PCoreWorld *w, int body_a, int body_b, PCoreVec3 anchor_a, PCoreVec3 anchor_b, PCoreVec3 axis_a, PCoreVec3 axis_b, double rest_offset);
     PCORE_API void pcore_sdk_set_joint_softness(PCoreWorld *w, int joint_id, double freq_hz, double damping, bool tension_only);
+    PCORE_API void pcore_sdk_set_joint_limit(PCoreWorld* w, int joint_id, bool enable, double lower_limit, double upper_limit);
+    PCORE_API void pcore_sdk_set_joint_motor(PCoreWorld* w, int joint_id, bool enable, double motor_speed, double max_motor_force);
+
     // State query & atomic force/impulse
     PCORE_API void pcore_sdk_apply_impulse(PCoreWorld *w, int body_id, PCoreVec3 impulse, PCoreVec3 local_offset);
     PCORE_API void pcore_sdk_apply_force(PCoreWorld *w, int body_id, PCoreVec3 force, PCoreVec3 local_offset);

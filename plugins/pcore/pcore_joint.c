@@ -2,7 +2,6 @@
 #include "pcore_single.h"
 #include <math.h>
 #include <stddef.h>
-#include <stdio.h>
 
 #define PI_VAL 3.14159265358979323846
 
@@ -28,6 +27,10 @@ static inline Vec3 v3_norm(Vec3 a)
     double l = v3_len(a);
     return (l > 1e-12) ? v3_scale(a, 1.0 / l) : (Vec3){0.0, 1.0, 0.0};
 }
+static inline double clamp_d(double v, double lo, double hi)
+{
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
 
 static void build_axis_tangents(Vec3 axis, Vec3 *t1, Vec3 *t2)
 {
@@ -50,6 +53,22 @@ static double angular_inv_inertia_along_dir(const PCoreBody *b, const Vec3 axes[
     double cy = v3_dot(dir, axes[AX_Y]);
     double cz = v3_dot(dir, axes[AX_Z]);
     return cx * cx * b->inv_inertia_b.x + cy * cy * b->inv_inertia_b.y + cz * cz * b->inv_inertia_b.z;
+}
+
+static void apply_angular_impulse(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn, Vec3 ang_imp)
+{
+    if (a_dyn)
+    {
+        a->sleeping = false;
+        a->sleep_timer = 0.0;
+        a->ang_mom = v3_sub(a->ang_mom, ang_imp);
+    }
+    if (b_dyn)
+    {
+        b->sleeping = false;
+        b->sleep_timer = 0.0;
+        b->ang_mom = v3_add(b->ang_mom, ang_imp);
+    }
 }
 
 static void eval_joint_vel_and_inv_mass(const PCoreBody *a, const PCoreBody *b, const Vec3 ax_a[AX_DIM], const Vec3 ax_b[AX_DIM],
@@ -132,6 +151,27 @@ static double compute_1d_impulse_si(double vrel_ba, double inv_mass, double pos_
     return new_j - old_j;
 }
 
+static double compute_hinge_angle(const PCoreBody *b, const Vec3 ax_a[AX_DIM], const Vec3 ax_b[AX_DIM], const PCoreJoint *j)
+{
+    Vec3 ha = v3_norm(local_to_world_vec(ax_a, j->data.hinge.local_axis_a));
+    Vec3 ref_a = local_to_world_vec(ax_a, j->data.hinge.local_ref_a);
+    Vec3 ref_b = b ? local_to_world_vec(ax_b, j->data.hinge.local_ref_b) : j->data.hinge.local_ref_b;
+
+    // 投影到垂直于铰链轴 ha 的平面内计算有符号夹角
+    ref_a = v3_sub(ref_a, v3_scale(ha, v3_dot(ref_a, ha)));
+    ref_b = v3_sub(ref_b, v3_scale(ha, v3_dot(ref_b, ha)));
+    double la = v3_len(ref_a);
+    double lb = v3_len(ref_b);
+    if (la <= 1e-9 || lb <= 1e-9)
+        return 0.0;
+    ref_a = v3_scale(ref_a, 1.0 / la);
+    ref_b = v3_scale(ref_b, 1.0 / lb);
+
+    double cos_a = v3_dot(ref_a, ref_b);
+    double sin_a = v3_dot(v3_cross(ref_a, ref_b), ha);
+    return atan2(sin_a, cos_a);
+}
+
 static void solve_distance_1d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
                               const Vec3 ax_a[AX_DIM], const Vec3 ax_b[AX_DIM],
                               Vec3 r_a, Vec3 r_b, Vec3 world_a, Vec3 world_b,
@@ -189,57 +229,97 @@ static void solve_hinge_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
     build_axis_tangents(ha, &t1, &t2);
     Vec3 tangents[2] = {t1, t2};
 
+    // 1. 锁定垂直于铰链轴的 2 个旋转自由度
     for (int k = 0; k < 2; ++k)
     {
         Vec3 wa = a_dyn ? pcore_single_ang_vel(a, ax_a) : (Vec3){0, 0, 0};
         Vec3 wb = b_dyn ? pcore_single_ang_vel(b, ax_b) : (Vec3){0, 0, 0};
-        double rel_w = v3_dot(v3_sub(wa, wb), tangents[k]);
+        double rel_w = v3_dot(v3_sub(wb, wa), tangents[k]);
         double inv_i = (a_dyn ? angular_inv_inertia_along_dir(a, ax_a, tangents[k]) : 0.0) +
                        (b_dyn ? angular_inv_inertia_along_dir(b, ax_b, tangents[k]) : 0.0);
         if (inv_i > 1e-12)
         {
-            double ang_j = rel_w / inv_i;
-            Vec3 ang_imp = v3_scale(tangents[k], ang_j);
-            if (a_dyn)
-                a->ang_mom = v3_sub(a->ang_mom, ang_imp);
-            if (b_dyn)
-                b->ang_mom = v3_add(b->ang_mom, ang_imp);
+            double ang_j = -rel_w / inv_i;
+            apply_angular_impulse(a, b, a_dyn, b_dyn, v3_scale(tangents[k], ang_j));
+        }
+    }
+
+    double axial_inv_i = (a_dyn ? angular_inv_inertia_along_dir(a, ax_a, ha) : 0.0) +
+                         (b_dyn ? angular_inv_inertia_along_dir(b, ax_b, ha) : 0.0);
+    if (axial_inv_i <= 1e-12)
+        return;
+
+    // 2. 铰链旋转电机（Motor）
+    if (j->enable_motor && j->max_motor_force > 0.0)
+    {
+        Vec3 wa = a_dyn ? pcore_single_ang_vel(a, ax_a) : (Vec3){0, 0, 0};
+        Vec3 wb = b_dyn ? pcore_single_ang_vel(b, ax_b) : (Vec3){0, 0, 0};
+        double rel_w = v3_dot(v3_sub(wb, wa), ha);
+        double d_imp = (j->motor_speed - rel_w) / axial_inv_i;
+        double max_imp = j->max_motor_force * dt;
+        double old_imp = j->data.hinge.acc_motor_j;
+        double new_imp = clamp_d(old_imp + d_imp, -max_imp, max_imp);
+        j->data.hinge.acc_motor_j = new_imp;
+        apply_angular_impulse(a, b, a_dyn, b_dyn, v3_scale(ha, new_imp - old_imp));
+    }
+
+    // 3. 铰链角度限位（Angular Limit）
+    if (j->enable_limit && j->lower_limit <= j->upper_limit)
+    {
+        double angle = compute_hinge_angle(b, ax_a, ax_b, j);
+        Vec3 wa = a_dyn ? pcore_single_ang_vel(a, ax_a) : (Vec3){0, 0, 0};
+        Vec3 wb = b_dyn ? pcore_single_ang_vel(b, ax_b) : (Vec3){0, 0, 0};
+        double rel_w = v3_dot(v3_sub(wb, wa), ha);
+
+        if (angle <= j->lower_limit)
+        {
+
+            double d_imp = -rel_w / axial_inv_i;
+            double old_imp = j->data.hinge.acc_limit_j;
+            double new_imp = (old_imp + d_imp > 0.0) ? (old_imp + d_imp) : 0.0;
+            j->data.hinge.acc_limit_j = new_imp;
+            apply_angular_impulse(a, b, a_dyn, b_dyn, v3_scale(ha, new_imp - old_imp));
+        }
+        else if (angle >= j->upper_limit)
+        {
+            double d_imp = -rel_w / axial_inv_i;
+            double old_imp = j->data.hinge.acc_limit_j;
+            double new_imp = (old_imp + d_imp < 0.0) ? (old_imp + d_imp) : 0.0;
+            j->data.hinge.acc_limit_j = new_imp;
+            apply_angular_impulse(a, b, a_dyn, b_dyn, v3_scale(ha, new_imp - old_imp));
+        }
+        else
+        {
+            j->data.hinge.acc_limit_j = 0.0;
         }
     }
 }
-
 static void solve_slider_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
                             const Vec3 ax_a[AX_DIM], const Vec3 ax_b[AX_DIM],
                             Vec3 r_a, Vec3 r_b, Vec3 diff,
                             PCoreJoint *j, double dt)
 {
-    static int dbg_counter = 0;
-
+    // 1. 锁定 3 个旋转自由度
     Vec3 rot_basis[3] = {{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}};
     for (int k = 0; k < 3; ++k)
     {
         Vec3 wa = a_dyn ? pcore_single_ang_vel(a, ax_a) : (Vec3){0, 0, 0};
         Vec3 wb = b_dyn ? pcore_single_ang_vel(b, ax_b) : (Vec3){0, 0, 0};
-        double rel_w = v3_dot(v3_sub(wa, wb), rot_basis[k]);
+        double rel_w = v3_dot(v3_sub(wb, wa), rot_basis[k]);
         double inv_i = (a_dyn ? angular_inv_inertia_along_dir(a, ax_a, rot_basis[k]) : 0.0) +
                        (b_dyn ? angular_inv_inertia_along_dir(b, ax_b, rot_basis[k]) : 0.0);
         if (inv_i > 1e-12)
         {
-            double ang_j = rel_w / inv_i;
-            Vec3 ang_imp = v3_scale(rot_basis[k], ang_j);
-            if (a_dyn)
-                a->ang_mom = v3_sub(a->ang_mom, ang_imp);
-            if (b_dyn)
-                b->ang_mom = v3_add(b->ang_mom, ang_imp);
+            double ang_j = -rel_w / inv_i;
+            apply_angular_impulse(a, b, a_dyn, b_dyn, v3_scale(rot_basis[k], ang_j));
         }
     }
-
+    // 2. 锁定垂直于导轨的 2 个平移自由度
     Vec3 rail = b ? v3_norm(local_to_world_vec(ax_b, j->data.slider.local_axis_b))
                   : v3_norm(j->data.slider.local_axis_b);
     Vec3 t1, t2;
     build_axis_tangents(rail, &t1, &t2);
     Vec3 perp[2] = {t1, t2};
-
     for (int k = 0; k < 2; ++k)
     {
         double vrel, inv_m;
@@ -250,23 +330,68 @@ static void solve_slider_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
             apply_joint_impulse(a, b, a_dyn, b_dyn, r_a, r_b, v3_scale(perp[k], d_j));
         }
     }
-
+    double cur_offset = v3_dot(diff, rail);
+    // 3. 导轨方向软弹簧驱动
     if (j->frequency_hz > 0.0)
     {
-        double cur_offset = v3_dot(diff, rail);
         double offset_err = cur_offset - j->data.slider.rest_offset;
-
         if (j->tension_only && offset_err <= 0.0 && j->data.slider.acc_j[2] >= 0.0)
         {
             j->data.slider.acc_j[2] = 0.0;
-            return;
         }
+        else
+        {
+            double vrel, inv_m;
+            eval_joint_vel_and_inv_mass(a, b, ax_a, ax_b, r_a, r_b, rail, &vrel, &inv_m);
+            double d_j = compute_1d_impulse_si(vrel, inv_m, offset_err,
+                                               j->frequency_hz, j->damping, dt,
+                                               &j->data.slider.acc_j[2], j->tension_only);
+            apply_joint_impulse(a, b, a_dyn, b_dyn, r_a, r_b, v3_scale(rail, d_j));
+        }
+    }
+    // 4. 滑块直线电机（Linear Motor）
+    if (j->enable_motor && j->max_motor_force > 0.0)
+    {
         double vrel, inv_m;
         eval_joint_vel_and_inv_mass(a, b, ax_a, ax_b, r_a, r_b, rail, &vrel, &inv_m);
-        double d_j = compute_1d_impulse_si(vrel, inv_m, offset_err,
-                                           j->frequency_hz, j->damping, dt,
-                                           &j->data.slider.acc_j[2], j->tension_only);
-        apply_joint_impulse(a, b, a_dyn, b_dyn, r_a, r_b, v3_scale(rail, d_j));
+        if (inv_m > 1e-12)
+        {
+            double d_imp = (j->motor_speed - vrel) / inv_m;
+            double max_imp = j->max_motor_force * dt;
+            double old_imp = j->data.slider.acc_motor_j;
+            double new_imp = clamp_d(old_imp + d_imp, -max_imp, max_imp);
+            j->data.slider.acc_motor_j = new_imp;
+            apply_joint_impulse(a, b, a_dyn, b_dyn, r_a, r_b, v3_scale(rail, new_imp - old_imp));
+        }
+    }
+    // 5. 滑块行程限位（Linear Limit）
+    if (j->enable_limit && j->lower_limit <= j->upper_limit)
+    {
+        double vrel, inv_m;
+        eval_joint_vel_and_inv_mass(a, b, ax_a, ax_b, r_a, r_b, rail, &vrel, &inv_m);
+        if (inv_m > 1e-12)
+        {
+            if (cur_offset <= j->lower_limit)
+            {
+                double d_imp = -vrel / inv_m;
+                double old_imp = j->data.slider.acc_limit_j;
+                double new_imp = (old_imp + d_imp > 0.0) ? (old_imp + d_imp) : 0.0;
+                j->data.slider.acc_limit_j = new_imp;
+                apply_joint_impulse(a, b, a_dyn, b_dyn, r_a, r_b, v3_scale(rail, new_imp - old_imp));
+            }
+            else if (cur_offset >= j->upper_limit)
+            {
+                double d_imp = -vrel / inv_m;
+                double old_imp = j->data.slider.acc_limit_j;
+                double new_imp = (old_imp + d_imp < 0.0) ? (old_imp + d_imp) : 0.0;
+                j->data.slider.acc_limit_j = new_imp;
+                apply_joint_impulse(a, b, a_dyn, b_dyn, r_a, r_b, v3_scale(rail, new_imp - old_imp));
+            }
+            else
+            {
+                j->data.slider.acc_limit_j = 0.0;
+            }
+        }
     }
 }
 static void quat_integrate_small_angle(Quat *q, Vec3 dtheta)
@@ -350,7 +475,7 @@ void pcore_joint_solve_position(PCoreBody *bodies, const PCoreJoint *j)
 {
     if (!j || !j->active)
         return;
-    if (j->frequency_hz > 0.0 && j->type != PCORE_JOINT_SLIDER)
+    if (j->frequency_hz > 0.0 && j->type != PCORE_JOINT_SLIDER && !j->enable_limit)
         return;
     PCoreBody *a = &bodies[j->body_a];
     PCoreBody *b = (j->body_b >= 0) ? &bodies[j->body_b] : NULL;
@@ -390,27 +515,41 @@ void pcore_joint_solve_position(PCoreBody *bodies, const PCoreJoint *j)
     }
     Vec3 diff = v3_sub(world_b, world_a);
     Vec3 corr = {0, 0, 0};
-    if (j->type == PCORE_JOINT_BALL || j->type == PCORE_JOINT_HINGE)
+    if (j->frequency_hz <= 0.0)
     {
-        corr = v3_scale(diff, 0.35);
+        if (j->type == PCORE_JOINT_BALL || j->type == PCORE_JOINT_HINGE)
+        {
+            corr = v3_scale(diff, 0.35);
+        }
+        else if (j->type == PCORE_JOINT_DISTANCE)
+        {
+            double cur_len = v3_len(diff);
+            if (cur_len <= 0.0)
+                return;
+            double err = cur_len - j->data.dist.rest_length;
+            if (j->tension_only && err <= 0.0)
+                return;
+            corr = v3_scale(diff, (err / cur_len) * 0.35);
+        }
     }
-    else if (j->type == PCORE_JOINT_DISTANCE)
-    {
-        double cur_len = v3_len(diff);
-        if (cur_len <= 0.0)
-            return;
-        double err = cur_len - j->data.dist.rest_length;
-        if (j->tension_only && err <= 0.0)
-            return;
-        corr = v3_scale(diff, (err / cur_len) * 0.35);
-    }
-    else if (j->type == PCORE_JOINT_SLIDER)
+    if (j->type == PCORE_JOINT_SLIDER)
     {
         Vec3 rail = b ? v3_norm(local_to_world_vec(ax_b, j->data.slider.local_axis_b))
                       : v3_norm(j->data.slider.local_axis_b);
         double along = v3_dot(diff, rail);
         Vec3 perp_err = v3_sub(diff, v3_scale(rail, along));
         corr = v3_scale(perp_err, 0.35);
+        // 滑块行程限位位置纠偏
+        if (j->enable_limit && j->lower_limit <= j->upper_limit)
+        {
+            double limit_err = 0.0;
+            if (along < j->lower_limit)
+                limit_err = along - j->lower_limit;
+            else if (along > j->upper_limit)
+                limit_err = along - j->upper_limit;
+            if (fabs(limit_err) > 1e-5)
+                corr = v3_add(corr, v3_scale(rail, limit_err * 0.35));
+        }
     }
     if (a_dyn && b_dyn)
     {
@@ -431,6 +570,18 @@ void pcore_joint_solve_position(PCoreBody *bodies, const PCoreJoint *j)
         Vec3 ha = v3_norm(local_to_world_vec(ax_a, j->data.hinge.local_axis_a));
         Vec3 hb = b ? v3_norm(local_to_world_vec(ax_b, j->data.hinge.local_axis_b)) : v3_norm(j->data.hinge.local_axis_b);
         Vec3 axis_err = v3_cross(ha, hb);
+        // 铰链角度限位位置纠偏
+        if (j->enable_limit && j->lower_limit <= j->upper_limit)
+        {
+            double angle = compute_hinge_angle(b, ax_a, ax_b, j);
+            double ang_err = 0.0;
+            if (angle < j->lower_limit)
+                ang_err = angle - j->lower_limit;
+            else if (angle > j->upper_limit)
+                ang_err = angle - j->upper_limit;
+            if (fabs(ang_err) > 1e-5)
+                axis_err = v3_add(axis_err, v3_scale(ha, ang_err));
+        }
         if (a_dyn && b_dyn)
         {
             double tm = a->mass + b->mass;

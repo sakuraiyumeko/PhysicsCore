@@ -77,6 +77,16 @@ PCORE_API void pcore_sdk_set_joint_softness(PCoreWorld *w, int joint_id, double 
 {
     pcore_world_set_joint_softness(w, joint_id, freq_hz, damping, tension_only);
 }
+PCORE_API void pcore_sdk_set_joint_limit(PCoreWorld *w, int joint_id, bool enable, double lower_limit, double upper_limit)
+{
+    pcore_world_set_joint_limit(w, joint_id, enable, lower_limit, upper_limit);
+}
+
+PCORE_API void pcore_sdk_set_joint_motor(PCoreWorld *w, int joint_id, bool enable, double motor_speed, double max_motor_force)
+{
+    pcore_world_set_joint_motor(w, joint_id, enable, motor_speed, max_motor_force);
+}
+
 PCORE_API void pcore_sdk_apply_impulse(PCoreWorld *w, int body_id, PCoreVec3 impulse, PCoreVec3 local_offset)
 {
     pcore_world_apply_impulse(w, body_id, to_v3(impulse), to_v3(local_offset));

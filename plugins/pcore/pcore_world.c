@@ -193,8 +193,44 @@ int pcore_world_add_hinge_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anch
     j->local_anchor_b = anchor_b;
     j->data.hinge.local_axis_a = axis_a;
     j->data.hinge.local_axis_b = axis_b;
+
+    // 构造初始参考方向（用于 0 弧度基准）
+    Vec3 na = axis_a;
+    double la = sqrt(na.x * na.x + na.y * na.y + na.z * na.z);
+    if (la > 1e-12) { na.x /= la; na.y /= la; na.z /= la; }
+    else { na = (Vec3){0.0, 0.0, 1.0}; }
+
+    Vec3 up = (fabs(na.x) < 0.7) ? (Vec3){1.0, 0.0, 0.0} : (Vec3){0.0, 1.0, 0.0};
+    Vec3 ref_a = {na.y * up.z - na.z * up.y, na.z * up.x - na.x * up.z, na.x * up.y - na.y * up.x};
+    double lr = sqrt(ref_a.x * ref_a.x + ref_a.y * ref_a.y + ref_a.z * ref_a.z);
+    if (lr > 1e-12) { ref_a.x /= lr; ref_a.y /= lr; ref_a.z /= lr; }
+    j->data.hinge.local_ref_a = ref_a;
+
+    // 将 body_a 的参考方向转到世界，再逆变换到 body_b 的局部坐标，确保创建瞬间转角严格为 0.0 rad
+    Vec3 ax_a[3];
+    pcore_single_quat_axes(w->bodies[body_a].rot, ax_a);
+    Vec3 w_ref = {
+        ax_a[0].x * ref_a.x + ax_a[1].x * ref_a.y + ax_a[2].x * ref_a.z,
+        ax_a[0].y * ref_a.x + ax_a[1].y * ref_a.y + ax_a[2].y * ref_a.z,
+        ax_a[0].z * ref_a.x + ax_a[1].z * ref_a.y + ax_a[2].z * ref_a.z
+    };
+    if (body_b >= 0)
+    {
+        Vec3 ax_b[3];
+        pcore_single_quat_axes(w->bodies[body_b].rot, ax_b);
+        j->data.hinge.local_ref_b = (Vec3){
+            ax_b[0].x * w_ref.x + ax_b[0].y * w_ref.y + ax_b[0].z * w_ref.z,
+            ax_b[1].x * w_ref.x + ax_b[1].y * w_ref.y + ax_b[1].z * w_ref.z,
+            ax_b[2].x * w_ref.x + ax_b[2].y * w_ref.y + ax_b[2].z * w_ref.z
+        };
+    }
+    else
+    {
+        j->data.hinge.local_ref_b = w_ref;
+    }
     return id;
 }
+
 int pcore_world_add_slider_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anchor_a, Vec3 anchor_b, Vec3 axis_a, Vec3 axis_b, double rest_offset)
 {
     if (!validate_joint_bodies(w, body_a, body_b))
@@ -221,6 +257,25 @@ void pcore_world_set_joint_softness(PCoreWorld *w, int joint_id, double frequenc
     j->frequency_hz = frequency_hz;
     j->damping = damping;
     j->tension_only = tension_only;
+}
+void pcore_world_set_joint_limit(PCoreWorld *w, int joint_id, bool enable, double lower_limit, double upper_limit)
+{
+    if (!w || joint_id < 0 || joint_id >= w->joint_count)
+        return;
+    PCoreJoint *j = &w->joints[joint_id];
+    j->enable_limit = enable;
+    j->lower_limit = lower_limit;
+    j->upper_limit = upper_limit;
+}
+
+void pcore_world_set_joint_motor(PCoreWorld *w, int joint_id, bool enable, double motor_speed, double max_motor_force)
+{
+    if (!w || joint_id < 0 || joint_id >= w->joint_count)
+        return;
+    PCoreJoint *j = &w->joints[joint_id];
+    j->enable_motor = enable;
+    j->motor_speed = motor_speed;
+    j->max_motor_force = max_motor_force;
 }
 void pcore_world_set_mass(PCoreWorld *w, int body_id, double mass)
 {
@@ -347,6 +402,8 @@ static void reset_joint_accumulators(PCoreJoint *j)
         j->data.hinge.acc_j[2] = 0.0;
         j->data.hinge.acc_ang_j[0] = 0.0;
         j->data.hinge.acc_ang_j[1] = 0.0;
+        j->data.hinge.acc_motor_j = 0.0; 
+        j->data.hinge.acc_limit_j = 0.0;
     }
     else if (j->type == PCORE_JOINT_SLIDER)
     {
@@ -356,6 +413,8 @@ static void reset_joint_accumulators(PCoreJoint *j)
         j->data.slider.acc_ang_j[0] = 0.0;
         j->data.slider.acc_ang_j[1] = 0.0;
         j->data.slider.acc_ang_j[2] = 0.0;
+        j->data.slider.acc_motor_j = 0.0; 
+        j->data.slider.acc_limit_j = 0.0;
     }
 }
 void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
