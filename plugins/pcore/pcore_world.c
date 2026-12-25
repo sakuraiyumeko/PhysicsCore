@@ -5,8 +5,7 @@
 #include <math.h>
 #include <string.h>
 
-PCoreMaterial g_materials[PCORE_MAX_MATERIALS];
-int g_material_count = 0;
+static PCoreMaterial g_materials[PCORE_MAX_MATERIALS];
 static PCorePairProp g_pair_table[PCORE_PAIR_TABLE_SIZE];
 
 static inline int pair_idx(int a, int b)
@@ -23,7 +22,6 @@ static inline int pair_idx(int a, int b)
 void pcore_init_tables(void)
 {
     memset(g_materials, 0, sizeof(g_materials));
-    g_material_count = 0;
     for (int i = 0; i < PCORE_PAIR_TABLE_SIZE; ++i)
     {
         g_pair_table[i].e = -1.0;
@@ -34,11 +32,7 @@ void pcore_init_tables(void)
 void pcore_register_material(int id, PCoreMaterial mat)
 {
     if (id >= 0 && id < PCORE_MAX_MATERIALS)
-    {
         g_materials[id] = mat;
-        if (id + 1 > g_material_count)
-            g_material_count = id + 1;
-    }
 }
 
 void pcore_set_pair(int id_a, int id_b, double e, double mu)
@@ -51,11 +45,11 @@ void pcore_set_pair(int id_a, int id_b, double e, double mu)
     }
 }
 
-static PCorePairProp query_pair(int mat_a, int mat_b)
+static PCorePairProp query_pair(int id_a, int id_b)
 {
-    const PCoreMaterial *ma = &g_materials[mat_a];
-    const PCoreMaterial *mb = &g_materials[mat_b];
-    PCorePairProp res = g_pair_table[pair_idx(ma->surface_id, mb->surface_id)];
+    PCorePairProp res = g_pair_table[pair_idx(id_a, id_b)];
+    const PCoreMaterial *ma = &g_materials[id_a];
+    const PCoreMaterial *mb = &g_materials[id_b];
     if (res.e < 0.0)
         res.e = (ma->restitution > mb->restitution) ? ma->restitution : mb->restitution;
     if (res.mu < 0.0)
@@ -113,30 +107,6 @@ int pcore_world_add_box(PCoreWorld *w, Vec3 pos, Vec3 h, double mass, int mat_id
         b->inv_inertia_b.z = 3.0 / (mass * (h.x * h.x + h.y * h.y));
     }
     return id;
-}
-
-int pcore_world_add_sphere_auto(PCoreWorld *w, Vec3 pos, double radius, int mat_id, bool is_static)
-{
-    double mass = 0.0;
-    if (!is_static && mat_id >= 0 && mat_id < PCORE_MAX_MATERIALS)
-    {
-        double vol = (4.0 / 3.0) * 3.14159265358979323846 * radius * radius * radius;
-        double dens_kg_m3 = (g_materials[mat_id].density > 0.0 ? g_materials[mat_id].density : 1.0) * 1000.0;
-        mass = vol * dens_kg_m3;
-    }
-    return pcore_world_add_sphere(w, pos, radius, mass, mat_id);
-}
-
-int pcore_world_add_box_auto(PCoreWorld *w, Vec3 pos, Vec3 half_extents, int mat_id, bool is_static)
-{
-    double mass = 0.0;
-    if (!is_static && mat_id >= 0 && mat_id < PCORE_MAX_MATERIALS)
-    {
-        double vol = 8.0 * half_extents.x * half_extents.y * half_extents.z;
-        double dens_kg_m3 = (g_materials[mat_id].density > 0.0 ? g_materials[mat_id].density : 1.0) * 1000.0;
-        mass = vol * dens_kg_m3;
-    }
-    return pcore_world_add_box(w, pos, half_extents, mass, mat_id);
 }
 
 int pcore_world_add_plane(PCoreWorld *w, Vec3 point, Vec3 normal, int mat_id)

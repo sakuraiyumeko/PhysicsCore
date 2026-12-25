@@ -31,8 +31,6 @@ typedef struct {
 
 typedef struct {
     void (*step)(double dt);
-    void (*reset_demo)(void);
-    void (*shoot_impulse)(BaseVec3 origin, BaseVec3 dir, double strength);
     int  (*get_render_bodies)(RenderBodyDesc* out_buf, int max_count);
     bool (*get_body_transform)(int body_id, BaseVec3* out_pos, BaseQuat* out_rot);
 
@@ -41,25 +39,22 @@ typedef struct {
     void  (*init_tables)(void);
     void  (*register_material)(int id, double e, double mu, double cd1, double cd2, double rot_drag);
     void  (*set_pair)(int id_a, int id_b, double e, double mu);
-    bool  (*load_materials)(const char* mat_path, const char* pair_path);
-    int   (*find_material_id)(const char* name);
 
-    void  (*world_init)(void* world_ptr, double gravity, double medium_density);
-    int   (*world_add_sphere)(void* world_ptr, BaseVec3 pos, double radius, double mass, int mat_id);
-    int   (*world_add_box)(void* world_ptr, BaseVec3 pos, BaseVec3 half_extents, double mass, int mat_id);
-    int   (*world_add_sphere_auto)(void* world_ptr, BaseVec3 pos, double radius, int mat_id, bool is_static);
-    int   (*world_add_box_auto)(void* world_ptr, BaseVec3 pos, BaseVec3 half_extents, int mat_id, bool is_static);
-    int   (*world_add_plane)(void* world_ptr, BaseVec3 point, BaseVec3 normal, int mat_id);
-    int   (*world_add_ball_joint)(void* world_ptr, int body_a, int body_b, BaseVec3 anchor_a, BaseVec3 anchor_b);
-    int   (*world_add_distance_joint)(void* world_ptr, int body_a, int body_b, BaseVec3 anchor_a, BaseVec3 anchor_b, double rest_length);
-    int   (*world_add_hinge_joint)(void* world_ptr, int body_a, int body_b, BaseVec3 anchor_a, BaseVec3 anchor_b, BaseVec3 axis_a, BaseVec3 axis_b);
-    int (*world_add_slider_joint)(void* world_ptr, int body_a, int body_b, BaseVec3 anchor_a, BaseVec3 anchor_b, BaseVec3 axis_a, BaseVec3 axis_b, double rest_offset);
-    void (*world_set_joint_softness)(void* world_ptr, int joint_id, double frequency_hz, double damping, bool tension_only);
-    void  (*world_set_momentum)(void* world_ptr, int body_id, BaseVec3 mom);
-    void  (*world_set_mass)(void* world_ptr, int body_id, double mass);
+    void   (*world_init)(void* world_ptr, double gravity, double medium_density);
+    int    (*world_add_sphere)(void* world_ptr, BaseVec3 pos, double radius, double mass, int mat_id);
+    int    (*world_add_box)(void* world_ptr, BaseVec3 pos, BaseVec3 half_extents, double mass, int mat_id);
+    int    (*world_add_plane)(void* world_ptr, BaseVec3 point, BaseVec3 normal, int mat_id);
+    int    (*world_add_ball_joint)(void* world_ptr, int body_a, int body_b, BaseVec3 anchor_a, BaseVec3 anchor_b);
+    int    (*world_add_distance_joint)(void* world_ptr, int body_a, int body_b, BaseVec3 anchor_a, BaseVec3 anchor_b, double rest_length);
+    int    (*world_add_hinge_joint)(void* world_ptr, int body_a, int body_b, BaseVec3 anchor_a, BaseVec3 anchor_b, BaseVec3 axis_a, BaseVec3 axis_b);
+    int    (*world_add_slider_joint)(void* world_ptr, int body_a, int body_b, BaseVec3 anchor_a, BaseVec3 anchor_b, BaseVec3 axis_a, BaseVec3 axis_b, double rest_offset);
+    void   (*world_set_joint_softness)(void* world_ptr, int joint_id, double frequency_hz, double damping, bool tension_only);
+    void   (*world_set_momentum)(void* world_ptr, int body_id, BaseVec3 mom);
+    void   (*world_set_mass)(void* world_ptr, int body_id, double mass);
     double (*world_get_mass)(void* world_ptr, int body_id);
-    void  (*world_apply_impulse)(void* world_ptr, int body_id, BaseVec3 impulse, BaseVec3 contact_r);
-    void  (*world_step)(void* world_ptr, double dt, int solver_iterations);
+    int    (*world_get_body_count)(void* world_ptr);
+    void   (*world_apply_impulse)(void* world_ptr, int body_id, BaseVec3 impulse, BaseVec3 contact_r);
+    void   (*world_step)(void* world_ptr, double dt, int solver_iterations);
 } PCoreService;
 
 typedef struct {

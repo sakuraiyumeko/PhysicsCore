@@ -2,7 +2,6 @@
 #include "pcore_world.h"
 #include "pcore_single.h"
 #include <stdlib.h>
-#include <math.h>
 
 static BaseHost* g_host = NULL;
 
@@ -17,47 +16,6 @@ static void srv_step(double dt) {
     double sub_dt = dt / (double)sub_steps;
     for (int i = 0; i < sub_steps; ++i) {
         pcore_world_step(w, sub_dt, 32);
-    }
-}
-
-static void srv_reset_demo(void) {
-    if (g_host && g_host->on_reset_scene) {
-        g_host->on_reset_scene();
-    }
-}
-
-static void srv_shoot_impulse(BaseVec3 origin, BaseVec3 dir, double strength) {
-    PCoreWorld* w = get_world();
-    if (!w) return;
-    Vec3 blast_pos = {
-        origin.x + dir.x * 6.0,
-        origin.y + dir.y * 6.0,
-        origin.z + dir.z * 6.0
-    };
-    double max_radius = 18.0;
-    double base_impulse = strength * 1200.0;
-
-    for (int i = 0; i < w->body_count; ++i) {
-        PCoreBody* b = &w->bodies[i];
-        if (!b->active || b->mass <= 0.0) continue;
-
-        double dx = b->pos.x - blast_pos.x;
-        double dy = b->pos.y - blast_pos.y;
-        double dz = b->pos.z - blast_pos.z;
-        double dist = sqrt(dx * dx + dy * dy + dz * dz);
-        if (dist >= max_radius) continue;
-
-        double falloff = 1.0 - (dist / max_radius);
-        falloff = falloff * falloff;
-
-        Vec3 radial = (dist > 1e-4)
-            ? (Vec3){dx / dist, dy / dist, dz / dist}
-            : (Vec3){dir.x, dir.y + 0.5, dir.z};
-
-        double mag = base_impulse * falloff;
-        Vec3 imp = {radial.x * mag, (radial.y + 0.35) * mag, radial.z * mag};
-        Vec3 r_offset = {radial.z * 0.12, 0.05, -radial.x * 0.12};
-        pcore_world_apply_impulse(w, i, imp, r_offset);
     }
 }
 
@@ -104,15 +62,7 @@ static void srv_destroy_world(void* world_ptr) {
 }
 
 static void srv_register_material(int id, double e, double mu, double cd1, double cd2, double rot_drag) {
-    PCoreMaterial m = {0};
-    m.surface_id = id;
-    m.density = 1.0;
-    m.restitution = e;
-    m.friction = mu;
-    m.drag_cd1 = cd1;
-    m.drag_cd2 = cd2;
-    m.rot_drag = rot_drag;
-    pcore_register_material(id, m);
+    pcore_register_material(id, (PCoreMaterial){e, mu, cd1, cd2, rot_drag});
 }
 
 static void srv_world_init(void* world_ptr, double gravity, double medium_density) {
@@ -127,16 +77,6 @@ static int srv_world_add_sphere(void* world_ptr, BaseVec3 pos, double radius, do
 static int srv_world_add_box(void* world_ptr, BaseVec3 pos, BaseVec3 h, double mass, int mat_id) {
     if (!world_ptr) return -1;
     return pcore_world_add_box((PCoreWorld*)world_ptr, (Vec3){pos.x, pos.y, pos.z}, (Vec3){h.x, h.y, h.z}, mass, mat_id);
-}
-
-static int srv_world_add_sphere_auto(void* world_ptr, BaseVec3 pos, double radius, int mat_id, bool is_static) {
-    if (!world_ptr) return -1;
-    return pcore_world_add_sphere_auto((PCoreWorld*)world_ptr, (Vec3){pos.x, pos.y, pos.z}, radius, mat_id, is_static);
-}
-
-static int srv_world_add_box_auto(void* world_ptr, BaseVec3 pos, BaseVec3 h, int mat_id, bool is_static) {
-    if (!world_ptr) return -1;
-    return pcore_world_add_box_auto((PCoreWorld*)world_ptr, (Vec3){pos.x, pos.y, pos.z}, (Vec3){h.x, h.y, h.z}, mat_id, is_static);
 }
 
 static int srv_world_add_plane(void* world_ptr, BaseVec3 point, BaseVec3 normal, int mat_id) {
@@ -212,6 +152,11 @@ static double srv_world_get_mass(void* world_ptr, int body_id) {
     return w->bodies[body_id].mass;
 }
 
+static int srv_world_get_body_count(void* world_ptr) {
+    PCoreWorld* w = (PCoreWorld*)world_ptr;
+    return w ? w->body_count : 0;
+}
+
 static void srv_world_apply_impulse(void* world_ptr, int body_id, BaseVec3 imp, BaseVec3 r) {
     if (!world_ptr) return;
     pcore_world_apply_impulse((PCoreWorld*)world_ptr, body_id, (Vec3){imp.x, imp.y, imp.z}, (Vec3){r.x, r.y, r.z});
@@ -223,8 +168,6 @@ static void srv_world_step(void* world_ptr, double dt, int solver_iterations) {
 
 static PCoreService g_pcore_srv = {
     srv_step,
-    srv_reset_demo,
-    srv_shoot_impulse,
     srv_get_render_bodies,
     srv_get_body_transform,
     srv_create_world,
@@ -232,13 +175,9 @@ static PCoreService g_pcore_srv = {
     pcore_init_tables,
     srv_register_material,
     pcore_set_pair,
-    pcore_load_materials_from_files,
-    pcore_find_material_id,
     srv_world_init,
     srv_world_add_sphere,
     srv_world_add_box,
-    srv_world_add_sphere_auto,
-    srv_world_add_box_auto,
     srv_world_add_plane,
     srv_world_add_ball_joint,
     srv_world_add_distance_joint,
@@ -248,6 +187,7 @@ static PCoreService g_pcore_srv = {
     srv_world_set_momentum,
     srv_world_set_mass,
     srv_world_get_mass,
+    srv_world_get_body_count,
     srv_world_apply_impulse,
     srv_world_step
 };

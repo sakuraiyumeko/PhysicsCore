@@ -7,7 +7,6 @@
 #define PCORE_MAX_PLANES 32
 #define PCORE_MAX_JOINTS 128
 #define PCORE_MAX_MANIFOLD_POINTS 4
-#define PCORE_MAT_NAME_LEN 32
 
 typedef struct
 {
@@ -24,10 +23,6 @@ typedef enum
 } PCoreShape;
 typedef struct
 {
-    char name[PCORE_MAT_NAME_LEN];
-    char surface_key[PCORE_MAT_NAME_LEN];
-    int surface_id;
-    double density;
     double restitution;
     double friction;
     double drag_cd1;
@@ -68,7 +63,6 @@ typedef enum
     PCORE_JOINT_HINGE = 2,
     PCORE_JOINT_SLIDER = 3
 } PCoreJointType;
-
 typedef struct
 {
     bool active;
@@ -102,15 +96,14 @@ typedef struct
         } hinge;
         struct
         {
-            Vec3 local_axis_a; // Slide rail direction in body A (or world if body_b is static/world)
-            Vec3 local_axis_b; // Slide rail direction in body B (or world)
-            double rest_offset; // Target slide position along axis when frequency_hz > 0
-            double acc_j[3];    // [0..1] perpendicular rail constraints, [2] optional axial spring
+            Vec3 local_axis_a;
+            Vec3 local_axis_b;
+            double rest_offset;
+            double acc_j[3];
             double acc_ang_j[3];
         } slider;
     } data;
 } PCoreJoint;
-
 typedef struct
 {
     Vec3 world_pt;
