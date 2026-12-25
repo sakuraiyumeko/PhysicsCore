@@ -54,15 +54,28 @@ static bool srv_get_body_transform(int body_id, BaseVec3* out_pos, BaseQuat* out
 }
 
 static void* srv_create_world(void) {
-    return calloc(1, sizeof(PCoreWorld));
+    PCoreWorld* w = (PCoreWorld*)calloc(1, sizeof(PCoreWorld));
+    if (w) pcore_init_tables(w);
+    return w;
 }
 
 static void srv_destroy_world(void* world_ptr) {
     free(world_ptr);
 }
 
+static void srv_init_tables(void) {
+    PCoreWorld* w = get_world();
+    if (w) pcore_init_tables(w);
+}
+
 static void srv_register_material(int id, double e, double mu, double cd1, double cd2, double rot_drag) {
-    pcore_register_material(id, (PCoreMaterial){e, mu, cd1, cd2, rot_drag});
+    PCoreWorld* w = get_world();
+    if (w) pcore_register_material(w, id, (PCoreMaterial){e, mu, cd1, cd2, rot_drag});
+}
+
+static void srv_set_pair(int id_a, int id_b, double e, double mu) {
+    PCoreWorld* w = get_world();
+    if (w) pcore_set_pair(w, id_a, id_b, e, mu);
 }
 
 static void srv_world_init(void* world_ptr, double gravity, double medium_density) {
@@ -129,21 +142,7 @@ static void srv_world_set_momentum(void* world_ptr, int body_id, BaseVec3 mom) {
 }
 
 static void srv_world_set_mass(void* world_ptr, int body_id, double mass) {
-    PCoreWorld* w = (PCoreWorld*)world_ptr;
-    if (!w || body_id < 0 || body_id >= w->body_count) return;
-    PCoreBody* b = &w->bodies[body_id];
-    b->mass = mass;
-    if (mass > 0.0) {
-        if (b->shape == PCORE_SHAPE_SPHERE) {
-            double inv_i = 2.5 / (mass * b->radius * b->radius);
-            b->inv_inertia_b = (Vec3){inv_i, inv_i, inv_i};
-        } else {
-            Vec3 h = b->half_extents;
-            b->inv_inertia_b.x = 3.0 / (mass * (h.y * h.y + h.z * h.z));
-            b->inv_inertia_b.y = 3.0 / (mass * (h.x * h.x + h.z * h.z));
-            b->inv_inertia_b.z = 3.0 / (mass * (h.x * h.x + h.y * h.y));
-        }
-    }
+    if (world_ptr) pcore_world_set_mass((PCoreWorld*)world_ptr, body_id, mass);
 }
 
 static double srv_world_get_mass(void* world_ptr, int body_id) {
@@ -172,9 +171,9 @@ static PCoreService g_pcore_srv = {
     srv_get_body_transform,
     srv_create_world,
     srv_destroy_world,
-    pcore_init_tables,
+    srv_init_tables,
     srv_register_material,
-    pcore_set_pair,
+    srv_set_pair,
     srv_world_init,
     srv_world_add_sphere,
     srv_world_add_box,

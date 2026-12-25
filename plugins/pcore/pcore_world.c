@@ -4,10 +4,6 @@
 #include "pcore_joint.h"
 #include <math.h>
 #include <string.h>
-
-static PCoreMaterial g_materials[PCORE_MAX_MATERIALS];
-static PCorePairProp g_pair_table[PCORE_PAIR_TABLE_SIZE];
-
 static inline int pair_idx(int a, int b)
 {
     if (a < b)
@@ -18,55 +14,83 @@ static inline int pair_idx(int a, int b)
     }
     return (a * (a + 1)) / 2 + b;
 }
-
-void pcore_init_tables(void)
+void pcore_init_tables(PCoreWorld *w)
 {
-    memset(g_materials, 0, sizeof(g_materials));
+    if (!w)
+        return;
+    memset(w->materials, 0, sizeof(w->materials));
     for (int i = 0; i < PCORE_PAIR_TABLE_SIZE; ++i)
     {
-        g_pair_table[i].e = -1.0;
-        g_pair_table[i].mu = -1.0;
+        w->pair_table[i].e = -1.0;
+        w->pair_table[i].mu = -1.0;
     }
 }
-
-void pcore_register_material(int id, PCoreMaterial mat)
+void pcore_register_material(PCoreWorld *w, int id, PCoreMaterial mat)
 {
-    if (id >= 0 && id < PCORE_MAX_MATERIALS)
-        g_materials[id] = mat;
+    if (w && id >= 0 && id < PCORE_MAX_MATERIALS)
+        w->materials[id] = mat;
 }
-
-void pcore_set_pair(int id_a, int id_b, double e, double mu)
+void pcore_set_pair(PCoreWorld *w, int id_a, int id_b, double e, double mu)
 {
+    if (!w || id_a < 0 || id_a >= PCORE_MAX_MATERIALS || id_b < 0 || id_b >= PCORE_MAX_MATERIALS)
+        return;
     int idx = pair_idx(id_a, id_b);
     if (idx >= 0 && idx < PCORE_PAIR_TABLE_SIZE)
     {
-        g_pair_table[idx].e = e;
-        g_pair_table[idx].mu = mu;
+        w->pair_table[idx].e = e;
+        w->pair_table[idx].mu = mu;
     }
 }
-
-static PCorePairProp query_pair(int id_a, int id_b)
+static PCorePairProp query_pair(const PCoreWorld *w, int id_a, int id_b)
 {
-    PCorePairProp res = g_pair_table[pair_idx(id_a, id_b)];
-    const PCoreMaterial *ma = &g_materials[id_a];
-    const PCoreMaterial *mb = &g_materials[id_b];
+    PCorePairProp res = w->pair_table[pair_idx(id_a, id_b)];
+    const PCoreMaterial *ma = &w->materials[id_a];
+    const PCoreMaterial *mb = &w->materials[id_b];
     if (res.e < 0.0)
         res.e = (ma->restitution > mb->restitution) ? ma->restitution : mb->restitution;
     if (res.mu < 0.0)
         res.mu = sqrt(ma->friction * mb->friction);
     return res;
 }
-
+static void update_body_inertia(PCoreBody *b)
+{
+    if (b->mass <= 0.0)
+    {
+        b->inv_inertia_b = (Vec3){0.0, 0.0, 0.0};
+        return;
+    }
+    if (b->shape == PCORE_SHAPE_SPHERE)
+    {
+        double r2 = b->radius * b->radius;
+        double inv_i = (r2 > 1e-12) ? (2.5 / (b->mass * r2)) : 0.0;
+        b->inv_inertia_b = (Vec3){inv_i, inv_i, inv_i};
+    }
+    else
+    {
+        Vec3 h = b->half_extents;
+        double ix = h.y * h.y + h.z * h.z;
+        double iy = h.x * h.x + h.z * h.z;
+        double iz = h.x * h.x + h.y * h.y;
+        b->inv_inertia_b.x = (ix > 1e-12) ? (3.0 / (b->mass * ix)) : 0.0;
+        b->inv_inertia_b.y = (iy > 1e-12) ? (3.0 / (b->mass * iy)) : 0.0;
+        b->inv_inertia_b.z = (iz > 1e-12) ? (3.0 / (b->mass * iz)) : 0.0;
+    }
+}
 void pcore_world_init(PCoreWorld *w, double gravity, double medium_density)
 {
-    memset(w, 0, sizeof(PCoreWorld));
+    if (!w)
+        return;
+    w->body_count = 0;
+    w->plane_count = 0;
+    w->joint_count = 0;
+    w->manifold_count = 0;
+    w->prev_manifold_count = 0;
     w->gravity = gravity;
     w->medium_density = medium_density;
 }
-
 int pcore_world_add_sphere(PCoreWorld *w, Vec3 pos, double radius, double mass, int mat_id)
 {
-    if (w->body_count >= PCORE_MAX_BODIES)
+    if (!w || w->body_count >= PCORE_MAX_BODIES)
         return -1;
     int id = w->body_count++;
     PCoreBody *b = &w->bodies[id];
@@ -74,21 +98,18 @@ int pcore_world_add_sphere(PCoreWorld *w, Vec3 pos, double radius, double mass, 
     b->active = true;
     b->shape = PCORE_SHAPE_SPHERE;
     b->mat_id = mat_id;
+    b->category_bits = 0xFFFFFFFFu;
+    b->mask_bits = 0xFFFFFFFFu;
     b->pos = pos;
     b->rot = (Quat){1, 0, 0, 0};
     b->mass = mass;
     b->radius = radius;
-    if (mass > 0.0)
-    {
-        double inv_i = 2.5 / (mass * radius * radius);
-        b->inv_inertia_b = (Vec3){inv_i, inv_i, inv_i};
-    }
+    update_body_inertia(b);
     return id;
 }
-
 int pcore_world_add_box(PCoreWorld *w, Vec3 pos, Vec3 h, double mass, int mat_id)
 {
-    if (w->body_count >= PCORE_MAX_BODIES)
+    if (!w || w->body_count >= PCORE_MAX_BODIES)
         return -1;
     int id = w->body_count++;
     PCoreBody *b = &w->bodies[id];
@@ -96,22 +117,18 @@ int pcore_world_add_box(PCoreWorld *w, Vec3 pos, Vec3 h, double mass, int mat_id
     b->active = true;
     b->shape = PCORE_SHAPE_BOX;
     b->mat_id = mat_id;
+    b->category_bits = 0xFFFFFFFFu;
+    b->mask_bits = 0xFFFFFFFFu;
     b->pos = pos;
     b->rot = (Quat){1, 0, 0, 0};
     b->mass = mass;
     b->half_extents = h;
-    if (mass > 0.0)
-    {
-        b->inv_inertia_b.x = 3.0 / (mass * (h.y * h.y + h.z * h.z));
-        b->inv_inertia_b.y = 3.0 / (mass * (h.x * h.x + h.z * h.z));
-        b->inv_inertia_b.z = 3.0 / (mass * (h.x * h.x + h.y * h.y));
-    }
+    update_body_inertia(b);
     return id;
 }
-
 int pcore_world_add_plane(PCoreWorld *w, Vec3 point, Vec3 normal, int mat_id)
 {
-    if (w->plane_count >= PCORE_MAX_PLANES)
+    if (!w || w->plane_count >= PCORE_MAX_PLANES)
         return -1;
     int id = w->plane_count++;
     double l = sqrt(normal.x * normal.x + normal.y * normal.y + normal.z * normal.z);
@@ -120,10 +137,19 @@ int pcore_world_add_plane(PCoreWorld *w, Vec3 point, Vec3 normal, int mat_id)
     w->planes[id].mat_id = mat_id;
     return id;
 }
-
+static bool validate_joint_bodies(const PCoreWorld *w, int body_a, int body_b)
+{
+    if (!w || w->joint_count >= PCORE_MAX_JOINTS)
+        return false;
+    if (body_a < 0 || body_a >= w->body_count)
+        return false;
+    if (body_b >= w->body_count)
+        return false;
+    return true;
+}
 int pcore_world_add_ball_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anchor_a, Vec3 anchor_b)
 {
-    if (w->joint_count >= PCORE_MAX_JOINTS || body_a < 0 || body_a >= w->body_count)
+    if (!validate_joint_bodies(w, body_a, body_b))
         return -1;
     int id = w->joint_count++;
     PCoreJoint *j = &w->joints[id];
@@ -136,10 +162,9 @@ int pcore_world_add_ball_joint(PCoreWorld *w, int body_a, int body_b, Vec3 ancho
     j->local_anchor_b = anchor_b;
     return id;
 }
-
 int pcore_world_add_distance_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anchor_a, Vec3 anchor_b, double rest_length)
 {
-    if (w->joint_count >= PCORE_MAX_JOINTS || body_a < 0 || body_a >= w->body_count)
+    if (!validate_joint_bodies(w, body_a, body_b))
         return -1;
     int id = w->joint_count++;
     PCoreJoint *j = &w->joints[id];
@@ -153,10 +178,9 @@ int pcore_world_add_distance_joint(PCoreWorld *w, int body_a, int body_b, Vec3 a
     j->data.dist.rest_length = rest_length;
     return id;
 }
-
 int pcore_world_add_hinge_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anchor_a, Vec3 anchor_b, Vec3 axis_a, Vec3 axis_b)
 {
-    if (w->joint_count >= PCORE_MAX_JOINTS || body_a < 0 || body_a >= w->body_count)
+    if (!validate_joint_bodies(w, body_a, body_b))
         return -1;
     int id = w->joint_count++;
     PCoreJoint *j = &w->joints[id];
@@ -171,10 +195,9 @@ int pcore_world_add_hinge_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anch
     j->data.hinge.local_axis_b = axis_b;
     return id;
 }
-
 int pcore_world_add_slider_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anchor_a, Vec3 anchor_b, Vec3 axis_a, Vec3 axis_b, double rest_offset)
 {
-    if (w->joint_count >= PCORE_MAX_JOINTS || body_a < 0 || body_a >= w->body_count)
+    if (!validate_joint_bodies(w, body_a, body_b))
         return -1;
     int id = w->joint_count++;
     PCoreJoint *j = &w->joints[id];
@@ -190,7 +213,6 @@ int pcore_world_add_slider_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anc
     j->data.slider.rest_offset = rest_offset;
     return id;
 }
-
 void pcore_world_set_joint_softness(PCoreWorld *w, int joint_id, double frequency_hz, double damping, bool tension_only)
 {
     if (!w || joint_id < 0 || joint_id >= w->joint_count)
@@ -200,14 +222,59 @@ void pcore_world_set_joint_softness(PCoreWorld *w, int joint_id, double frequenc
     j->damping = damping;
     j->tension_only = tension_only;
 }
-
+void pcore_world_set_mass(PCoreWorld *w, int body_id, double mass)
+{
+    if (!w || body_id < 0 || body_id >= w->body_count)
+        return;
+    PCoreBody *b = &w->bodies[body_id];
+    b->mass = mass;
+    update_body_inertia(b);
+}
+void pcore_world_set_collision_filter(PCoreWorld *w, int body_id, uint32_t category_bits, uint32_t mask_bits)
+{
+    if (!w || body_id < 0 || body_id >= w->body_count)
+        return;
+    w->bodies[body_id].category_bits = category_bits;
+    w->bodies[body_id].mask_bits = mask_bits;
+}
 void pcore_world_apply_impulse(PCoreWorld *w, int body_id, Vec3 impulse, Vec3 contact_r)
 {
-    if (body_id < 0 || body_id >= w->body_count)
+    if (!w || body_id < 0 || body_id >= w->body_count)
         return;
     pcore_single_apply_impulse(&w->bodies[body_id], impulse, contact_r);
 }
-
+void pcore_world_apply_force(PCoreWorld *w, int body_id, Vec3 force, Vec3 contact_r)
+{
+    if (!w || body_id < 0 || body_id >= w->body_count)
+        return;
+    pcore_single_apply_force(&w->bodies[body_id], force, contact_r);
+}
+void pcore_world_apply_torque(PCoreWorld *w, int body_id, Vec3 torque)
+{
+    if (!w || body_id < 0 || body_id >= w->body_count)
+        return;
+    PCoreBody *b = &w->bodies[body_id];
+    if (b->mass <= 0.0)
+        return;
+    if (torque.x * torque.x + torque.y * torque.y + torque.z * torque.z > 1e-8)
+    {
+        b->sleeping = false;
+        b->sleep_timer = 0.0;
+    }
+    b->torque.x += torque.x;
+    b->torque.y += torque.y;
+    b->torque.z += torque.z;
+}
+void pcore_world_clear_forces(PCoreWorld *w)
+{
+    if (!w)
+        return;
+    for (int i = 0; i < w->body_count; ++i)
+    {
+        w->bodies[i].force = (Vec3){0.0, 0.0, 0.0};
+        w->bodies[i].torque = (Vec3){0.0, 0.0, 0.0};
+    }
+}
 static bool are_bodies_joint_connected(const PCoreWorld *w, int idx_a, int idx_b)
 {
     for (int j = 0; j < w->joint_count; ++j)
@@ -221,12 +288,10 @@ static bool are_bodies_joint_connected(const PCoreWorld *w, int idx_a, int idx_b
     }
     return false;
 }
-
 static void carry_over_warm_impulses(PCoreWorld *w)
 {
     double warm_factor = 0.85;
     double match_dist_sq = 0.04 * 0.04;
-
     for (int m = 0; m < w->manifold_count; ++m)
     {
         PCoreManifold *cur = &w->manifolds[m];
@@ -235,7 +300,6 @@ static void carry_over_warm_impulses(PCoreWorld *w)
             const PCoreManifold *prev = &w->prev_manifolds[pm];
             if (cur->body_a != prev->body_a || cur->body_b != prev->body_b || cur->plane_idx != prev->plane_idx)
                 continue;
-
             for (int i = 0; i < cur->point_count; ++i)
             {
                 PCoreContactPoint *cp = &cur->points[i];
@@ -264,7 +328,6 @@ static void carry_over_warm_impulses(PCoreWorld *w)
         }
     }
 }
-
 static void reset_joint_accumulators(PCoreJoint *j)
 {
     if (j->type == PCORE_JOINT_DISTANCE)
@@ -295,17 +358,16 @@ static void reset_joint_accumulators(PCoreJoint *j)
         j->data.slider.acc_ang_j[2] = 0.0;
     }
 }
-
 void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
 {
+    if (!w || dt <= 0.0)
+        return;
     if (solver_iterations < 1)
         solver_iterations = 1;
-
     for (int i = 0; i < w->body_count; ++i)
     {
-        pcore_single_step(&w->bodies[i], &g_materials[w->bodies[i].mat_id], dt, w->gravity, w->medium_density);
+        pcore_single_step(&w->bodies[i], &w->materials[w->bodies[i].mat_id], dt, w->gravity, w->medium_density);
     }
-
     w->manifold_count = 0;
     int max_m = PCORE_MAX_BODIES * 4;
     for (int i = 0; i < w->body_count; ++i)
@@ -314,8 +376,7 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
         {
             if (w->manifold_count >= max_m)
                 break;
-            PCorePairProp prop = query_pair(w->bodies[i].mat_id, w->planes[p].mat_id);
-
+            PCorePairProp prop = query_pair(w, w->bodies[i].mat_id, w->planes[p].mat_id);
             if (pcore_pair_detect_plane(&w->bodies[i], i, &w->planes[p], p, prop, &w->manifolds[w->manifold_count]))
             {
                 w->manifold_count++;
@@ -328,10 +389,14 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
         {
             if (w->manifold_count >= max_m)
                 break;
+            const PCoreBody *ba = &w->bodies[i];
+            const PCoreBody *bb = &w->bodies[j];
+            if ((ba->category_bits & bb->mask_bits) == 0 || (bb->category_bits & ba->mask_bits) == 0)
+                continue;
             if (are_bodies_joint_connected(w, i, j))
                 continue;
-            PCorePairProp prop = query_pair(w->bodies[i].mat_id, w->bodies[j].mat_id);
-            if (pcore_pair_detect_bodies(&w->bodies[i], i, &w->bodies[j], j, prop, &w->manifolds[w->manifold_count]))
+            PCorePairProp prop = query_pair(w, ba->mat_id, bb->mat_id);
+            if (pcore_pair_detect_bodies(ba, i, bb, j, prop, &w->manifolds[w->manifold_count]))
             {
                 w->manifold_count++;
             }
@@ -431,4 +496,5 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
             b->sleep_timer = 0.0;
         }
     }
+    pcore_world_clear_forces(w);
 }
