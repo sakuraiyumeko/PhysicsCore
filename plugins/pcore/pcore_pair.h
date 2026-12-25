@@ -1,0 +1,11 @@
+#ifndef PCORE_PAIR_H
+#define PCORE_PAIR_H
+#include "pcore_types.h"
+bool pcore_pair_detect_plane(const PCoreBody *a, int idx_a, const PCorePlane *pl, int idx_pl,
+                             PCorePairProp prop, PCoreManifold *out_m);
+bool pcore_pair_detect_bodies(const PCoreBody *a, int idx_a, const PCoreBody *b, int idx_b,
+                              PCorePairProp prop, PCoreManifold *out_m);
+void pcore_pair_warm_start(PCoreBody *bodies, const PCoreManifold *m);
+void pcore_pair_solve_velocity(PCoreBody *bodies, PCoreManifold *m, double restitution_slop);
+void pcore_pair_solve_position(PCoreBody *bodies, const PCoreManifold *m);
+#endif
