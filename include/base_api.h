@@ -53,6 +53,7 @@ typedef struct {
     int   (*world_add_ball_joint)(void* world_ptr, int body_a, int body_b, BaseVec3 anchor_a, BaseVec3 anchor_b);
     int   (*world_add_distance_joint)(void* world_ptr, int body_a, int body_b, BaseVec3 anchor_a, BaseVec3 anchor_b, double rest_length);
     int   (*world_add_hinge_joint)(void* world_ptr, int body_a, int body_b, BaseVec3 anchor_a, BaseVec3 anchor_b, BaseVec3 axis_a, BaseVec3 axis_b);
+    int (*world_add_slider_joint)(void* world_ptr, int body_a, int body_b, BaseVec3 anchor_a, BaseVec3 anchor_b, BaseVec3 axis_a, BaseVec3 axis_b, double rest_offset);
     void (*world_set_joint_softness)(void* world_ptr, int joint_id, double frequency_hz, double damping, bool tension_only);
     void  (*world_set_momentum)(void* world_ptr, int body_id, BaseVec3 mom);
     void  (*world_set_mass)(void* world_ptr, int body_id, double mass);

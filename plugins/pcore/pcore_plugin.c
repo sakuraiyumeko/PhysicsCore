@@ -168,6 +168,16 @@ static int srv_world_add_hinge_joint(void* world_ptr, int body_a, int body_b, Ba
                                        (Vec3){ax_b.x, ax_b.y, ax_b.z});
 }
 
+static int srv_world_add_slider_joint(void* world_ptr, int body_a, int body_b, BaseVec3 a_loc, BaseVec3 b_loc, BaseVec3 ax_a, BaseVec3 ax_b, double rest_offset) {
+    if (!world_ptr) return -1;
+    return pcore_world_add_slider_joint((PCoreWorld*)world_ptr, body_a, body_b,
+                                        (Vec3){a_loc.x, a_loc.y, a_loc.z},
+                                        (Vec3){b_loc.x, b_loc.y, b_loc.z},
+                                        (Vec3){ax_a.x, ax_a.y, ax_a.z},
+                                        (Vec3){ax_b.x, ax_b.y, ax_b.z},
+                                        rest_offset);
+}
+
 static void srv_world_set_joint_softness(void* world_ptr, int joint_id, double freq_hz, double damping, bool tension_only) {
     if (world_ptr) pcore_world_set_joint_softness((PCoreWorld*)world_ptr, joint_id, freq_hz, damping, tension_only);
 }
@@ -233,6 +243,7 @@ static PCoreService g_pcore_srv = {
     srv_world_add_ball_joint,
     srv_world_add_distance_joint,
     srv_world_add_hinge_joint,
+    srv_world_add_slider_joint,
     srv_world_set_joint_softness,
     srv_world_set_momentum,
     srv_world_set_mass,

@@ -207,27 +207,29 @@ static void build_scene(void)
         if (g_host->log_info)
             g_host->log_info("DEMO", "[8] Warm-Started 10-Story Oak Tower Stack (Press [Space] to Blast!)");
     }
-    else if (g_scene_mode == 9) {
+    else if (g_scene_mode == 9)
+    {
         pc->world_init(g_world, 9.8, 0.2);
         pc->world_add_plane(g_world, (BaseVec3){0.0, 0.0, 0.0}, (BaseVec3){0.0, 1.0, 0.0}, mat_concrete);
 
-        // Left: 4-Wheel Soft Ball-Socket Suspension Rig (Route-B soft 3D ball joints never fold!)
-        int chassis = pc->world_add_box_auto(g_world, (BaseVec3){-2.5, 3.0, 0.0}, (BaseVec3){1.3, 0.2, 0.8}, mat_oak, false);
+        // Left: High-Drop McPherson Slider Suspension Vehicle (drops from y=6.5m to test shock absorption!)
+        int chassis = pc->world_add_box_auto(g_world, (BaseVec3){-2.5, 4.2, 0.0}, (BaseVec3){1.3, 0.2, 0.8}, mat_oak, false);
         g_host->tracked_body_id = chassis;
         double wx[4] = {-1.1,  1.1, -1.1,  1.1};
         double wz[4] = {-0.85, -0.85, 0.85, 0.85};
+        BaseVec3 y_axis = {0.0, 1.0, 0.0};
         for (int i = 0; i < 4; ++i) {
-            int wheel = pc->world_add_sphere_auto(g_world, (BaseVec3){-2.5 + wx[i], 2.3, wz[i]}, 0.42, mat_rubber, false);
-            int j_strut = pc->world_add_ball_joint(g_world, chassis, wheel, (BaseVec3){wx[i], -0.6, wz[i]}, (BaseVec3){0, 0, 0});
-            pc->world_set_joint_softness(g_world, j_strut, 3.2, 1800.0, false);
+            int wheel = pc->world_add_sphere_auto(g_world, (BaseVec3){-2.5 + wx[i], 2.2, wz[i]}, 0.42, mat_rubber, false);
+            int j_strut = pc->world_add_slider_joint(g_world, wheel, chassis, (BaseVec3){0, 0, 0}, (BaseVec3){wx[i], 0.0, wz[i]}, y_axis, y_axis, 2.0);
+            pc->world_set_joint_softness(g_world, j_strut, 2.5, 80.0, false);
         }
 
-        // Right: High-Drop Tension-Only Bungee Steel Sphere (free-falls then bounces!)
-        int bungee_ball = pc->world_add_sphere_auto(g_world, (BaseVec3){3.5, 9.5, 0.0}, 0.45, mat_steel, false);
-        int j_bungee = pc->world_add_distance_joint(g_world, bungee_ball, -1, (BaseVec3){0, 0, 0}, (BaseVec3){3.5, 10.0, 0.0}, 3.0);
-        pc->world_set_joint_softness(g_world, j_bungee, 1.2, 2200.0, true);
+        int bungee_ball = pc->world_add_sphere_auto(g_world, (BaseVec3){3.5, 8.5, 0.0}, 0.45, mat_steel, false);
+        int j_bungee = pc->world_add_distance_joint(g_world, bungee_ball, -1, (BaseVec3){0, 0, 0}, (BaseVec3){3.5, 9.0, 0.0}, 2.5);
+        pc->world_set_joint_softness(g_world, j_bungee, 1.4, 300.0, true);
 
-        if (g_host->log_info) g_host->log_info("DEMO", "[9] Route-B Soft Ball-Joint Suspension + Tension-Only Bungee!");
+        if (g_host->log_info)
+            g_host->log_info("DEMO", "[9] High-Drop McPherson Slider Suspension + Tension-Only Bungee!");
     }
 }
 static bool on_load(BaseHost *host)

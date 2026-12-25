@@ -202,6 +202,25 @@ int pcore_world_add_hinge_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anch
     return id;
 }
 
+int pcore_world_add_slider_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anchor_a, Vec3 anchor_b, Vec3 axis_a, Vec3 axis_b, double rest_offset)
+{
+    if (w->joint_count >= PCORE_MAX_JOINTS || body_a < 0 || body_a >= w->body_count)
+        return -1;
+    int id = w->joint_count++;
+    PCoreJoint *j = &w->joints[id];
+    memset(j, 0, sizeof(PCoreJoint));
+    j->active = true;
+    j->type = PCORE_JOINT_SLIDER;
+    j->body_a = body_a;
+    j->body_b = body_b;
+    j->local_anchor_a = anchor_a;
+    j->local_anchor_b = anchor_b;
+    j->data.slider.local_axis_a = axis_a;
+    j->data.slider.local_axis_b = axis_b;
+    j->data.slider.rest_offset = rest_offset;
+    return id;
+}
+
 void pcore_world_set_joint_softness(PCoreWorld *w, int joint_id, double frequency_hz, double damping, bool tension_only)
 {
     if (!w || joint_id < 0 || joint_id >= w->joint_count)
@@ -295,6 +314,15 @@ static void reset_joint_accumulators(PCoreJoint *j)
         j->data.hinge.acc_j[2] = 0.0;
         j->data.hinge.acc_ang_j[0] = 0.0;
         j->data.hinge.acc_ang_j[1] = 0.0;
+    }
+    else if (j->type == PCORE_JOINT_SLIDER)
+    {
+        j->data.slider.acc_j[0] = 0.0;
+        j->data.slider.acc_j[1] = 0.0;
+        j->data.slider.acc_j[2] = 0.0;
+        j->data.slider.acc_ang_j[0] = 0.0;
+        j->data.slider.acc_ang_j[1] = 0.0;
+        j->data.slider.acc_ang_j[2] = 0.0;
     }
 }
 
