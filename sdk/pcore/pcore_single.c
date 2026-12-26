@@ -9,6 +9,7 @@ enum
 };
 static inline Vec3 v3_add(Vec3 a, Vec3 b) { return (Vec3){a.x + b.x, a.y + b.y, a.z + b.z}; }
 static inline Vec3 v3_scale(Vec3 a, double s) { return (Vec3){a.x * s, a.y * s, a.z * s}; }
+static inline Vec3 v3_sub(Vec3 a, Vec3 b) { return (Vec3){a.x - b.x, a.y - b.y, a.z - b.z}; }
 static inline double v3_dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 static inline Vec3 v3_cross(Vec3 a, Vec3 b)
 {
@@ -97,35 +98,74 @@ static double compute_projected_area(const PCoreBody *b, const Vec3 axes[AX_DIM]
     return ax * fabs(v3_dot(axes[AX_X], dir)) + ay * fabs(v3_dot(axes[AX_Y], dir)) + az * fabs(v3_dot(axes[AX_Z], dir));
 }
 
-void pcore_single_step(PCoreBody *b, const PCoreMaterial *mat, double dt, double g, double density)
+/* f(y) = y - 1 + e^(-y)。它就是 "dt - tau*(1-e)" 去掉 tau 因子后的部分。
+   直接算 dt - k_impulse 会在 dt/tau 很小时把两个 dt 量级的数相减，只剩两三位有效数字；
+   小 y 走泰勒展开（y²/2 - y³/6 + y⁴/24 - y⁵/120）就能保住全精度。 */
+static double exp_lag_factor(double y)
+{
+    if (y < 1e-3)
+    {
+        double y2 = y * y;
+        return y2 * (0.5 - y * (1.0 / 6.0) + y2 * (1.0 / 24.0 - y * (1.0 / 120.0)));
+    }
+    return y + expm1(-y);
+}
+
+void pcore_single_step(PCoreBody *b, const PCoreMaterial *mat, double dt, double g, double density,
+                       bool advance_position)
 {
     if (!b->active || b->mass <= 0.0 || b->sleeping)
         return;
     Vec3 axes[AX_DIM];
     pcore_single_quat_axes(b->rot, axes);
-    // 0. 外部持续力与力矩积分
-    b->mom = v3_add(b->mom, v3_scale(b->force, dt));
+    // 0. 外部持续力矩（力不再在这里做一阶欧拉预加，改由下面的闭式解一起吃进去）
     b->ang_mom = v3_add(b->ang_mom, v3_scale(b->torque, dt));
-    // 1. 动态迎风面积与瞬时有效空气阻力 k_eff
+    // 1. 恒力向量：外部持续力 + 匀强重力
+    Vec3 f_total = b->force;
+    f_total.y -= b->mass * g;
+    // 2. 动态迎风面积与瞬时有效空气阻力 k_eff
     double s_proj = compute_projected_area(b, axes);
     double p_mag = v3_len(b->mom);
     double k_eff = density * s_proj * (mat->drag_cd1 + mat->drag_cd2 * (p_mag / b->mass));
-    if (k_eff < 1e-8)
+    /* 阻力小到可以忽略时走精确的匀加速极限，别让 1e-8 的夹底值
+       变成一股一直在偷偷减速的假阻力 */
+    bool no_drag = (k_eff < 1e-8);
+    if (no_drag)
         k_eff = 1e-8;
-    // 2. 闭式解析步进（使用 expm1 避免极小阻力下的大数吃小数）
-    double a = b->mass / k_eff;
-    double inv_k = 1.0 / k_eff;
-    double x = -dt / a;
-    double decay = exp(x);
-    double one_minus = -expm1(x);
-    b->pos.x += (b->mom.x * inv_k) * one_minus;
-    b->mom.x *= decay;
-    b->pos.z += (b->mom.z * inv_k) * one_minus;
-    b->mom.z *= decay;
-    double p_term = -b->mass * a * g;
-    b->pos.y += ((b->mom.y - p_term) * inv_k) * one_minus - a * g * dt;
-    b->mom.y = (b->mom.y - p_term) * decay + p_term;
-    // 3. 纯角动量指数阻尼与四元数积分
+    // 3. 闭式指数解析步进，三轴统一
+    //      dp/dt = F_total - p/tau,        tau = m / k_eff
+    //      p(t)  = p_inf + (p0 - p_inf) e^(-t/tau),          p_inf = F_total * tau
+    //      x(dt) = (p0 - p_inf)/k_eff * (1 - e) + p_inf/m * dt
+    //    把 p_inf 提出来改写成下面三个量，等价但不会在 tau 很大时大数相消：
+    //      k_impulse    = ∫0^dt e^(-t/tau) dt      = tau * (1 - e)      （无阻力 = dt）
+    //      k_lag_scaled = tau * (dt - k_impulse)                       （无阻力 = dt²/2）
+    //      Δx = p0 * k_impulse / m + F_total * k_lag_scaled / m
+    //      p1 = p0 * e + F_total * k_impulse
+    double tau = b->mass / k_eff;
+    double y = dt / tau;
+    double decay;
+    double k_impulse;
+    double k_lag_scaled;
+    if (no_drag)
+    {
+        decay = 1.0;
+        k_impulse = dt;
+        k_lag_scaled = 0.5 * dt * dt;
+    }
+    else
+    {
+        decay = exp(-y);
+        k_impulse = tau * (-expm1(-y));
+        k_lag_scaled = tau * tau * exp_lag_factor(y);
+    }
+    if (advance_position)
+    {
+        Vec3 dpos = v3_add(v3_scale(b->mom, k_impulse / b->mass),
+                           v3_scale(f_total, k_lag_scaled / b->mass));
+        b->pos = v3_add(b->pos, dpos);
+    }
+    b->mom = v3_add(v3_scale(b->mom, decay), v3_scale(f_total, k_impulse));
+    // 4. 纯角动量指数阻尼与四元数积分
     double rot_decay = exp(-(mat->rot_drag * density / b->mass) * dt);
     b->ang_mom = v3_scale(b->ang_mom, rot_decay);
     Vec3 w = pcore_single_ang_vel(b, axes);

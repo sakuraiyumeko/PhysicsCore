@@ -1238,12 +1238,27 @@ static void apply_swept_ccd_clamp(PCoreWorld *w, int body_idx, Vec3 start_pos)
 }
 /* 平方反比引力：把每个源对刚体的吸引力累加到 force 上（每步清空）。
    质量为零的刚体不参与（静态体当锚点用）。 */
-static void apply_gravity_sources(const PCoreWorld *w, PCoreBody *b, int body_idx)
+/* ---- 阶段 A：平方反比引力场的 Yoshida 四阶辛积分 -------------------------
+   一阶版把引力当外力累加进 b->force，再由半隐式欧拉推进，积分器只有一阶，
+   长轨道会明显甩出去。这里改成算子分裂：先单独把光滑引力场用四阶辛格式推 dt，
+   再交给 pcore_single_step 处理匀强重力 / 外部持续力 / 阻尼 / 碰撞约束。
+
+   对称组合（Forest-Ruth / Yoshida）：
+       D(c1) K(d1) D(c2) K(d2) D(c3) K(d3) D(c4)
+   c = { w1/2, (w1+w0)/2, (w1+w0)/2, w1/2 }
+   d = { w1, w0, w1 }
+   w1 = 1/(2 - 2^(1/3)),  w0 = -2^(1/3) / (2 - 2^(1/3))
+   两组常数各自求和都是 1，整体时间步长守恒；d 中出现负系数是四阶格式的固有代价。 */
+
+/* 在当前位置重新评估所有激活引力源的平方反比加速度（不含自作用） */
+static void gravity_accel(const PCoreWorld *w, int body_idx, const PCoreBody *b, Vec3 *out_acc)
 {
-    if (w->gravity_source_count <= 0 || b->mass <= 0.0)
+    out_acc->x = 0.0;
+    out_acc->y = 0.0;
+    out_acc->z = 0.0;
+    if (w->gravity_source_count <= 0)
         return;
     double eps2 = w->gravity_softening * w->gravity_softening;
-    Vec3 acc = {0.0, 0.0, 0.0};
     for (int s = 0; s < w->gravity_source_count; ++s)
     {
         const PCoreGravitySource *g = &w->gravity_sources[s];
@@ -1253,20 +1268,72 @@ static void apply_gravity_sources(const PCoreWorld *w, PCoreBody *b, int body_id
             continue; /* 不自己吸自己 */
         Vec3 src = g->pos;
         if (g->body_id >= 0 && g->body_id < w->body_count && w->bodies[g->body_id].active)
-            src = w->bodies[g->body_id].pos;
+            src = w->bodies[g->body_id].pos; /* 跟随刚体的源 */
         Vec3 d = v3_sub(src, b->pos);
         double r2 = v3_dot(d, d) + eps2;
         if (r2 < 1e-12)
             continue;
-        double inv_r3 = 1.0 / (r2 * sqrt(r2));
-        double k = g->mu * inv_r3;
-        acc.x += d.x * k;
-        acc.y += d.y * k;
-        acc.z += d.z * k;
+        double k = g->mu / (r2 * sqrt(r2)); /* mu / r^3 */
+        out_acc->x += d.x * k;
+        out_acc->y += d.y * k;
+        out_acc->z += d.z * k;
     }
-    b->force.x += acc.x * b->mass;
-    b->force.y += acc.y * b->mass;
-    b->force.z += acc.z * b->mass;
+}
+
+/* 位置漂移：x += p/m * h */
+static void gravity_drift(PCoreWorld *w, double h)
+{
+    for (int i = 0; i < w->body_count; ++i)
+    {
+        PCoreBody *b = &w->bodies[i];
+        if (!b->active || b->sleeping || b->mass <= 0.0)
+            continue;
+        double h_over_m = h / b->mass;
+        b->pos.x += b->mom.x * h_over_m;
+        b->pos.y += b->mom.y * h_over_m;
+        b->pos.z += b->mom.z * h_over_m;
+    }
+}
+
+/* 速度踢动：p += F(x) * h，先把所有加速度算完再统一更新，
+   这样 N 体模式下每个刚体看到的都是同一时刻的邻居位置（不是 Gauss-Seidel 顺序） */
+static void gravity_kick(PCoreWorld *w, double h)
+{
+    Vec3 acc[PCORE_MAX_BODIES];
+    for (int i = 0; i < w->body_count; ++i)
+    {
+        PCoreBody *b = &w->bodies[i];
+        if (!b->active || b->sleeping || b->mass <= 0.0)
+            continue;
+        gravity_accel(w, i, b, &acc[i]);
+    }
+    for (int i = 0; i < w->body_count; ++i)
+    {
+        PCoreBody *b = &w->bodies[i];
+        if (!b->active || b->sleeping || b->mass <= 0.0)
+            continue;
+        double hm = b->mass * h;
+        b->mom.x += acc[i].x * hm;
+        b->mom.y += acc[i].y * hm;
+        b->mom.z += acc[i].z * hm;
+    }
+}
+
+/* 对一个子步 dt 施加四阶辛引力推进（没有引力源时直接返回） */
+static void integrate_gravity_yoshida(PCoreWorld *w, double dt)
+{
+    if (!w || w->gravity_source_count <= 0 || dt <= 0.0)
+        return;
+    static const double c[4] = {0.6756035959798288, -0.1756035959798288,
+                                -0.1756035959798288, 0.6756035959798288};
+    static const double d[3] = {1.3512071919596578, -1.7024143839193154,
+                                1.3512071919596578};
+    for (int stage = 0; stage < 3; ++stage)
+    {
+        gravity_drift(w, c[stage] * dt);
+        gravity_kick(w, d[stage] * dt);
+    }
+    gravity_drift(w, c[3] * dt);
 }
 
 int pcore_world_add_gravity_source(PCoreWorld *w, Vec3 pos, double mu)
@@ -1375,6 +1442,9 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
         return;
     if (solver_iterations < PCORE_MIN_SOLVER_ITERS)
         solver_iterations = PCORE_MIN_SOLVER_ITERS;
+    /* 阶段 A：光滑保守引力场单独用四阶辛格式推进（算子分裂） */
+    integrate_gravity_yoshida(w, dt);
+    /* 阶段 B：匀强重力 / 外力 / 阻尼 / 旋转 / CCD / 碰撞与约束 */
     int sap_indices[PCORE_MAX_BODIES];
     int sap_count = 0;
     for (int i = 0; i < w->body_count; ++i)
@@ -1385,8 +1455,9 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
         if (!b->sleeping && b->mass > 0.0)
         {
             Vec3 old_pos = b->pos;
-            apply_gravity_sources(w, b, i);
-            pcore_single_step(b, &w->materials[b->mat_id], dt, w->gravity, w->medium_density);
+            /* 有引力源时自由飞行已由阶段 A 推进，这里只处理力与阻尼 */
+            pcore_single_step(b, &w->materials[b->mat_id], dt, w->gravity, w->medium_density,
+                              w->gravity_source_count == 0);
             if (b->ccd_motion_threshold > 0.0)
             {
                 apply_swept_ccd_clamp(w, i, old_pos);
