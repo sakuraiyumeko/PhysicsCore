@@ -57,6 +57,14 @@ typedef struct
     const struct PCoreShapeAsset *child_asset;
 } PCoreCompoundChild;
 
+/* 凸包面：局部空间半空间 n·x <= offset，n 指向凸包外部。
+   命名有意避开已有的 PCorePlane（那是世界的无限大平面）。 */
+typedef struct
+{
+    Vec3 normal;
+    double offset;
+} PCoreConvexPlane;
+
 typedef struct PCoreShapeAsset
 {
     bool active;
@@ -72,6 +80,9 @@ typedef struct PCoreShapeAsset
        只用于渲染与调试显示，碰撞不走它。 */
     int *convex_edges;
     int convex_edge_count;
+    /* 凸包半空间平面（Cyrus-Beck 射线裁剪用）；顶点过多时不生成，走 GJK 回退 */
+    PCoreConvexPlane *convex_planes;
+    int convex_plane_count;
     PCoreCompoundChild children[PCORE_MAX_COMPOUND_CHILDREN];
     int child_count;
     PCoreAABB local_aabb;

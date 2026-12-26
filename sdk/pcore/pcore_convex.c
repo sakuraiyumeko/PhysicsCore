@@ -562,6 +562,69 @@ static bool convex_ray_march(const PCoreBody *b, const Vec3 axes[3], Vec3 orig, 
     return true;
 }
 
+/* Cyrus-Beck：把射线变换到刚体局部空间，对所有半空间平面做裁剪。
+   n·x <= offset（n 朝外），进入面用 denom < 0 判定。 */
+static bool convex_ray_cyrus_beck(const PCoreBody *b, const Vec3 axes[3], Vec3 orig, Vec3 nd,
+                                 double t_limit, double *out_t, Vec3 *out_n)
+{
+    const PCoreShapeAsset *asset = b->shape_asset;
+    Vec3 o = world_to_local(b, axes, orig);
+    Vec3 d = dir_world_to_local(axes, nd);
+
+    double t_enter = 0.0;
+    double t_exit = t_limit;
+    int enter_plane = -1;
+
+    for (int i = 0; i < asset->convex_plane_count; ++i)
+    {
+        const PCoreConvexPlane *pl = &asset->convex_planes[i];
+        double denom = v3_dot(pl->normal, d);
+        double num = pl->offset - v3_dot(pl->normal, o);
+        if (fabs(denom) < CONVEX_EPS)
+        {
+            /* 射线平行于这个面：只要起点在面外侧就永远进不去 */
+            if (num < 0.0)
+                return false;
+            continue;
+        }
+        double t = num / denom;
+        if (denom < 0.0)
+        {
+            if (t > t_enter)
+            {
+                t_enter = t;
+                enter_plane = i;
+            }
+        }
+        else if (t < t_exit)
+        {
+            t_exit = t;
+        }
+        if (t_enter > t_exit)
+            return false;
+    }
+    if (t_enter > t_limit || t_enter > t_exit)
+        return false;
+
+    Vec3 nrm;
+    if (enter_plane >= 0)
+    {
+        nrm = dir_local_to_world(axes, asset->convex_planes[enter_plane].normal);
+        double L = v3_len(nrm);
+        nrm = (L > CONVEX_EPS) ? v3_scale(nrm, 1.0 / L) : v3_scale(nd, -1.0);
+    }
+    else
+    {
+        /* 起点已经在凸包内部（没有任何进入面被更新）：退回质心向外方向 */
+        Vec3 outward = v3_sub(orig, b->pos);
+        double L = v3_len(outward);
+        nrm = (L > CONVEX_EPS) ? v3_scale(outward, 1.0 / L) : v3_scale(nd, -1.0);
+    }
+    *out_t = t_enter;
+    *out_n = nrm;
+    return true;
+}
+
 bool pcore_convex_raycast(const PCoreBody *b, Vec3 orig, Vec3 dir, double max_dist,
                           double *out_t, Vec3 *out_n)
 {
@@ -580,6 +643,18 @@ bool pcore_convex_raycast(const PCoreBody *b, Vec3 orig, Vec3 dir, double max_di
 
     Vec3 axes[3];
     pcore_single_quat_axes(b->rot, axes);
+
+    /* 有平面表就走解析裁剪（快且精确），否则回退到采样 + 二分的 GJK 步进 */
+    if (b->shape_asset->convex_planes && b->shape_asset->convex_plane_count > 0)
+    {
+        double t_cb = 0.0;
+        Vec3 n_cb;
+        if (!convex_ray_cyrus_beck(b, axes, orig, nd, t_limit, &t_cb, &n_cb))
+            return false;
+        *out_t = t_cb / dir_len;
+        *out_n = n_cb;
+        return true;
+    }
 
     double t_hit = 0.0;
     if (!convex_ray_march(b, axes, orig, nd, t0, t1, &t_hit))

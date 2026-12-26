@@ -274,9 +274,15 @@ int pcore_world_create_mesh_shape(PCoreWorld *w, const Vec3 *vertices, int verte
 
 /* 用“三点定面 + 全点同侧”暴力枚举凸包面，再去重出棱表。
    顶点数超过 PCORE_CONVEX_FACET_MAX_VERTS 时直接放弃（碰撞完全不受影响）。 */
-static int *build_convex_edges(const Vec3 *verts, int n, int *out_count)
+/* 用"三点定面 + 全点同侧"暴力枚举凸包面，一次算出棱表和半空间平面表。
+   顶点数超过 PCORE_CONVEX_FACET_MAX_VERTS 时直接放弃（碰撞不受影响，射线走 GJK 回退）。
+   平面约定：n_local 指向凸包外部，n_local·x_local <= offset。 */
+static int *build_convex_topology(const Vec3 *verts, int n, int *out_edge_count,
+                                  PCoreConvexPlane **out_planes, int *out_plane_count)
 {
-    *out_count = 0;
+    *out_edge_count = 0;
+    *out_planes = NULL;
+    *out_plane_count = 0;
     if (n < 4 || n > PCORE_CONVEX_FACET_MAX_VERTS)
         return NULL;
 
@@ -296,6 +302,7 @@ static int *build_convex_edges(const Vec3 *verts, int n, int *out_count)
     const double tol = 1e-9 * scale;
 
     Vec3 facet_n[PCORE_CONVEX_FACET_MAX];
+    double facet_d[PCORE_CONVEX_FACET_MAX];
     int facet_i[PCORE_CONVEX_FACET_MAX][PCORE_TRI_INDICES];
     int facet_count = 0;
 
@@ -309,7 +316,7 @@ static int *build_convex_edges(const Vec3 *verts, int n, int *out_count)
                 Vec3 e2 = {verts[k].x - verts[i].x, verts[k].y - verts[i].y, verts[k].z - verts[i].z};
                 Vec3 nr = {e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x};
                 double nl = sqrt(nr.x * nr.x + nr.y * nr.y + nr.z * nr.z);
-                if (nl <= tol)
+                if (nl <= tol) /* 共线退化三元组 */
                     continue;
                 nr.x /= nl;
                 nr.y /= nl;
@@ -329,10 +336,12 @@ static int *build_convex_edges(const Vec3 *verts, int n, int *out_count)
                 if (mx <= tol)
                 {
                     facet_n[facet_count] = nr;
+                    facet_d[facet_count] = d;
                 }
                 else if (mn >= -tol)
                 {
                     facet_n[facet_count] = (Vec3){-nr.x, -nr.y, -nr.z};
+                    facet_d[facet_count] = -d;
                 }
                 else
                 {
@@ -348,6 +357,43 @@ static int *build_convex_edges(const Vec3 *verts, int n, int *out_count)
     if (facet_count == 0)
         return NULL;
 
+    /* ---- 半空间平面：按法线去重 ---- */
+    PCoreConvexPlane *planes = (PCoreConvexPlane *)malloc(sizeof(PCoreConvexPlane) * PCORE_CONVEX_FACET_MAX);
+    int plane_count = 0;
+    if (planes)
+    {
+        for (int f = 0; f < facet_count; ++f)
+        {
+            bool dup = false;
+            for (int q = 0; q < plane_count; ++q)
+            {
+                double dot = planes[q].normal.x * facet_n[f].x + planes[q].normal.y * facet_n[f].y +
+                             planes[q].normal.z * facet_n[f].z;
+                if (dot > 1.0 - 1e-6)
+                {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup)
+            {
+                planes[plane_count].normal = facet_n[f];
+                planes[plane_count].offset = facet_d[f];
+                plane_count++;
+            }
+        }
+        if (plane_count > 0)
+        {
+            *out_planes = planes;
+            *out_plane_count = plane_count;
+        }
+        else
+        {
+            free(planes);
+        }
+    }
+
+    /* ---- 棱表：剔除三角剖分留下的共面对角线 ---- */
     enum { EDGE_MAX = PCORE_CONVEX_FACET_MAX * PCORE_TRI_INDICES };
     int ea[EDGE_MAX];
     int eb[EDGE_MAX];
@@ -399,7 +445,6 @@ static int *build_convex_edges(const Vec3 *verts, int n, int *out_count)
     int keep = 0;
     for (int q = 0; q < edge_total; ++q)
     {
-        /* 只有两个面共享、而且两面共面 -> 三角剖分留下的对角线，丢 */
         bool coplanar = (eu[q] >= 2) &&
                         (fabs(en1[q].x * en2[q].x + en1[q].y * en2[q].y + en1[q].z * en2[q].z) > 1.0 - 1e-6);
         if (coplanar)
@@ -413,7 +458,7 @@ static int *build_convex_edges(const Vec3 *verts, int n, int *out_count)
         free(out);
         return NULL;
     }
-    *out_count = keep;
+    *out_edge_count = keep;
     return out;
 }
 
@@ -456,7 +501,8 @@ int pcore_world_create_convex_shape(PCoreWorld *w, const Vec3 *vertices, int ver
     s->type = PCORE_SHAPE_CONVEX;
     s->convex_verts = vcopy;
     s->convex_vert_count = vertex_count;
-    s->convex_edges = build_convex_edges(vcopy, vertex_count, &s->convex_edge_count);
+    s->convex_edges = build_convex_topology(vcopy, vertex_count, &s->convex_edge_count,
+                                            &s->convex_planes, &s->convex_plane_count);
     s->local_aabb.min = min_p;
     s->local_aabb.max = max_p;
     s->half_extents = (Vec3){
@@ -550,8 +596,14 @@ bool pcore_world_destroy_shape(PCoreWorld *w, int shape_id)
         free(s->convex_edges);
         s->convex_edges = NULL;
     }
+    if (s->convex_planes)
+    {
+        free(s->convex_planes);
+        s->convex_planes = NULL;
+    }
     s->convex_vert_count = 0;
     s->convex_edge_count = 0;
+    s->convex_plane_count = 0;
     if (s->type == PCORE_SHAPE_COMPOUND)
     {
         for (int c = 0; c < s->child_count && c < PCORE_MAX_COMPOUND_CHILDREN; ++c)
@@ -587,8 +639,14 @@ void pcore_world_clear_shapes(PCoreWorld *w)
             free(w->shapes[i].convex_edges);
             w->shapes[i].convex_edges = NULL;
         }
+        if (w->shapes[i].convex_planes)
+        {
+            free(w->shapes[i].convex_planes);
+            w->shapes[i].convex_planes = NULL;
+        }
         w->shapes[i].convex_vert_count = 0;
         w->shapes[i].convex_edge_count = 0;
+        w->shapes[i].convex_plane_count = 0;
         w->shapes[i].child_count = 0;
         memset(w->shapes[i].children, 0, sizeof(w->shapes[i].children));
         w->shapes[i].active = false;
@@ -1249,7 +1307,10 @@ static void gravity_accel(const PCoreWorld *w, int body_idx, const PCoreBody *b,
     out_acc->z = 0.0;
     if (w->gravity_source_count <= 0)
         return;
+    /* 匀强重力也一起进四阶辛格式：这样"中心天体 + 地面重力"的混合场里
+       自由落体不会有每步 ½gΔt² 的位置截断误差 */
     double eps2 = w->gravity_softening * w->gravity_softening;
+    out_acc->y -= w->gravity;
     for (int s = 0; s < w->gravity_source_count; ++s)
     {
         const PCoreGravitySource *g = &w->gravity_sources[s];
@@ -1446,8 +1507,10 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
         if (!b->sleeping && b->mass > 0.0)
         {
             Vec3 old_pos = b->pos;
-            /* 有引力源时自由飞行已由阶段 A 推进，这里只处理力与阻尼 */
-            pcore_single_step(b, &w->materials[b->mat_id], dt, w->gravity, w->medium_density,
+            /* 有引力源时：自由飞行与匀强重力都已经由阶段 A 的四阶辛格式处理过，
+               这里的 g 必须传 0，否则匀强重力会被算两遍 */
+            pcore_single_step(b, &w->materials[b->mat_id], dt,
+                              (w->gravity_source_count > 0) ? 0.0 : w->gravity, w->medium_density,
                               w->gravity_source_count == 0);
             if (b->ccd_motion_threshold > 0.0)
             {

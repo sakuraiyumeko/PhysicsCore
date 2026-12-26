@@ -374,25 +374,12 @@ static void solve_slider_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
         }
     }
 }
+/* 关节姿态纠偏：世界系左乘增量，走精确指数映射。
+   原来的一阶增量在大角度纠偏时会掉模长、偏方向（一阶误差 O(|dθ|²)），
+   exp map 对任意角度都精确。 */
 static void quat_integrate_small_angle(Quat *q, Vec3 dtheta)
 {
-    Quat dq = {
-        0.5 * (-dtheta.x * q->x - dtheta.y * q->y - dtheta.z * q->z),
-        0.5 * (dtheta.x * q->w + dtheta.y * q->z - dtheta.z * q->y),
-        0.5 * (-dtheta.x * q->z + dtheta.y * q->w + dtheta.z * q->x),
-        0.5 * (dtheta.x * q->y - dtheta.y * q->x + dtheta.z * q->w)};
-    q->w += dq.w;
-    q->x += dq.x;
-    q->y += dq.y;
-    q->z += dq.z;
-    double n = sqrt(q->w * q->w + q->x * q->x + q->y * q->y + q->z * q->z);
-    if (n > 1e-12)
-    {
-        q->w /= n;
-        q->x /= n;
-        q->y /= n;
-        q->z /= n;
-    }
+    *q = pcore_quat_mul(pcore_quat_from_rotvec(dtheta), *q);
 }
 void pcore_joint_solve_velocity(PCoreBody *bodies, PCoreJoint *j, double dt)
 {

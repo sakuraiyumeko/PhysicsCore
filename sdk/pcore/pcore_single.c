@@ -60,6 +60,15 @@ void pcore_single_apply_force(PCoreBody *b, Vec3 force, Vec3 r)
     b->force = v3_add(b->force, force);
     b->torque = v3_add(b->torque, v3_cross(r, force));
 }
+/* 把任意角动量按步初体轴系惯量逆映射成世界系角速度 */
+static inline Vec3 ang_vel_from_L(const PCoreBody *b, const Vec3 axes[AX_DIM], Vec3 L)
+{
+    double lx = v3_dot(L, axes[AX_X]) * b->inv_inertia_b.x;
+    double ly = v3_dot(L, axes[AX_Y]) * b->inv_inertia_b.y;
+    double lz = v3_dot(L, axes[AX_Z]) * b->inv_inertia_b.z;
+    return v3_add(v3_add(v3_scale(axes[AX_X], lx), v3_scale(axes[AX_Y], ly)), v3_scale(axes[AX_Z], lz));
+}
+
 static double compute_projected_area(const PCoreBody *b, const Vec3 axes[AX_DIM])
 {
     if (b->shape == PCORE_SHAPE_SPHERE)
@@ -110,8 +119,7 @@ void pcore_single_step(PCoreBody *b, const PCoreMaterial *mat, double dt, double
         return;
     Vec3 axes[AX_DIM];
     pcore_single_quat_axes(b->rot, axes);
-    // 0. 外部持续力矩（力不再在这里做一阶欧拉预加，改由下面的闭式解一起吃进去）
-    b->ang_mom = v3_add(b->ang_mom, v3_scale(b->torque, dt));
+    // 0. 外力与力矩都不再在步首做一阶欧拉预加：力在同一条闭式解里，力矩在下面第 4 步的闭式解里
     // 1. 恒力向量：外部持续力 + 匀强重力
     Vec3 f_total = b->force;
     f_total.y -= b->mass * g;
@@ -157,25 +165,36 @@ void pcore_single_step(PCoreBody *b, const PCoreMaterial *mat, double dt, double
         b->pos = v3_add(b->pos, dpos);
     }
     b->mom = v3_add(v3_scale(b->mom, decay), v3_scale(f_total, k_impulse));
-    // 4. 纯角动量指数阻尼与四元数积分
-    double rot_decay = exp(-(mat->rot_drag * density / b->mass) * dt);
-    b->ang_mom = v3_scale(b->ang_mom, rot_decay);
-    Vec3 w = pcore_single_ang_vel(b, axes);
-    Quat dq = {
-        0.5 * (-w.x * b->rot.x - w.y * b->rot.y - w.z * b->rot.z),
-        0.5 * (w.x * b->rot.w + w.y * b->rot.z - w.z * b->rot.y),
-        0.5 * (-w.x * b->rot.z + w.y * b->rot.w + w.z * b->rot.x),
-        0.5 * (w.x * b->rot.y - w.y * b->rot.x + w.z * b->rot.w)};
-    b->rot.w += dq.w * dt;
-    b->rot.x += dq.x * dt;
-    b->rot.y += dq.y * dt;
-    b->rot.z += dq.z * dt;
-    double qn = sqrt(b->rot.w * b->rot.w + b->rot.x * b->rot.x + b->rot.y * b->rot.y + b->rot.z * b->rot.z);
-    if (qn > 1e-12)
+    // 4. 恒定力矩 + 旋转阻尼的闭式解，姿态用指数映射一次性左乘
+    //    dL/dt = tau - gamma*L,  gamma = rot_drag * rho / m
+    //    L1  = L0 e^(-y) + tau * (1 - e^(-y)) / gamma
+    //    L̄   = L0*phi1 + tau*phi2  （子步内平均角动量，phi1 = (1-e)/y，
+    //                              phi2 = (y-1+e)/(gamma*y) = exp_lag_factor(y)/(gamma*y)）
+    //    q   <- rotvec( Ī⁻¹ L̄ · dt ) ⊗ q
+    double gamma = (mat->rot_drag * density) / b->mass;
+    Vec3 L0 = b->ang_mom;
+    Vec3 L1;
+    Vec3 Lavg;
+    if (gamma > 1e-12)
     {
-        b->rot.w /= qn;
-        b->rot.x /= qn;
-        b->rot.y /= qn;
-        b->rot.z /= qn;
+        double y = gamma * dt;
+        double one_minus = -expm1(-y);
+        L1 = v3_add(v3_scale(L0, exp(-y)), v3_scale(b->torque, one_minus / gamma));
+        double phi1 = one_minus / y;
+        double phi2 = exp_lag_factor(y) / (gamma * y);
+        Lavg = v3_add(v3_scale(L0, phi1), v3_scale(b->torque, phi2));
+    }
+    else
+    {
+        /* 无阻尼：L 线性增长，平均角动量取中点（精确二阶） */
+        L1 = v3_add(L0, v3_scale(b->torque, dt));
+        Lavg = v3_add(L0, v3_scale(b->torque, 0.5 * dt));
+    }
+    b->ang_mom = L1;
+    {
+        /* 本步内冻结步初的世界系惯量张量方向（axes 就是步初的体轴） */
+        Vec3 w_bar = ang_vel_from_L(b, axes, Lavg);
+        Vec3 theta = v3_scale(w_bar, dt);
+        b->rot = pcore_quat_mul(pcore_quat_from_rotvec(theta), b->rot);
     }
 }

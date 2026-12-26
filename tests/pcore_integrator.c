@@ -134,12 +134,11 @@ static void test_source_path_consistency(void)
     double t = steps * dt;
     double expect = 50.0 - 0.5 * g * t * t;
     double got = pos(w, b).y;
-    /* 算子分裂下匀强重力只作为阶段 B 的冲量踢动，位置少了每步 ½gΔt² 的项，
-       偏差应该正好等于 N·½gΔt²。这里断言它是这个可预测值，而不是随便一个数。 */
-    double predicted = 0.5 * g * dt * dt * (double)steps;
+    /* 匀强重力现在和平方反比引力一起走四阶辛格式，
+       混合场里的自由落体应该和解析抛物线一致，不再有 N·½gΔt² 的截断项 */
     char buf[192];
-    snprintf(buf, sizeof(buf), "偏差 %.6f，解析预测 N·½gΔt² = %.6f", got - expect, predicted);
-    check("分裂路径的偏差等于解析预测的一阶项", fabs((got - expect) - predicted) < 0.05 * predicted, buf);
+    snprintf(buf, sizeof(buf), "实测 %.12f 解析 %.12f 差 %.2e", got, expect, fabs(got - expect));
+    check("混合引力场下自由落体与解析一致（<1e-12）", fabs(got - expect) < 1e-12, buf);
     pcore_sdk_destroy_world(w);
 }
 

@@ -1,0 +1,574 @@
+/* ============================================================================
+   pcore 解析解升级验收套件
+   四个维度：性能基准 / 准确度量化 / 边界与正确性 / 回归
+
+   编译：
+     gcc -O2 -std=c11 -Wall -Wextra -Iinclude -Isdk/pcore -lm
+         test_analytical_upgrade.c sdk/pcore/ 下的全部源文件
+   运行：
+     ./build/upgrade_test
+   全绿时退出码 0。
+   ============================================================================ */
+#include "pcore_api.h"
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+#define PI_VAL 3.14159265358979323846
+
+static int g_fail = 0;
+static int g_pass = 0;
+
+static void check(const char *name, int ok, const char *detail)
+{
+    printf("%-52s %s  %s\n", name, ok ? "PASS" : "FAIL", detail ? detail : "");
+    if (ok)
+        g_pass++;
+    else
+        g_fail++;
+}
+
+static double now_ms(void)
+{
+    return (double)clock() * 1000.0 / (double)CLOCKS_PER_SEC;
+}
+
+/* 简单确定性随机数 */
+static unsigned long g_seed = 12345;
+static double rnd(void)
+{
+    g_seed = (g_seed * 1103515245UL + 12345UL) & 0x7FFFFFFFUL;
+    return (double)g_seed / (double)0x7FFFFFFFUL;
+}
+
+static PCoreWorld *mk_world(double g, double density)
+{
+    PCoreWorld *w = pcore_sdk_create_world(g, density);
+    pcore_sdk_init_tables(w);
+    return w;
+}
+
+static PCoreVec3 v3(double x, double y, double z)
+{
+    PCoreVec3 v = {x, y, z};
+    return v;
+}
+
+static double len3(PCoreVec3 a) { return sqrt(a.x * a.x + a.y * a.y + a.z * a.z); }
+
+/* 正二十面体：12 顶点，20 面 */
+static void icosahedron(PCoreVec3 *out)
+{
+    const double t = (1.0 + sqrt(5.0)) / 2.0;
+    const double k = 1.0 / sqrt(1.0 + t * t);
+    PCoreVec3 v[12] = {
+        {-1, t, 0}, {1, t, 0}, {-1, -t, 0}, {1, -t, 0},
+        {0, -1, t}, {0, 1, t}, {0, -1, -t}, {0, 1, -t},
+        {t, 0, -1}, {t, 0, 1}, {-t, 0, -1}, {-t, 0, 1}};
+    for (int i = 0; i < 12; ++i)
+        out[i] = v3(v[i].x * k, v[i].y * k, v[i].z * k);
+}
+
+/* ============================ 1. 性能基准 ============================ */
+
+static void bench_raycast(void)
+{
+    const int RAYS = 100000;
+    PCoreVec3 ico[12];
+    icosahedron(ico);
+
+    /* (a) 12 顶点，有平面表 -> Cyrus-Beck */
+    PCoreWorld *w = mk_world(0.0, 0.0);
+    pcore_sdk_register_material(w, 0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    int s1 = pcore_sdk_create_convex_shape(w, ico, 12);
+    pcore_sdk_add_body_with_shape(w, s1, v3(0, 0, 0), 0.0, 0);
+
+    PCoreRayHitInfo hit;
+    int hits1 = 0;
+    double t0 = now_ms();
+    for (int i = 0; i < RAYS; ++i)
+    {
+        double a = rnd() * 2.0 * PI_VAL;
+        double b = (rnd() - 0.5) * PI_VAL;
+        PCoreVec3 origin = v3(6.0 * cos(a) * cos(b), 6.0 * sin(b), 6.0 * cos(a) * sin(b) * -1.0);
+        PCoreVec3 dir = v3(-origin.x, -origin.y, -origin.z);
+        if (pcore_sdk_raycast(w, origin, dir, 20.0, 0xFFFFFFFFu, &hit) && hit.body_id >= 0)
+            hits1++;
+    }
+    double ms_cb = now_ms() - t0;
+    pcore_sdk_destroy_world(w);
+
+    /* (b) 同一形状 + 13 个内部/共面冗余点 = 25 顶点 > 24 -> GJK 步进回退 */
+    PCoreVec3 big[25];
+    for (int i = 0; i < 12; ++i)
+        big[i] = ico[i];
+    for (int i = 0; i < 10; ++i)
+    { /* 内部点：朝原点收缩 */
+        big[12 + i] = v3(ico[i].x * 0.4, ico[i].y * 0.4, ico[i].z * 0.4);
+    }
+    for (int i = 0; i < 3; ++i)
+    { /* 与已有面共面的冗余点（落在二十面体某个棱的中点附近） */
+        big[22 + i] = v3((ico[i].x + ico[i + 1].x) * 0.45, (ico[i].y + ico[i + 1].y) * 0.45,
+                         (ico[i].z + ico[i + 1].z) * 0.45);
+    }
+    w = mk_world(0.0, 0.0);
+    pcore_sdk_register_material(w, 0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    int s2 = pcore_sdk_create_convex_shape(w, big, 25);
+    pcore_sdk_add_body_with_shape(w, s2, v3(0, 0, 0), 0.0, 0);
+
+    g_seed = 12345; /* 同样的随机序列 */
+    int hits2 = 0;
+    t0 = now_ms();
+    for (int i = 0; i < RAYS; ++i)
+    {
+        double a = rnd() * 2.0 * PI_VAL;
+        double b = (rnd() - 0.5) * PI_VAL;
+        PCoreVec3 origin = v3(6.0 * cos(a) * cos(b), 6.0 * sin(b), 6.0 * cos(a) * sin(b) * -1.0);
+        PCoreVec3 dir = v3(-origin.x, -origin.y, -origin.z);
+        if (pcore_sdk_raycast(w, origin, dir, 20.0, 0xFFFFFFFFu, &hit) && hit.body_id >= 0)
+            hits2++;
+    }
+    double ms_gjk = now_ms() - t0;
+    pcore_sdk_destroy_world(w);
+
+    char buf[256];
+    snprintf(buf, sizeof(buf), "Cyrus-Beck %.1f ms / GJK 回退 %.1f ms，加速比 %.1fx（命中 %d vs %d）",
+             ms_cb, ms_gjk, (ms_cb > 0.01) ? (ms_gjk / ms_cb) : 0.0, hits1, hits2);
+    check("10 万条射线：解析路径显著快于 GJK 回退", ms_cb > 0.0 && ms_gjk > ms_cb, buf);
+    printf("    [参考] 两条路径命中数应当接近（同几何、同随机序列）: 差 %d\n",
+           (hits1 > hits2) ? (hits1 - hits2) : (hits2 - hits1));
+}
+
+static void bench_rotation(void)
+{
+    PCoreWorld *w = mk_world(0.0, 1.0);
+    pcore_sdk_register_material(w, 0, 0.0, 0.0, 0.0, 0.0, 2.0);
+    int b = pcore_sdk_add_box(w, v3(0, 0, 0), v3(0.5, 0.3, 0.2), 2.0, 0);
+    const int STEPS = 1000000;
+    double t0 = now_ms();
+    for (int i = 0; i < STEPS; ++i)
+    {
+        pcore_sdk_apply_torque(w, b, v3(1.0, 0.4, -0.7));
+        pcore_sdk_step(w, 1.0 / 2000.0, 1, 1);
+    }
+    double ms = now_ms() - t0;
+    PCoreVec3 p;
+    PCoreQuat q;
+    pcore_sdk_get_transform(w, b, &p, &q);
+    double qn = sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
+    char buf[256];
+    snprintf(buf, sizeof(buf), "%d 步耗时 %.1f ms（%.2f µs/步），末态 ‖q‖=%.15f", STEPS, ms,
+             ms * 1000.0 / STEPS, qn);
+    check("百万步带力矩+阻尼旋转积分", ms > 0.0 && fabs(qn - 1.0) < 1e-13, buf);
+    pcore_sdk_destroy_world(w);
+}
+
+/* ============================ 2. 准确度量化 ============================ */
+
+static void test_angular_analytic(void)
+{
+    const double m = 2.0, r = 0.5, tau = 3.0, gamma = 2.0;
+    const double dt = 1.0 / 2000.0;
+    const int steps = 2000;
+    const double I = 0.4 * m * r * r; /* 球：I = 2/5 m r² */
+
+    PCoreWorld *w = mk_world(0.0, 1.0); /* density = 1 */
+    /* gamma = rot_drag * density / m */
+    pcore_sdk_register_material(w, 0, 0.0, 0.0, 0.0, 0.0, gamma * m);
+    int b = pcore_sdk_add_sphere(w, v3(0, 0, 0), r, m, 0);
+
+    PCoreVec3 p0;
+    PCoreQuat q0;
+    pcore_sdk_get_transform(w, b, &p0, &q0);
+    double angle = 0.0;
+    for (int i = 0; i < steps; ++i)
+    {
+        pcore_sdk_apply_torque(w, b, v3(tau, 0, 0));
+        pcore_sdk_step(w, dt, 1, 1);
+        PCoreVec3 p1;
+        PCoreQuat q1;
+        pcore_sdk_get_transform(w, b, &p1, &q1);
+        /* q_step = q1 ⊗ conj(q0)，转角 = 2 atan2(|v|, |w|) */
+        double aw = q1.w, ax = q1.x, ay = q1.y, az = q1.z;
+        double bw = q0.w, bx = -q0.x, by = -q0.y, bz = -q0.z;
+        double sw = aw * bw - ax * bx - ay * by - az * bz;
+        double sx = aw * bx + bw * ax + (ay * bz - az * by);
+        double sy = aw * by + bw * ay + (az * bx - ax * bz);
+        double sz = aw * bz + bw * az + (ax * by - ay * bx);
+        angle += 2.0 * atan2(sqrt(sx * sx + sy * sy + sz * sz), fabs(sw));
+        q0 = q1;
+    }
+    double t = steps * dt;
+    double theta = (tau / (I * gamma)) * (t - (1.0 - exp(-gamma * t)) / gamma);
+    double rel = fabs(angle - theta) / theta;
+
+    PCoreVec3 pf;
+    PCoreQuat qf;
+    pcore_sdk_get_transform(w, b, &pf, &qf);
+    double qn = sqrt(qf.w * qf.w + qf.x * qf.x + qf.y * qf.y + qf.z * qf.z);
+
+    char buf[256];
+    snprintf(buf, sizeof(buf), "θ=%.12f 解析 %.12f 相对误差 %.2e", angle, theta, rel);
+    check("恒定力矩+阻尼：转角对齐解析解（<1e-11）", rel < 1e-11, buf);
+    snprintf(buf, sizeof(buf), "|‖q‖-1| = %.3e", fabs(qn - 1.0));
+    check("四元数模长漂移（<1e-14）", fabs(qn - 1.0) < 1e-14, buf);
+    pcore_sdk_destroy_world(w);
+}
+
+/* 正八面体：8 个面，法线 (±1,±1,±1)/√3，offset = 1/√3 */
+static void test_octahedron_raycast(void)
+{
+    PCoreVec3 oct[6] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+    PCoreWorld *w = mk_world(0.0, 0.0);
+    pcore_sdk_register_material(w, 0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    int s = pcore_sdk_create_convex_shape(w, oct, 6);
+    int body = pcore_sdk_add_body_with_shape(w, s, v3(0, 0, 0), 0.0, 0);
+
+    PCoreRayHitInfo hit;
+    char buf[256];
+
+    /* 打在面的内部（x+y+z=1 面）：法线唯一，距离可解析。
+       注意别打在顶点或棱上 —— 那里相邻面共点，法线本来就不唯一。 */
+    int h = pcore_sdk_raycast(w, v3(0.3, 5.0, 0.2), v3(0, -1, 0), 10.0, 0xFFFFFFFFu, &hit);
+    double nx = 1.0 / sqrt(3.0);
+    snprintf(buf, sizeof(buf), "距离 %.15f（解析 4.5），法线 (%.15f %.15f %.15f)", hit.distance, hit.normal.x,
+             hit.normal.y, hit.normal.z);
+    check("八面体：垂直射线距离与法线精确",
+          h && hit.body_id == body && fabs(hit.distance - 4.5) < 1e-12 && fabs(hit.normal.x - nx) < 1e-12 &&
+              fabs(hit.normal.y - nx) < 1e-12 && fabs(hit.normal.z - nx) < 1e-12,
+          buf);
+
+    /* 沿面法线方向打：命中距离 = 5 - 1/√3，法线与法线方向一致 */
+    {
+        PCoreVec3 nrm = v3(nx, nx, nx);
+        PCoreVec3 o = v3(nrm.x * 5.0, nrm.y * 5.0, nrm.z * 5.0);
+        PCoreVec3 d = v3(-nrm.x, -nrm.y, -nrm.z);
+        h = pcore_sdk_raycast(w, o, d, 20.0, 0xFFFFFFFFu, &hit);
+        double expect = 5.0 - nx;
+        snprintf(buf, sizeof(buf), "距离 %.15f（解析 %.15f）", hit.distance, expect);
+        check("八面体：沿面法线入射距离与法线精确",
+              h && fabs(hit.distance - expect) < 1e-12 && fabs(hit.normal.x - nx) < 1e-12 &&
+                  fabs(hit.normal.y - nx) < 1e-12 && fabs(hit.normal.z - nx) < 1e-12,
+              buf);
+    }
+
+    /* 倾斜 45°（绕 z）后，沿旋转后的面法线入射，法线必须精确等于旋转后的法线 */
+    {
+        PCoreQuat q45 = {0.9238795325112867, 0.0, 0.0, 0.3826834323650898};
+        pcore_sdk_set_rotation(w, body, q45);
+        /* R_z(45°) · (1,1,1)/√3 = (0, 2·sin45/√3, 1/√3) */
+        double sx = 0.0;
+        double sy = 2.0 * sin(PI_VAL / 4.0) * nx;
+        double sz = nx;
+        PCoreVec3 o = v3(sx * 5.0, sy * 5.0, sz * 5.0);
+        PCoreVec3 d = v3(-sx, -sy, -sz);
+        h = pcore_sdk_raycast(w, o, d, 20.0, 0xFFFFFFFFu, &hit);
+        snprintf(buf, sizeof(buf), "倾斜后法线 (%.15f %.15f %.15f)", hit.normal.x, hit.normal.y, hit.normal.z);
+        check("八面体：倾斜后法线精确旋转", h && fabs(hit.normal.x - sx) < 1e-12 && fabs(hit.normal.y - sy) < 1e-12 &&
+                                                    fabs(hit.normal.z - sz) < 1e-12,
+              buf);
+    }
+
+    pcore_sdk_destroy_world(w);
+}
+
+static void test_mixed_gravity_fall(void)
+{
+    const double g = 9.8, dt = 1.0 / 480.0;
+    const int steps = 480;
+    PCoreWorld *w = mk_world(g, 0.0);
+    pcore_sdk_register_material(w, 0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    pcore_sdk_add_gravity_source(w, v3(0, 0, 0), 0.0); /* μ=0：只让混合路径生效，不引入额外引力 */
+    int b = pcore_sdk_add_sphere(w, v3(0, 40, 0), 0.1, 1.0, 0);
+    for (int i = 0; i < steps; ++i)
+        pcore_sdk_step(w, dt, 1, 1);
+    double t = steps * dt;
+    double expect = 40.0 - 0.5 * g * t * t;
+    PCoreVec3 p;
+    PCoreQuat q;
+    pcore_sdk_get_transform(w, b, &p, &q);
+    char buf[256];
+    snprintf(buf, sizeof(buf), "实测 %.12f 解析 %.12f 差 %.2e", p.y, expect, fabs(p.y - expect));
+    check("混合引力场自由落体（<1e-12）", fabs(p.y - expect) < 1e-12, buf);
+    pcore_sdk_destroy_world(w);
+}
+
+/* ============================ 3. 边界与正确性 ============================ */
+
+static void test_rotation_edge_cases(void)
+{
+    PCoreWorld *w = mk_world(0.0, 1.0);
+    pcore_sdk_register_material(w, 0, 0.0, 0.0, 0.0, 0.0, 1.0);
+    int b = pcore_sdk_add_sphere(w, v3(0, 0, 0), 0.5, 1.0, 0);
+    char buf[256];
+    int ok = 1;
+
+    /* 零转角 */
+    pcore_sdk_step(w, 1.0 / 120.0, 1, 1);
+    /* 极小转角：给一个 1e-10 rad/s 的角速度 */
+    pcore_sdk_set_momentum(w, b, v3(0, 0, 0));
+    pcore_sdk_apply_torque(w, b, v3(1e-10, 1e-10, 1e-10));
+    for (int i = 0; i < 100; ++i)
+        pcore_sdk_step(w, 1.0 / 120.0, 1, 1);
+    /* 大转角：每步 0.5 rad */
+    int b2 = pcore_sdk_add_box(w, v3(5, 0, 0), v3(0.4, 0.2, 0.1), 1.0, 0);
+    pcore_sdk_set_momentum(w, b2, v3(0, 0, 0));
+    /* 直接给一个每步 0.5 rad 的角速度要靠冲量，这里用大扭矩逼近 */
+    pcore_sdk_apply_torque(w, b2, v3(500, 500, 500));
+    for (int i = 0; i < 200; ++i)
+        pcore_sdk_step(w, 1.0 / 120.0, 1, 1);
+
+    for (int i = 0; i < 2; ++i)
+    {
+        int id = (i == 0) ? b : b2;
+        PCoreVec3 p;
+        PCoreQuat q;
+        if (!pcore_sdk_get_transform(w, id, &p, &q))
+            ok = 0;
+        double qn = sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
+        if (!isfinite(q.w) || !isfinite(q.x) || !isfinite(q.y) || !isfinite(q.z) || fabs(qn - 1.0) > 1e-12 ||
+            !isfinite(p.x) || !isfinite(p.y) || !isfinite(p.z))
+            ok = 0;
+    }
+    snprintf(buf, sizeof(buf), "零/极小/大转角后姿态均有限且单位化");
+    check("旋转边界：NaN / 除零安全", ok, buf);
+    pcore_sdk_destroy_world(w);
+}
+
+static void test_raycast_edge_cases(void)
+{
+    PCoreVec3 cube[8] = {{-1, -1, -1}, {1, -1, -1}, {1, 1, -1}, {-1, 1, -1},
+                         {-1, -1, 1},  {1, -1, 1},  {1, 1, 1},  {-1, 1, 1}};
+    PCoreWorld *w = mk_world(0.0, 0.0);
+    pcore_sdk_register_material(w, 0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    int s = pcore_sdk_create_convex_shape(w, cube, 8);
+    int body = pcore_sdk_add_body_with_shape(w, s, v3(0, 0, 0), 0.0, 0);
+    PCoreRayHitInfo hit;
+    char buf[256];
+
+    /* 起点在内部 */
+    int h = pcore_sdk_raycast(w, v3(0, 0, 0), v3(0, 1, 0), 10.0, 0xFFFFFFFFu, &hit);
+    double nlen = len3(hit.normal);
+    snprintf(buf, sizeof(buf), "distance=%.6f ‖n‖=%.15f n=(%.3f %.3f %.3f)", hit.distance, nlen,
+             hit.normal.x, hit.normal.y, hit.normal.z);
+    check("射线起点在凸包内部：距离 0 且法线归一", h && fabs(hit.distance) < 1e-12 && fabs(nlen - 1.0) < 1e-12,
+          buf);
+
+    /* 平行于表面（擦面而过，永不相交） */
+    h = pcore_sdk_raycast(w, v3(-5, 1.5, 0), v3(1, 0, 0), 20.0, 0xFFFFFFFFu, &hit);
+    snprintf(buf, sizeof(buf), "hit=%d body=%d", h, hit.body_id);
+    check("射线平行于表面且在外侧：不命中", !h || hit.body_id != body, buf);
+
+    /* 正好贴着面走（y = 1）：属于边界，允许命中也可能不命中，但不能崩、不能 NaN */
+    h = pcore_sdk_raycast(w, v3(-5, 1.0, 0), v3(1, 0, 0), 20.0, 0xFFFFFFFFu, &hit);
+    int ok = 1;
+    if (h)
+        ok = isfinite(hit.distance) && fabs(len3(hit.normal) - 1.0) < 1e-12;
+    snprintf(buf, sizeof(buf), "hit=%d distance=%.6f", h, hit.distance);
+    check("射线与表面共面：结果有限且法线归一", ok, buf);
+
+    /* 擦顶点 */
+    h = pcore_sdk_raycast(w, v3(-5, 1.0, 1.0), v3(1, 0, 0), 20.0, 0xFFFFFFFFu, &hit);
+    ok = 1;
+    if (h)
+        ok = isfinite(hit.distance) && fabs(len3(hit.normal) - 1.0) < 1e-12;
+    snprintf(buf, sizeof(buf), "hit=%d distance=%.6f", h, hit.distance);
+    check("射线擦棱/擦顶点：结果有限且法线归一", ok, buf);
+
+    /* 背向发射 */
+    h = pcore_sdk_raycast(w, v3(-5, 0, 0), v3(-1, 0, 0), 20.0, 0xFFFFFFFFu, &hit);
+    check("背向凸包的射线不命中", !h, NULL);
+
+    /* 超过 24 顶点 -> GJK 回退，仍然要正确 */
+    PCoreVec3 big[26];
+    for (int i = 0; i < 8; ++i)
+        big[i] = cube[i];
+    for (int i = 0; i < 18; ++i)
+    {
+        double a = i * 0.3;
+        big[8 + i] = v3(0.5 * cos(a), 0.5 * sin(a), 0.5 * cos(a * 1.7));
+    }
+    int s2 = pcore_sdk_create_convex_shape(w, big, 26);
+    int body2 = pcore_sdk_add_body_with_shape(w, s2, v3(4, 0, 0), 0.0, 0);
+    h = pcore_sdk_raycast(w, v3(4, 5, 0), v3(0, -1, 0), 20.0, 0xFFFFFFFFu, &hit);
+    snprintf(buf, sizeof(buf), "hit=%d body=%d distance=%.4f", h, hit.body_id, hit.distance);
+    check("超过 24 顶点自动回退 GJK 步进且仍命中", h && hit.body_id == body2 && hit.distance < 5.0, buf);
+
+    pcore_sdk_destroy_world(w);
+}
+
+/* ============================ 4. 回归 ============================ */
+
+static void regress_free_fall(void)
+{
+    const double g = 9.8, dt = 1.0 / 120.0;
+    const int steps = 600;
+    PCoreWorld *w = mk_world(g, 0.0);
+    pcore_sdk_register_material(w, 0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    int b = pcore_sdk_add_sphere(w, v3(0, 100, 0), 0.2, 2.0, 0);
+    pcore_sdk_set_momentum(w, b, v3(0, -6.0, 0));
+    for (int i = 0; i < steps; ++i)
+        pcore_sdk_step(w, dt, 1, 1);
+    double t = steps * dt;
+    double expect = 100.0 - 3.0 * t - 0.5 * g * t * t;
+    PCoreVec3 p;
+    PCoreQuat q;
+    pcore_sdk_get_transform(w, b, &p, &q);
+    char buf[256];
+    snprintf(buf, sizeof(buf), "实测 %.9f 解析 %.9f", p.y, expect);
+    check("[回归] 空阻自由落体对齐 expm1 解析解", fabs(p.y - expect) < 1e-9, buf);
+    pcore_sdk_destroy_world(w);
+}
+
+static void regress_stack_and_sleep(void)
+{
+    PCoreWorld *w = mk_world(9.8, 0.0);
+    pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+    pcore_sdk_add_plane(w, v3(0, 0, 0), v3(0, 1, 0), 0);
+    int b0 = pcore_sdk_add_box(w, v3(0, 0.3, 0), v3(0.3, 0.3, 0.3), 1.0, 0);
+    int b1 = pcore_sdk_add_box(w, v3(0, 1.5, 0), v3(0.3, 0.3, 0.3), 1.0, 0);
+    int b2 = pcore_sdk_add_box(w, v3(0, 2.7, 0), v3(0.3, 0.3, 0.3), 1.0, 0);
+    for (int i = 0; i < 900; ++i)
+        pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
+
+    PCoreVec3 p0, p1, p2;
+    PCoreQuat q;
+    pcore_sdk_get_transform(w, b0, &p0, &q);
+    pcore_sdk_get_transform(w, b1, &p1, &q);
+    pcore_sdk_get_transform(w, b2, &p2, &q);
+    char buf[256];
+    snprintf(buf, sizeof(buf), "%.3f / %.3f / %.3f（期望 0.30 / 0.90 / 1.50）", p0.y, p1.y, p2.y);
+    check("[回归] 三盒堆叠静置", fabs(p0.y - 0.3) < 0.05 && fabs(p1.y - 0.9) < 0.08 && fabs(p2.y - 1.5) < 0.12,
+          buf);
+
+    /* 睡眠：改成"单个盒子贴地"来验，三盒堆叠本身会长期轻微蠕动（既有行为），
+       用堆叠验睡眠会把引擎的收敛质量混进这个断言里。 */
+    pcore_sdk_destroy_world(w);
+    w = mk_world(9.8, 0.0);
+    pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+    pcore_sdk_add_plane(w, v3(0, 0, 0), v3(0, 1, 0), 0);
+    int solo = pcore_sdk_add_box(w, v3(0, 0.3, 0), v3(0.3, 0.3, 0.3), 1.0, 0);
+    for (int i = 0; i < 300; ++i)
+        pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
+    PCoreVec3 before;
+    pcore_sdk_get_transform(w, solo, &before, &q);
+    for (int i = 0; i < 300; ++i)
+        pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
+    PCoreVec3 after;
+    pcore_sdk_get_transform(w, solo, &after, &q);
+    snprintf(buf, sizeof(buf), "2.5 秒后位移 %.2e（y=%.4f）", fabs(after.y - before.y), after.y);
+    check("[回归] 静置后进入睡眠（位置冻结）", fabs(after.y - before.y) < 1e-12, buf);
+    pcore_sdk_destroy_world(w);
+}
+
+static void regress_joints(void)
+{
+    PCoreWorld *w = mk_world(9.8, 0.0);
+    pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+    pcore_sdk_add_plane(w, v3(0, 0, 0), v3(0, 1, 0), 0);
+    int crate = pcore_sdk_add_box(w, v3(0, 3, 0), v3(0.4, 0.4, 0.4), 2.0, 0);
+    /* 钉在世界坐标的球铰 */
+    int j = pcore_sdk_add_ball_joint(w, crate, -1, v3(0, 0, 0), v3(0, 6, 0));
+    int okj = (j >= 0);
+    for (int i = 0; i < 240; ++i)
+        pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
+    PCoreVec3 p;
+    PCoreQuat q;
+    pcore_sdk_get_transform(w, crate, &p, &q);
+    char buf[256];
+    snprintf(buf, sizeof(buf), "锚点误差 %.4f（球铰应该把它吊在 6.0 附近）", fabs(p.y - 6.0));
+    check("[回归] 球铰约束求解", okj && fabs(p.y - 6.0) < 0.35, buf);
+
+    /* 滑块 */
+    int s = pcore_sdk_add_slider_joint(w, crate, -1, v3(0, 0, 0), v3(0, 6, 0), v3(0, 1, 0), v3(0, 1, 0), 0.0);
+    pcore_sdk_set_joint_limit(w, s, true, -0.5, 0.5);
+    pcore_sdk_remove_joint(w, j);
+    for (int i = 0; i < 240; ++i)
+        pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
+    pcore_sdk_get_transform(w, crate, &p, &q);
+    snprintf(buf, sizeof(buf), "沿轴偏移 %.4f（限位 ±0.5）", p.y - 6.0);
+    check("[回归] 滑块关节与限位", s >= 0 && fabs(p.y - 6.0) < 0.6, buf);
+    pcore_sdk_destroy_world(w);
+}
+
+static void regress_ccd(void)
+{
+    PCoreWorld *w = mk_world(0.0, 0.0);
+    pcore_sdk_register_material(w, 0, 0.1, 0.3, 0.0, 0.0, 0.0);
+    /* 20 cm 厚的墙 */
+    pcore_sdk_add_box(w, v3(0, 0, 0), v3(0.1, 2.0, 2.0), 0.0, 0);
+    int bullet = pcore_sdk_add_sphere(w, v3(-4, 0, 0), 0.05, 1.0, 0);
+    pcore_sdk_set_ccd(w, bullet, 0.02);
+    pcore_sdk_set_momentum(w, bullet, v3(400.0, 0, 0)); /* 每秒 400 米 */
+    for (int i = 0; i < 60; ++i)
+        pcore_sdk_step(w, 1.0 / 240.0, 1, 4);
+    PCoreVec3 p;
+    PCoreQuat q;
+    pcore_sdk_get_transform(w, bullet, &p, &q);
+    char buf[256];
+    snprintf(buf, sizeof(buf), "子弹停在 x=%.3f（墙在 x=±0.1，未开 CCD 会穿到几十米外）", p.x);
+    check("[回归] CCD 阻止高速穿透", p.x < 0.1, buf);
+    pcore_sdk_destroy_world(w);
+}
+
+static void regress_shape_lifecycle(void)
+{
+    PCoreWorld *w = mk_world(9.8, 0.0);
+    int ok = 1;
+    for (int iter = 0; iter < 300; ++iter)
+    {
+        pcore_sdk_world_init(w, 9.8, 0.0);
+        PCoreVec3 oct[6] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+        int a = pcore_sdk_create_convex_shape(w, oct, 6);
+        int b = pcore_sdk_create_box_shape(w, v3(0.2, 0.2, 0.2));
+        if (a < 0 || b < 0)
+        {
+            ok = 0;
+            break;
+        }
+        int body = pcore_sdk_add_body_with_shape(w, a, v3(0, 1, 0), 1.0, 0);
+        if (body < 0)
+        {
+            ok = 0;
+            break;
+        }
+        if (!pcore_sdk_remove_body(w, body) || !pcore_sdk_destroy_shape(w, a) || !pcore_sdk_destroy_shape(w, b))
+        {
+            ok = 0;
+            break;
+        }
+    }
+    char buf[256];
+    snprintf(buf, sizeof(buf), "300 轮 创建/销毁 后仍可分配（形状 128 槽位未泄漏）");
+    check("[回归] destroy_shape / world_init 反复循环", ok, buf);
+    pcore_sdk_destroy_world(w);
+}
+
+/* ============================ main ============================ */
+
+int main(void)
+{
+    printf("======== 1. 性能基准 ========\n");
+    bench_raycast();
+    bench_rotation();
+
+    printf("\n======== 2. 准确度量化 ========\n");
+    test_angular_analytic();
+    test_octahedron_raycast();
+    test_mixed_gravity_fall();
+
+    printf("\n======== 3. 边界与正确性 ========\n");
+    test_rotation_edge_cases();
+    test_raycast_edge_cases();
+
+    printf("\n======== 4. 回归 ========\n");
+    regress_free_fall();
+    regress_stack_and_sleep();
+    regress_joints();
+    regress_ccd();
+    regress_shape_lifecycle();
+
+    printf("\n通过 %d 项，失败 %d 项\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}
