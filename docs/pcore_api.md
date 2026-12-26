@@ -1,0 +1,365 @@
+# PCore SDK 开发手册
+
+> 面向外部调用者（不是引擎内部改动）。对应 `include/pcore_api.h` 的全部 52 个导出函数。
+> 编译期只需要这一个头文件 + `libpcore_sdk.dll.a`（或 MSVC 的 `.lib`），运行时需要 `libpcore_sdk.dll`。
+
+---
+
+## 1. 它是什么
+
+一个**纯 C11、零依赖**的刚体物理库：位置型求解器 + 顺序冲量、6 种碰撞形体、4 种约束、
+SAP 宽相 + 扫掠 CCD、几何查询。整个 SDK 就是 `libpcore_sdk.dll`，没有别的依赖。
+
+**它不做的事**：渲染、窗口、输入、场景管理、资源加载、多线程。这些都在调用方。
+
+---
+
+## 2. 30 秒上手
+
+```c
+#include "pcore_api.h"
+
+PCoreWorld* w = pcore_sdk_create_world(9.8, 0.0);   // 重力, 介质密度
+pcore_sdk_init_tables(w);
+pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);  // id, e, mu, cd1, cd2, rot_drag
+
+pcore_sdk_add_plane(w, (PCoreVec3){0,0,0}, (PCoreVec3){0,1,0}, 0);
+int ball = pcore_sdk_add_sphere(w, (PCoreVec3){0, 3, 0}, 0.25, 1.0, 0);
+
+for (int i = 0; i < 300; ++i) {
+    pcore_sdk_step(w, 1.0 / 60.0, 4, 14);   // dt, 子步数, 求解迭代
+    PCoreVec3 p; PCoreQuat q;
+    pcore_sdk_get_transform(w, ball, &p, &q);
+    /* p.y 应该从 3.0 落到 ≈0.25 */
+}
+pcore_sdk_destroy_world(w);
+```
+
+顺序上只有一条硬规矩：**先 `init_tables` / 注册材质，再建物体**。物体的 `mat_id` 只是索引，
+建的时候不做校验。
+
+---
+
+## 3. 约定（踩过才知道的部分）
+
+| 项目 | 约定 |
+|---|---|
+| 坐标系 | 右手系，**+Y 向上**。重力一般是 `(0, -9.8, 0)`，但接口里 `gravity` 是标量，只沿 −Y |
+| 长度 / 质量 / 时间 | 米 / 千克 / 秒。密度按 `kg/m³` |
+| 角度 | 全部弧度；`set_joint_motor` 的 `motor_speed` 是**角速度或线速度的每秒值**，不是角度 |
+| 四元数 | `(w, x, y, z)`，单位长度。传进来会归一化 |
+| **动量不是速度** | `mom` 是 `m * v`。`set_momentum(mom)` 里给 60，1 kg 的球就是 60 m/s；100 kg 的楔块才是 0.6 m/s |
+| 角动量 | 同样是 `I * ω`，读写它比读写角速度省事 |
+| **冲量偏移是世界坐标** | `apply_impulse(..., world_offset)` 的偏移是**从质心出发的世界坐标**向量，不是体坐标 |
+| 法线方向 | 接触流形法线由 `body_a` 指向 `body_b`；**对平面而言 `body_b == -1`，所以法线朝下**（指向平面内部） |
+| 关节锚点 | `body_b >= 0` 时 `anchor_b` 是**体坐标**；`body_b == -1` 时 `anchor_b` 是**世界坐标** |
+| 静态体 | `mass == 0` 即静态：不受力、不积分、不参与 SAP 配对，但照样参与碰撞和查询 |
+
+### 质量为零就永远不动
+
+`mass <= 0` 的物体完全跳过积分。想临时冻住一个物体，用 `set_mass(w, id, 0)`；
+想让它重新动起来，`set_mass` 回正常值即可（惯量会跟着重算）。
+
+---
+
+## 4. 世界
+
+```c
+PCoreWorld* pcore_sdk_create_world(double gravity, double medium_density);
+void pcore_sdk_world_init(PCoreWorld* w, double gravity, double medium_density);
+void pcore_sdk_destroy_world(PCoreWorld* w);
+void pcore_sdk_step(PCoreWorld* w, double dt, int sub_steps, int solver_iterations);
+```
+
+- `gravity`：标量，施加在 −Y。想要零重力就给 0。
+- `medium_density`：介质密度，**同时**进线阻力和角阻尼（见下），平时给 0 或 0.15。
+- `world_init` 是**完全重置**：停用所有刚体、释放所有共享形状（含凸包顶点和复合体引用）、
+  清空平面与关节，然后重设重力。可以反复调用来切场景。
+- `step`：内部按 `dt / sub_steps` 跑 `sub_steps` 次。推荐 `4 子步 × 14 迭代`。
+  `solver_iterations` 最小 1，越小越软。
+
+### 阻力模型（标定参数时用得上）
+
+```
+k_eff   = medium_density * 迎风面积(按朝向投影) * (cd1 + cd2 * |v|)
+线速度  : 解析积分（指数衰减），不是欧拉步进 —— 极小阻力下也不会爆
+角速度  : 每步乘 exp(-rot_drag * medium_density / mass * dt)
+```
+
+所以 `medium_density = 0` 时阻力几乎为零（内部被夹到 1e-8），`rot_drag` 也就失效了。
+想要"水感"，调大 `medium_density`，而不是调 `cd1`。
+
+---
+
+## 5. 材质与配对表
+
+```c
+void pcore_sdk_init_tables(PCoreWorld* w);
+void pcore_sdk_register_material(PCoreWorld* w, int id, double e, double mu, double cd1, double cd2, double rot_drag);
+void pcore_sdk_set_pair(PCoreWorld* w, int id_a, int id_b, double e, double mu);
+```
+
+- `id` 必须落在 **0..31**。越界不会报错，直接读越界内存。
+- `e` = 恢复系数（0 完全不弹，1 完全弹性），`mu` = 摩擦系数。
+- 两个物体相撞时，如果没配 `set_pair`：
+  - `e = max(e_a, e_b)`
+  - `mu = sqrt(mu_a * mu_b)`
+- `set_pair(a, b, e, mu)` 覆盖上面的规则，且**与顺序无关**。
+- `init_tables` 把配对表全部标成"未设置"。它**不清材质表**——材质表本身是 `memset` 成 0 的，
+  也就是说没注册的材质 id 是"零弹性零摩擦"。
+
+---
+
+## 6. 形状（6 种）
+
+形状是**共享资源**：一个形状可以被多个刚体引用，引用计数在 `add_body_with_shape` /
+`destroy_shape` / `remove_body` 里自动维护。
+
+```c
+int  pcore_sdk_create_sphere_shape (PCoreWorld* w, double radius);
+int  pcore_sdk_create_box_shape    (PCoreWorld* w, PCoreVec3 half_extents);   // 半长，不是全长
+int  pcore_sdk_create_capsule_shape(PCoreWorld* w, double radius, double half_height); // 轴沿 Y
+int  pcore_sdk_create_mesh_shape   (PCoreWorld* w, const PCoreVec3* verts, int vcount, const int* indices, int icount);
+int  pcore_sdk_create_convex_shape (PCoreWorld* w, const PCoreVec3* verts, int vcount);   // 顶点 ≥ 4
+int  pcore_sdk_create_compound_shape(PCoreWorld* w, const int* child_ids, const PCoreVec3* local_positions,
+                                     const double* weights, int child_count);
+bool pcore_sdk_destroy_shape(PCoreWorld* w, int shape_id);
+```
+
+全部返回形状 id，失败返回 `-1`。
+
+### 各自的坑
+
+- **mesh**：三角面片集合，用作静态地形。用 `add_body_with_shape` 挂上去时**质量会被强制改成 0**，
+  它永远不动。两个 mesh 之间不检测碰撞。
+- **convex**：只需要顶点云，不用给面。凸包面由碰撞阶段实时算（GJK+EPA）。顶点数 < 4 会失败。
+  相邻/共面的点越多，EPA 越容易在"正好接触"的退化情形上需要走保守回退（见第 13 节）。
+- **compound**：单层，子形状**不能**是 mesh 或 compound。最多 16 个子形状。
+  `local_positions` 是相对父体质心的位置，`weights` 是质量权重（决定惯量分配和渲染配色没有关系），
+  传 `NULL` 或非正值时按 1.0 处理。子形状的**旋转不支持**，只有平移。
+- **destroy_shape**：引用计数 > 0 时返回 `false`，什么都不做。所以顺序永远是
+  "先 `remove_body`，再 `destroy_shape`"。
+
+### 复合体的惯量
+
+按平行轴定理合成：每个子块先算自己的惯量，再加上 `m * d²`。子块惯量用它的外接盒近似
+（凸包子块也用外接盒，这是已知近似）。
+
+---
+
+## 7. 刚体
+
+```c
+int  pcore_sdk_add_sphere (PCoreWorld* w, PCoreVec3 pos, double radius, double mass, int mat_id);
+int  pcore_sdk_add_capsule(PCoreWorld* w, PCoreVec3 pos, double radius, double half_height, double mass, int mat_id);
+int  pcore_sdk_add_box    (PCoreWorld* w, PCoreVec3 pos, PCoreVec3 half_extents, double mass, int mat_id);
+int  pcore_sdk_add_body_with_shape(PCoreWorld* w, int shape_id, PCoreVec3 pos, double mass, int mat_id);
+int  pcore_sdk_add_plane  (PCoreWorld* w, PCoreVec3 point, PCoreVec3 normal, int mat_id);
+bool pcore_sdk_remove_body(PCoreWorld* w, int body_id);
+```
+
+- 刚体 id 是**槽位号**，`remove_body` 之后会被新物体复用。所以不要长期缓存 id 并假设它还有效——
+  用 `get_transform` 的返回值判断。
+- `add_plane` 返回的也是"刚体 id"？**不是**：平面占的是平面数组，返回值是平面下标；
+  它的 `mat_id` 用来和刚体配对算 `e`/`mu`。平面在接触信息里的 `body_b`/`plane_idx` 是 `-1`/下标。
+- 所有 `add_*` 都**不做**朝向设置，出生朝向永远是单位四元数。要摆姿态用 `set_rotation`（见第 9 节）。
+
+### 碰撞筛选与 CCD
+
+```c
+void pcore_sdk_set_collision_filter(PCoreWorld* w, int body_id, uint32_t category_bits, uint32_t mask_bits);
+void pcore_sdk_set_ccd(PCoreWorld* w, int body_id, double motion_threshold);
+```
+
+- 筛选规则：两边都要满足 `(a.category & b.mask) != 0`。
+- `set_ccd(id, 0.05)` 表示"单步位移超过 5 cm 就做扫掠检测"。默认 0 = 关闭。
+  高速小物体（子弹）必开，否则会穿墙。
+
+---
+
+## 8. 关节
+
+```c
+int  pcore_sdk_add_ball_joint    (w, a, b, anchor_a, anchor_b);
+int  pcore_sdk_add_distance_joint(w, a, b, anchor_a, anchor_b, rest_len);
+int  pcore_sdk_add_hinge_joint   (w, a, b, anchor_a, anchor_b, axis_a, axis_b);
+int  pcore_sdk_add_slider_joint  (w, a, b, anchor_a, anchor_b, axis_a, axis_b, rest_offset);
+bool pcore_sdk_remove_joint      (w, int joint_id);
+
+void pcore_sdk_set_joint_softness(w, int joint_id, double freq_hz, double damping, bool tension_only);
+void pcore_sdk_set_joint_limit   (w, int joint_id, bool enable, double lower, double upper);
+void pcore_sdk_set_joint_motor   (w, int joint_id, bool enable, double motor_speed, double max_force);
+```
+
+| 类型 | 约束 | 轴向 | limit 单位 | motor 驱动 |
+|---|---|---|---|---|
+| ball | 三个平动自由度 | — | 不支持 | 不支持 |
+| distance | 单距离（可设为绳：只拉不推） | — | 不支持 | 不支持 |
+| hinge | 去掉 3 平动 + 2 转动 | `axis_a/axis_b`（体坐标） | 弧度 | 角速度 rad/s |
+| slider | 去掉 2 平动 + 3 转动 | 同上 | 米 | 线速度 m/s |
+
+- **`b = -1` 表示"钉在世界原点坐标系"**：此时 `anchor_b` 是**世界坐标**。
+  这是把东西挂到墙上/地上的做法。
+- `axis_a` / `axis_b` 都是**体坐标**里的方向。两个轴会被一起约束。
+- `tension_only = true` 时只阻止拉长，允许靠近 —— 就是绳子。
+- 软约束：`freq_hz` 是刚度（Hz），`0` 表示完全刚。`damping` 经验值取 `freq_hz * 2` 左右。
+  **三个限制要注意**：
+  1. 它只关掉**位置修正**那一遍，速度层照样是硬的；
+  2. **滑块关节不支持软约束**（滑块永远刚性）；
+  3. 一旦开了 `set_joint_limit`，该关节就**退回刚性**。
+- 限位的度量：hinge 是**弧度**，slider 是**沿轴的位移（米）**，都相对两锚点的初始状态。
+- motor 的 `max_motor_force` 是力（每步按 `force * dt` 夹成冲量），不是力矩上限。
+- 关节两端的物体**不再互相碰撞**（内部按"是否被关节连接"直接跳过窄相）。
+
+---
+
+## 9. 力、冲量、质量、姿态
+
+```c
+void   pcore_sdk_apply_impulse(PCoreWorld* w, int body_id, PCoreVec3 impulse, PCoreVec3 world_offset);
+void   pcore_sdk_apply_force  (PCoreWorld* w, int body_id, PCoreVec3 force,   PCoreVec3 world_offset);
+void   pcore_sdk_apply_torque (PCoreWorld* w, int body_id, PCoreVec3 torque);
+void   pcore_sdk_set_momentum (PCoreWorld* w, int body_id, PCoreVec3 mom);
+void   pcore_sdk_set_mass     (PCoreWorld* w, int body_id, double mass);
+void   pcore_sdk_set_rotation (PCoreWorld* w, int body_id, PCoreQuat rot);
+double pcore_sdk_get_mass     (const PCoreWorld* w, int body_id);
+int    pcore_sdk_get_body_count(const PCoreWorld* w);
+bool   pcore_sdk_get_transform(const PCoreWorld* w, int body_id, PCoreVec3* out_pos, PCoreQuat* out_rot);
+bool   pcore_sdk_get_body_aabb(const PCoreWorld* w, int body_id, PCoreAABBInfo* out_aabb);
+```
+
+- **`world_offset` 是从质心出发的世界坐标向量**。传 `{0,0,0}` 就是纯平动、不产生自旋。
+  想在一个物体的世界坐标点 `p` 上施加冲量：`world_offset = p - body_pos`。
+- `apply_force` / `apply_torque` 是**累积**，一步之后由 `step` 消化，消化完自动清零
+  （不需要你手动清）。要持续施力就每帧调一次。
+- `apply_impulse` 是**立即**改变动量，不用等 `step`。
+- 给静态体（`mass == 0`）施加任何东西都是空操作。
+- `set_rotation` 会顺带重算 AABB，但**不动角动量**；`set_momentum` 也不会。两者互不干扰。
+- `get_body_count` 返回的是**槽位上界**（最大用过的 id + 1），中间可能有空洞。
+  遍历时用 `get_transform` 的返回值过滤掉空槽。
+
+---
+
+## 10. 查询
+
+```c
+bool pcore_sdk_raycast      (const PCoreWorld* w, PCoreVec3 origin, PCoreVec3 dir, double max_dist,
+                             uint32_t layer_mask, PCoreRayHitInfo* out_hit);
+int  pcore_sdk_overlap_sphere(const PCoreWorld* w, PCoreVec3 center, double radius,
+                              uint32_t layer_mask, int* out_body_ids, int max_results);
+int  pcore_sdk_overlap_aabb  (const PCoreWorld* w, PCoreAABBInfo box,
+                              uint32_t layer_mask, int* out_body_ids, int max_results);
+```
+
+- `dir` 会被归一化，所以 `distance` 是**世界单位（米）**，不是 `dir` 的倍数。
+- `layer_mask`：命中条件是 `(body.category_bits & layer_mask) != 0`。默认 category 是全 1，
+  不设筛选就传 `0xFFFFFFFF`。
+- 命中平面时 `body_id == -1`、`plane_id >= 0`；命中刚体时反过来。`hit` 字段为 false 时其余无意义。
+- 射线对**所有 6 种形体**精确求交，凸包是"采样 + 二分 + 横向差分求法线"，不是拿 AABB 糊。射线起点在
+  凸包内部时返回 `distance = 0`。
+- `overlap_sphere` 对凸包和复合体是**精确**的（GJK 判交），不是外接盒。
+  `overlap_aabb` 顾名思义只比 AABB，会多报，适合粗筛。
+
+### 接触信息
+
+```c
+int  pcore_sdk_get_contact_count(const PCoreWorld* w);
+bool pcore_sdk_get_contact(const PCoreWorld* w, int index, PCoreContactInfo* out_info);
+```
+
+每个流形一条：`body_a` / `body_b`（平面时 `body_b == -1`）、`plane_idx`、`normal`、
+`contact_point`（多个接触点的**平均**）、`penetration`（最大穿透深度）、`normal_impulse`
+（法向冲量总和，可以直接当"这一帧撞得多狠"用）。
+
+`get_contact_count` 每帧最大 `PCORE_MAX_BODIES * 4`。
+
+---
+
+## 11. 渲染桥
+
+```c
+bool pcore_sdk_get_body_render_data(const PCoreWorld* w, int body_id,
+                                    int* out_shape, PCoreVec3* out_pos, PCoreQuat* out_rot, PCoreVec3* out_half_ext);
+int  pcore_sdk_get_body_render_parts(const PCoreWorld* w, int body_id,
+                                     PCoreRenderPart* out_parts, int max_parts);
+```
+
+- `get_body_render_data`：给渲染层最基础的一条——形状枚举、位姿、外接尺寸。
+  `half_ext` 对球是 `(r, r, r)`，对胶囊是 `(r, half_height, r)`，对盒子是半长。
+- `get_body_render_parts`：**复合体会被拆成多个部件**，每个部件带自己的 `local_pos`。
+
+```c
+typedef struct {
+    int shape;            /* 0 球 / 1 盒 / 2 胶囊 / 4 凸包 */
+    PCoreVec3 local_pos;  /* 相对父体，单体恒为 0 */
+    PCoreVec3 half_ext;
+    const double* points; /* 3 * point_count，部件局部坐标；非凸包为 NULL */
+    int point_count;
+    const int* edges;     /* 2 * edge_count，顶点索引对；非凸包为 NULL */
+    int edge_count;
+} PCoreRenderPart;
+```
+
+`points` / `edges` **指向 SDK 内部数据**，在对应形状被销毁前一直有效（复合体的子形状只要还被引用就有效）。
+直接当作渲染用的顶点流即可，**不要 free，也不要跨帧缓存指针**。
+
+`edges` 是去重后的凸包棱（三角剖分产生的共面对角线已经被剔掉），拿去画 `GL_LINES` 就是线框。
+顶点数超过 24 的凸包不生成棱表（`edges = NULL`），碰撞不受影响。
+
+---
+
+## 12. 上限（编译期常量，`pcore_types.h`）
+
+| 常量 | 值 | 说明 |
+|---|---|---|
+| `PCORE_MAX_BODIES` | 1024 | 刚体槽位 |
+| `PCORE_MAX_SHAPES` | 128 | 共享形状槽位 |
+| `PCORE_MAX_MATERIALS` | 32 | 材质 id 上界 |
+| `PCORE_MAX_PLANES` | 32 | 平面 |
+| `PCORE_MAX_JOINTS` | 256 | 关节 |
+| `PCORE_MAX_COMPOUND_CHILDREN` | 16 | 复合体子形状数 |
+| `PCORE_MAX_MANIFOLD_POINTS` | 4 | 单个流形的接触点上限 |
+
+槽位不够时创建函数返回 `-1`，不会崩。`world_init` 会回收形状槽位；刚体槽位靠 `remove_body` 回收。
+
+---
+
+## 13. 已知限制
+
+1. **凸包没有面信息**。碰撞用 GJK/EPA，渲染线框靠创建时暴力枚举支撑面再抽棱，
+   顶点数 > 24 时不生成棱（`edges = NULL`）。
+2. **EPA 在"顶点/棱正好重合"的退化情形构不出四面体**。SDK 会退回一个保守接触
+   （法线取两质心连线、穿透量 1e-3），不会谎报"没碰撞"。表现是极浅接触时冲量方向略糙。
+3. **复合体只有平移，没有子旋转**，且不支持嵌套。
+4. **复合体子块惯量用外接盒近似**，即使子块是球也按盒子算（误差在 5% 以内，但确实不是精确值）。
+5. **mesh 只能静态**，且 mesh 之间不碰撞。
+6. **没有连续碰撞恢复**：CCD 只是把单步位移钳制住，不是真正的 TOI 求解。
+7. **单体凸包的射线求交是数值的**（32 段采样 + 20 次二分），精度约 1e-5 × AABB 对角线。
+
+---
+
+## 14. 函数速查
+
+| 分类 | 函数 |
+|---|---|
+| 世界 | `create_world` `world_init` `destroy_world` `step` |
+| 材质 | `init_tables` `register_material` `set_pair` |
+| 形状 | `create_{sphere,box,capsule,mesh,convex,compound}_shape` `destroy_shape` |
+| 刚体 | `add_{sphere,capsule,box}` `add_body_with_shape` `add_plane` `remove_body` `set_collision_filter` `set_ccd` |
+| 关节 | `add_{ball,distance,hinge,slider}_joint` `remove_joint` `set_joint_{softness,limit,motor}` |
+| 驱动 | `apply_{impulse,force,torque}` `set_momentum` `set_mass` `set_rotation` |
+| 读取 | `get_mass` `get_body_count` `get_transform` `get_body_aabb` `get_contact{_count}` |
+| 查询 | `raycast` `overlap_{sphere,aabb}` |
+| 渲染 | `get_body_render_data` `get_body_render_parts` |
+
+---
+
+## 15. 改 SDK 时跑什么
+
+```bash
+gcc -std=c11 -O2 tests/pcore_shape_probe.c sdk/pcore/*.c -Iinclude -Isdk/pcore -lm -o build/probe.exe && ./build/probe.exe
+gcc -std=c11 -O2 tests/pcore_gjk_sat_fuzz.c sdk/pcore/*.c -Iinclude -Isdk/pcore -lm -o build/fuzz.exe && ./build/fuzz.exe
+gcc -std=c11 -O2 tests/pcore_scene_smoke.c  sdk/pcore/*.c -Iinclude -Isdk/pcore -lm -o build/smoke.exe && ./build/smoke.exe
+```
+
+三个全绿 = 现有行为没退化。第三个同时覆盖 demo 里 `[6]` 凸包斜坡和 `[7]` 复合体两个场景的物理。

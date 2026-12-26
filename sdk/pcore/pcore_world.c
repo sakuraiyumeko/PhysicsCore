@@ -26,6 +26,9 @@
 #define PCORE_ALL_BITS_MASK 0xFFFFFFFFu
 #define PCORE_AXIS_ALIGN_THRESH 0.7
 #define PCORE_TRI_INDICES 3
+/* 凸包棱表生成的上限：超过这个顶点数就只画点不画线（枚举中子集代价 O(n^4)） */
+#define PCORE_CONVEX_FACET_MAX_VERTS 24
+#define PCORE_CONVEX_FACET_MAX 128
 
 enum
 {
@@ -267,6 +270,151 @@ int pcore_world_create_mesh_shape(PCoreWorld *w, const Vec3 *vertices, int verte
     return id;
 }
 
+/* 用“三点定面 + 全点同侧”暴力枚举凸包面，再去重出棱表。
+   顶点数超过 PCORE_CONVEX_FACET_MAX_VERTS 时直接放弃（碰撞完全不受影响）。 */
+static int *build_convex_edges(const Vec3 *verts, int n, int *out_count)
+{
+    *out_count = 0;
+    if (n < 4 || n > PCORE_CONVEX_FACET_MAX_VERTS)
+        return NULL;
+
+    double scale = 1.0;
+    for (int i = 0; i < n; ++i)
+    {
+        double ax = fabs(verts[i].x);
+        double ay = fabs(verts[i].y);
+        double az = fabs(verts[i].z);
+        if (ax > scale)
+            scale = ax;
+        if (ay > scale)
+            scale = ay;
+        if (az > scale)
+            scale = az;
+    }
+    const double tol = 1e-9 * scale;
+
+    Vec3 facet_n[PCORE_CONVEX_FACET_MAX];
+    int facet_i[PCORE_CONVEX_FACET_MAX][PCORE_TRI_INDICES];
+    int facet_count = 0;
+
+    for (int i = 0; i < n && facet_count < PCORE_CONVEX_FACET_MAX; ++i)
+    {
+        for (int j = i + 1; j < n && facet_count < PCORE_CONVEX_FACET_MAX; ++j)
+        {
+            for (int k = j + 1; k < n && facet_count < PCORE_CONVEX_FACET_MAX; ++k)
+            {
+                Vec3 e1 = {verts[j].x - verts[i].x, verts[j].y - verts[i].y, verts[j].z - verts[i].z};
+                Vec3 e2 = {verts[k].x - verts[i].x, verts[k].y - verts[i].y, verts[k].z - verts[i].z};
+                Vec3 nr = {e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x};
+                double nl = sqrt(nr.x * nr.x + nr.y * nr.y + nr.z * nr.z);
+                if (nl <= tol)
+                    continue;
+                nr.x /= nl;
+                nr.y /= nl;
+                nr.z /= nl;
+                double d = nr.x * verts[i].x + nr.y * verts[i].y + nr.z * verts[i].z;
+
+                double mx = -1e300;
+                double mn = 1e300;
+                for (int m = 0; m < n; ++m)
+                {
+                    double t = nr.x * verts[m].x + nr.y * verts[m].y + nr.z * verts[m].z - d;
+                    if (t > mx)
+                        mx = t;
+                    if (t < mn)
+                        mn = t;
+                }
+                if (mx <= tol)
+                {
+                    facet_n[facet_count] = nr;
+                }
+                else if (mn >= -tol)
+                {
+                    facet_n[facet_count] = (Vec3){-nr.x, -nr.y, -nr.z};
+                }
+                else
+                {
+                    continue;
+                }
+                facet_i[facet_count][0] = i;
+                facet_i[facet_count][1] = j;
+                facet_i[facet_count][2] = k;
+                facet_count++;
+            }
+        }
+    }
+    if (facet_count == 0)
+        return NULL;
+
+    enum { EDGE_MAX = PCORE_CONVEX_FACET_MAX * PCORE_TRI_INDICES };
+    int ea[EDGE_MAX];
+    int eb[EDGE_MAX];
+    Vec3 en1[EDGE_MAX];
+    Vec3 en2[EDGE_MAX];
+    int eu[EDGE_MAX];
+    int edge_total = 0;
+
+    for (int f = 0; f < facet_count; ++f)
+    {
+        for (int e = 0; e < PCORE_TRI_INDICES; ++e)
+        {
+            int va = facet_i[f][e];
+            int vb = facet_i[f][(e + 1) % PCORE_TRI_INDICES];
+            int lo = (va < vb) ? va : vb;
+            int hi = (va < vb) ? vb : va;
+            int found = -1;
+            for (int q = 0; q < edge_total; ++q)
+            {
+                if (ea[q] == lo && eb[q] == hi)
+                {
+                    found = q;
+                    break;
+                }
+            }
+            if (found < 0)
+            {
+                if (edge_total >= EDGE_MAX)
+                    continue;
+                ea[edge_total] = lo;
+                eb[edge_total] = hi;
+                en1[edge_total] = facet_n[f];
+                en2[edge_total] = facet_n[f];
+                eu[edge_total] = 1;
+                edge_total++;
+            }
+            else
+            {
+                en2[found] = facet_n[f];
+                if (eu[found] < 2)
+                    eu[found]++;
+            }
+        }
+    }
+
+    int *out = (int *)malloc(sizeof(int) * 2 * (size_t)edge_total);
+    if (!out)
+        return NULL;
+    int keep = 0;
+    for (int q = 0; q < edge_total; ++q)
+    {
+        /* 只有两个面共享、而且两面共面 -> 三角剖分留下的对角线，丢 */
+        bool coplanar = (eu[q] >= 2) &&
+                        (fabs(en1[q].x * en2[q].x + en1[q].y * en2[q].y + en1[q].z * en2[q].z) > 1.0 - 1e-6);
+        if (coplanar)
+            continue;
+        out[keep * 2 + 0] = ea[q];
+        out[keep * 2 + 1] = eb[q];
+        keep++;
+    }
+    if (keep == 0)
+    {
+        free(out);
+        return NULL;
+    }
+    *out_count = keep;
+    return out;
+}
+
 int pcore_world_create_convex_shape(PCoreWorld *w, const Vec3 *vertices, int vertex_count)
 {
     if (!w || !vertices || vertex_count < 4)
@@ -306,6 +454,7 @@ int pcore_world_create_convex_shape(PCoreWorld *w, const Vec3 *vertices, int ver
     s->type = PCORE_SHAPE_CONVEX;
     s->convex_verts = vcopy;
     s->convex_vert_count = vertex_count;
+    s->convex_edges = build_convex_edges(vcopy, vertex_count, &s->convex_edge_count);
     s->local_aabb.min = min_p;
     s->local_aabb.max = max_p;
     s->half_extents = (Vec3){
@@ -394,6 +543,13 @@ bool pcore_world_destroy_shape(PCoreWorld *w, int shape_id)
         free(s->convex_verts);
         s->convex_verts = NULL;
     }
+    if (s->convex_edges)
+    {
+        free(s->convex_edges);
+        s->convex_edges = NULL;
+    }
+    s->convex_vert_count = 0;
+    s->convex_edge_count = 0;
     if (s->type == PCORE_SHAPE_COMPOUND)
     {
         for (int c = 0; c < s->child_count && c < PCORE_MAX_COMPOUND_CHILDREN; ++c)
@@ -424,7 +580,13 @@ void pcore_world_clear_shapes(PCoreWorld *w)
             free(w->shapes[i].convex_verts);
             w->shapes[i].convex_verts = NULL;
         }
+        if (w->shapes[i].convex_edges)
+        {
+            free(w->shapes[i].convex_edges);
+            w->shapes[i].convex_edges = NULL;
+        }
         w->shapes[i].convex_vert_count = 0;
+        w->shapes[i].convex_edge_count = 0;
         w->shapes[i].child_count = 0;
         memset(w->shapes[i].children, 0, sizeof(w->shapes[i].children));
         w->shapes[i].active = false;
@@ -550,6 +712,8 @@ void pcore_world_init(PCoreWorld *w, double gravity, double medium_density)
     w->prev_manifold_count = 0;
     w->gravity = gravity;
     w->medium_density = medium_density;
+    /* 重置世界时把共享形状也放掉，否则反复切场景会把 128 个形状槽位漏光 */
+    pcore_world_clear_shapes(w);
 }
 static int alloc_body_slot(PCoreWorld *w)
 {
@@ -873,6 +1037,18 @@ void pcore_world_set_mass(PCoreWorld *w, int body_id, double mass)
         return;
     b->mass = mass;
     update_body_inertia(b);
+}
+void pcore_world_set_rotation(PCoreWorld *w, int body_id, Quat rot)
+{
+    if (!w || body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
+        return;
+    double n = sqrt(rot.w * rot.w + rot.x * rot.x + rot.y * rot.y + rot.z * rot.z);
+    if (n <= PCORE_EPSILON)
+        return;
+    PCoreBody *b = &w->bodies[body_id];
+    b->rot = (Quat){rot.w / n, rot.x / n, rot.y / n, rot.z / n};
+    /* 惯量是在体坐标里算的，不随朝向变；只需要重算 AABB */
+    compute_body_aabb(b);
 }
 void pcore_world_set_collision_filter(PCoreWorld *w, int body_id, uint32_t category_bits, uint32_t mask_bits)
 {

@@ -34,6 +34,9 @@ int pcore_world_create_mesh_shape(PCoreWorld *w, const Vec3 *vertices, int verte
 int pcore_world_create_convex_shape(PCoreWorld *w, const Vec3 *vertices, int vertex_count);
 int pcore_world_create_compound_shape(PCoreWorld *w, const int *child_shape_ids, const Vec3 *local_positions, const double *weights, int child_count);
 bool pcore_world_destroy_shape(PCoreWorld *w, int shape_id);
+// World init 是完全重置：会停用所有刚体并释放形共享形状（包括凸包与复合体）。
+// 第一次使用前必须先把 PCoreWorld 整体清零（pcore_sdk_create_world 已经做了），
+// 否则它会去 free 形状表里的野指针。
 void pcore_world_init(PCoreWorld *w, double gravity, double medium_density);
 void pcore_world_clear_shapes(PCoreWorld *w);
 int pcore_world_add_body_with_shape(PCoreWorld *w, int shape_id, Vec3 pos, double mass, int mat_id);
@@ -51,6 +54,7 @@ void pcore_world_set_joint_softness(PCoreWorld *w, int joint_id, double frequenc
 void pcore_world_set_joint_limit(PCoreWorld *w, int joint_id, bool enable, double lower_limit, double upper_limit);
 void pcore_world_set_joint_motor(PCoreWorld *w, int joint_id, bool enable, double motor_speed, double max_motor_force);
 void pcore_world_set_mass(PCoreWorld *w, int body_id, double mass);
+void pcore_world_set_rotation(PCoreWorld *w, int body_id, Quat rot);
 void pcore_world_set_collision_filter(PCoreWorld *w, int body_id, uint32_t category_bits, uint32_t mask_bits);
 void pcore_world_set_ccd(PCoreWorld *w, int body_id, double motion_threshold);
 bool pcore_world_get_body_aabb(const PCoreWorld *w, int body_id, PCoreAABB *out_aabb);

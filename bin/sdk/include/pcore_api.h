@@ -49,6 +49,18 @@ typedef struct {
     double distance;
 } PCoreRayHitInfo;
 
+/* 一个刚体的可绘制部件。复合体会被拆成多个部件，各自带自己的局部位置。
+   points/edges 指向 SDK 内部数据，在对应形状被销毁前一直有效，不要 free。 */
+typedef struct {
+    int shape;            /* 0 球 / 1 盒 / 2 胶囊 / 4 凸包 */
+    PCoreVec3 local_pos;  /* 相对父体（单体恒为 0） */
+    PCoreVec3 half_ext;   /* 球/盒/胶囊用 */
+    const double* points; /* 3 * point_count，部件局部坐标；非凸包为 NULL */
+    int point_count;
+    const int* edges;     /* 2 * edge_count，顶点索引；非凸包为 NULL */
+    int edge_count;
+} PCoreRenderPart;
+
 // World lifecycle & stepping
 PCORE_API PCoreWorld* pcore_sdk_create_world(double gravity, double medium_density);
 PCORE_API void        pcore_sdk_world_init(PCoreWorld* w, double gravity, double medium_density);
@@ -78,15 +90,17 @@ PCORE_API void pcore_sdk_set_joint_limit(PCoreWorld* w, int joint_id, bool enabl
 PCORE_API void pcore_sdk_set_joint_motor(PCoreWorld* w, int joint_id, bool enable, double motor_speed, double max_motor_force);
 
 // State query & atomic force/impulse
-PCORE_API void   pcore_sdk_apply_impulse(PCoreWorld* w, int body_id, PCoreVec3 impulse, PCoreVec3 local_offset);
-PCORE_API void   pcore_sdk_apply_force(PCoreWorld* w, int body_id, PCoreVec3 force, PCoreVec3 local_offset);
+PCORE_API void   pcore_sdk_apply_impulse(PCoreWorld* w, int body_id, PCoreVec3 impulse, PCoreVec3 world_offset);
+PCORE_API void   pcore_sdk_apply_force(PCoreWorld* w, int body_id, PCoreVec3 force, PCoreVec3 world_offset);
 PCORE_API void   pcore_sdk_apply_torque(PCoreWorld* w, int body_id, PCoreVec3 torque);
 PCORE_API void   pcore_sdk_set_momentum(PCoreWorld* w, int body_id, PCoreVec3 mom);
 PCORE_API void   pcore_sdk_set_mass(PCoreWorld* w, int body_id, double mass);
+PCORE_API void   pcore_sdk_set_rotation(PCoreWorld* w, int body_id, PCoreQuat rot);
 PCORE_API double pcore_sdk_get_mass(const PCoreWorld* w, int body_id);
 PCORE_API int    pcore_sdk_get_body_count(const PCoreWorld* w);
 PCORE_API bool   pcore_sdk_get_transform(const PCoreWorld* w, int body_id, PCoreVec3* out_pos, PCoreQuat* out_rot);
 PCORE_API bool   pcore_sdk_get_body_render_data(const PCoreWorld* w, int body_id, int* out_shape, PCoreVec3* out_pos, PCoreQuat* out_rot, PCoreVec3* out_half_ext);
+PCORE_API int    pcore_sdk_get_body_render_parts(const PCoreWorld* w, int body_id, PCoreRenderPart* out_parts, int max_parts);
 PCORE_API bool   pcore_sdk_get_body_aabb(const PCoreWorld* w, int body_id, PCoreAABBInfo* out_aabb);
 PCORE_API int    pcore_sdk_get_contact_count(const PCoreWorld* w);
 PCORE_API bool   pcore_sdk_get_contact(const PCoreWorld* w, int index, PCoreContactInfo* out_info);

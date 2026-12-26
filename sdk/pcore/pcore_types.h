@@ -67,6 +67,10 @@ typedef struct PCoreShapeAsset
     int triangle_count;
     Vec3 *convex_verts;
     int convex_vert_count;
+    /* 凸包的棱（顶点索引对，2 * convex_edge_count 个）。
+       只用于渲染与调试显示，碰撞不走它。 */
+    int *convex_edges;
+    int convex_edge_count;
     PCoreCompoundChild children[PCORE_MAX_COMPOUND_CHILDREN];
     int child_count;
     PCoreAABB local_aabb;

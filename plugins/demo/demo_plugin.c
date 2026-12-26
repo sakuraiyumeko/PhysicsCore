@@ -445,6 +445,143 @@ static void scene_mesh_terrain(void)
         g_host->log_info("MESH", "[5] 512-Tri Wave Valley Mesh! Press [V] to remove body, [B] to spawn & recycle slot!");
     }
 }
+/* ---- [6] 凸包斜坡  /  [7] 复合体 ---- */
+
+/* 三棱柱斜坡：x=-3.2 处高 2.4，x=3.2 处落地，z 方向 ±2.2 */
+static const PCoreVec3 RAMP_VERTS[6] = {
+    {-3.2, 0.0, -2.2}, {3.2, 0.0, -2.2}, {-3.2, 2.4, -2.2},
+    {-3.2, 0.0, 2.2},  {3.2, 0.0, 2.2},  {-3.2, 2.4, 2.2}};
+
+/* 五面锥（5 顶点，刚好卡在凸包最小顶点数上） */
+static const PCoreVec3 PYRAMID_VERTS[5] = {
+    {-0.34, -0.34, -0.34}, {0.34, -0.34, -0.34}, {0.34, -0.34, 0.34},
+    {-0.34, -0.34, 0.34},  {0.0, 0.42, 0.0}};
+
+/* 不对称楔块，丢下去会拖歪 */
+static const PCoreVec3 TUMBLER_VERTS[6] = {
+    {-0.45, -0.30, -0.25}, {0.45, -0.30, -0.25}, {0.45, -0.30, 0.25}, {-0.45, -0.30, 0.25},
+    {0.10, 0.45, 0.0},     {-0.35, 0.40, 0.05}};
+
+static double mat_density(int mat_id)
+{
+    if (mat_id >= 0 && mat_id < g_mat_meta_count)
+        return g_mat_meta[mat_id].density * 1000.0;
+    return 1000.0;
+}
+
+static int spawn_convex_by_mat(PCoreWorld *w, const PCoreVec3 *verts, int n, PCoreVec3 pos, double volume,
+                               int mat_id, bool is_static)
+{
+    int shape_id = pcore_sdk_create_convex_shape(w, verts, n);
+    if (shape_id < 0)
+        return -1;
+    double mass = is_static ? 0.0 : volume * mat_density(mat_id);
+    return pcore_sdk_add_body_with_shape(w, shape_id, pos, mass, mat_id);
+}
+
+static void scene_convex_ramp(void)
+{
+    PCoreWorld *w = prepare_scene();
+    if (!w)
+        return;
+    int mat_steel = find_mat_id("steel");
+    int mat_oak = find_mat_id("oak_wood");
+    int mat_rubber = find_mat_id("rubber");
+    int mat_concrete = find_mat_id("concrete");
+
+    pcore_sdk_world_init(w, 9.8, 0.0);
+    pcore_sdk_add_plane(w, (PCoreVec3){0.0, 0.0, 0.0}, (PCoreVec3){0.0, 1.0, 0.0}, mat_concrete);
+
+    /* 静态斜坡。凸包只能靠烘焙顶点定方向，所以斜面直接写进顶点里 */
+    spawn_convex_by_mat(w, RAMP_VERTS, 6, (PCoreVec3){0.0, 0.0, 0.0}, 0.0, mat_steel, true);
+
+    /* 斜面上一排不规则楔块，带初速往下拖 */
+    for (int i = 0; i < 4; ++i)
+    {
+        int body = spawn_convex_by_mat(w, TUMBLER_VERTS, 6,
+                                       (PCoreVec3){-2.4 + i * 0.55, 2.5 + i * 0.9, -0.8 + i * 0.55},
+                                       0.10, (i % 2) ? mat_oak : mat_rubber, false);
+        pcore_sdk_set_rotation(w, body, (PCoreQuat){0.9239, 0.0, 0.0, 0.3827}); /* 绕 z 转 45° */
+        pcore_sdk_set_momentum(w, body, (PCoreVec3){60.0, 0.0, 20.0});
+    }
+
+    /* 静态锥体障碍 + 一把球 */
+    spawn_convex_by_mat(w, PYRAMID_VERTS, 5, (PCoreVec3){0.6, 0.36, 0.0}, 0.0, mat_steel, true);
+    for (int i = 0; i < 6; ++i)
+        spawn_sphere_by_mat(w, (PCoreVec3){-2.0 + i * 0.4, 3.4 + i * 0.5, 1.2 - i * 0.42}, 0.22, mat_rubber, false);
+
+    g_host->tracked_body_id = -1;
+    if (g_host->log_info)
+        g_host->log_info("CONVEX", "[6] Convex hull ramp: wedges tumble down, pyramid is static. [Q] to blast.");
+}
+
+static void scene_compound_shapes(void)
+{
+    PCoreWorld *w = prepare_scene();
+    if (!w)
+        return;
+    int mat_steel = find_mat_id("steel");
+    int mat_oak = find_mat_id("oak_wood");
+    int mat_rubber = find_mat_id("rubber");
+    int mat_concrete = find_mat_id("concrete");
+
+    pcore_sdk_world_init(w, 9.8, 0.0);
+    pcore_sdk_add_plane(w, (PCoreVec3){0.0, 0.0, 0.0}, (PCoreVec3){0.0, 1.0, 0.0}, mat_concrete);
+    spawn_convex_by_mat(w, RAMP_VERTS, 6, (PCoreVec3){0.0, 0.0, 0.0}, 0.0, mat_steel, true);
+
+    int ball_shape = pcore_sdk_create_sphere_shape(w, 0.24);
+    int rod_shape = pcore_sdk_create_box_shape(w, (PCoreVec3){0.30, 0.07, 0.07});
+    int plate_shape = pcore_sdk_create_box_shape(w, (PCoreVec3){0.42, 0.08, 0.14});
+    int stem_shape = pcore_sdk_create_box_shape(w, (PCoreVec3){0.08, 0.32, 0.14});
+    int bar_shape = pcore_sdk_create_box_shape(w, (PCoreVec3){0.36, 0.05, 0.05});
+    int head_shape = pcore_sdk_create_box_shape(w, (PCoreVec3){0.10, 0.16, 0.16});
+
+    /* 哑铃：球 + 杆 + 球 */
+    int dumbell_kids[3] = {ball_shape, rod_shape, ball_shape};
+    PCoreVec3 dumbell_local[3] = {{-0.52, 0.0, 0.0}, {0.0, 0.0, 0.0}, {0.52, 0.0, 0.0}};
+    double dumbell_w[3] = {1.0, 0.35, 1.0};
+    int dumbell_shape = pcore_sdk_create_compound_shape(w, dumbell_kids, dumbell_local, dumbell_w, 3);
+    double dumbell_vol = 2.0 * (4.0 / 3.0) * PI_VAL * 0.24 * 0.24 * 0.24 + 8.0 * 0.30 * 0.07 * 0.07;
+
+    /* T 型块 */
+    int t_kids[2] = {plate_shape, stem_shape};
+    PCoreVec3 t_local[2] = {{0.0, 0.0, 0.0}, {0.0, 0.40, 0.0}};
+    double t_w[2] = {1.6, 1.0};
+    int t_shape = pcore_sdk_create_compound_shape(w, t_kids, t_local, t_w, 2);
+    double t_vol = 8.0 * (0.42 * 0.08 * 0.14 + 0.08 * 0.32 * 0.14);
+
+    /* 锤子：柄偏一头，质心不在几何中心 */
+    int hammer_kids[2] = {bar_shape, head_shape};
+    PCoreVec3 hammer_local[2] = {{0.0, 0.0, 0.0}, {0.40, 0.0, 0.0}};
+    double hammer_w[2] = {0.6, 1.4};
+    int hammer_shape = pcore_sdk_create_compound_shape(w, hammer_kids, hammer_local, hammer_w, 2);
+    double hammer_vol = 8.0 * (0.36 * 0.05 * 0.05 + 0.10 * 0.16 * 0.16);
+
+    for (int i = 0; i < 3; ++i)
+    {
+        PCoreVec3 p = {-2.2 + i * 0.35, 3.0 + i * 0.9, -0.9 + i * 0.9};
+        int body = pcore_sdk_add_body_with_shape(w, dumbell_shape, p, dumbell_vol * mat_density(mat_rubber), mat_rubber);
+        pcore_sdk_set_rotation(w, body, (PCoreQuat){0.9239, 0.3827, 0.0, 0.0});
+        pcore_sdk_set_momentum(w, body, (PCoreVec3){25.0, 0.0, 45.0});
+    }
+    for (int i = 0; i < 3; ++i)
+    {
+        PCoreVec3 p = {-1.4 + i * 0.4, 4.4 + i * 1.0, 0.6 - i * 0.7};
+        int body = pcore_sdk_add_body_with_shape(w, t_shape, p, t_vol * mat_density(mat_oak), mat_oak);
+        pcore_sdk_set_rotation(w, body, (PCoreQuat){0.8192, 0.0, 0.5736, 0.0});
+    }
+    for (int i = 0; i < 3; ++i)
+    {
+        PCoreVec3 p = {-0.6 + i * 0.5, 5.6 + i * 0.8, -1.2 + i * 0.8};
+        int body = pcore_sdk_add_body_with_shape(w, hammer_shape, p, hammer_vol * mat_density(mat_steel), mat_steel);
+        pcore_sdk_set_momentum(w, body, (PCoreVec3){30.0, 0.0, -30.0});
+    }
+
+    g_host->tracked_body_id = -1;
+    if (g_host->log_info)
+        g_host->log_info("COMPOUND", "[7] Compound bodies: dumbbell / T-block / hammer, each part gets its own colour.");
+}
+
 static void trigger_radial_blast(PCoreWorld *w)
 {
     PCoreVec3 blast_pos = {0.0, 1.0, 0.0};
@@ -606,17 +743,19 @@ static void on_update(BaseHost *host, double dt)
         }
     }
     g_b_was_down = b_down;
-    static bool num_was_down[6] = {false};
+    static bool num_was_down[8] = {false};
     static bool r_was_down = false;
     typedef void (*DemoSceneFn)(void);
-    DemoSceneFn scenes[6] = {
+    DemoSceneFn scenes[8] = {
         scene_ccd_bullets,
         scene_motor_rover,
         scene_sap_stress,
         scene_dzhanibekov,
         scene_rocket,
-        scene_mesh_terrain};
-    for (int i = 0; i < 6; ++i)
+        scene_mesh_terrain,
+        scene_convex_ramp,
+        scene_compound_shapes};
+    for (int i = 0; i < 8; ++i)
     {
         bool down = host->renderer->is_key_pressed('0' + i);
         if (down && !num_was_down[i])

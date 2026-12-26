@@ -99,6 +99,21 @@ static void r_draw_body(const RenderBodyDesc* b) {
         glPopMatrix();
 
         gluDeleteQuadric(q);
+    } else if (b->shape == 4 && b->points && b->edge_count > 0) {
+        /* 凸包：只画棱和顶点，颜色高亮一下，和盒子区分开 */
+        glColor3f(b->color[COL_R], b->color[COL_G], b->color[COL_B]);
+        glBegin(GL_LINES);
+        for (int e = 0; e < b->edge_count; ++e) {
+            glVertex3dv(b->points + 3 * b->edges[e * 2 + 0]);
+            glVertex3dv(b->points + 3 * b->edges[e * 2 + 1]);
+        }
+        glEnd();
+        glPointSize(4.0f);
+        glBegin(GL_POINTS);
+        for (int i = 0; i < b->point_count; ++i)
+            glVertex3dv(b->points + 3 * i);
+        glEnd();
+        glPointSize(1.0f);
     } else {
         float hx = (float)b->half_ext.x, hy = (float)b->half_ext.y, hz = (float)b->half_ext.z;
         glColor3f(b->color[COL_R] * 0.75f, b->color[COL_G] * 0.75f, b->color[COL_B] * 0.75f);

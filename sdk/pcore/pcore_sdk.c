@@ -2,6 +2,7 @@
 #include "pcore_query.h"
 #include "pcore_world.h"
 #include <stdlib.h>
+#include <string.h>
 
 static inline Vec3 to_v3(PCoreVec3 v) { return (Vec3){v.x, v.y, v.z}; }
 
@@ -10,6 +11,8 @@ PCORE_API PCoreWorld *pcore_sdk_create_world(double gravity, double medium_densi
     PCoreWorld *w = (PCoreWorld *)malloc(sizeof(PCoreWorld));
     if (w)
     {
+        /* 必须整体清零：pcore_world_init 会释放形状表里的指针，赌不得野值 */
+        memset(w, 0, sizeof(PCoreWorld));
         pcore_init_tables(w);
         pcore_world_init(w, gravity, medium_density);
     }
@@ -141,6 +144,11 @@ PCORE_API void pcore_sdk_set_mass(PCoreWorld *w, int body_id, double mass)
     pcore_world_set_mass(w, body_id, mass);
 }
 
+PCORE_API void pcore_sdk_set_rotation(PCoreWorld *w, int body_id, PCoreQuat rot)
+{
+    pcore_world_set_rotation(w, body_id, (Quat){rot.w, rot.x, rot.y, rot.z});
+}
+
 PCORE_API double pcore_sdk_get_mass(const PCoreWorld *w, int body_id)
 {
     if (!w || body_id < 0 || body_id >= w->body_count)
@@ -186,6 +194,71 @@ PCORE_API bool pcore_sdk_get_body_render_data(const PCoreWorld *w, int body_id, 
             *out_half_ext = (PCoreVec3){b->half_extents.x, b->half_extents.y, b->half_extents.z};
     }
     return true;
+}
+
+/* 渲染用的外接尺寸：球给 (r,r,r)，胶囊给 (r,half_h,r)，其余给半长。
+   注意裸球体（add_sphere 建的）没有 shape_asset，half_extents 恒为 0，必须走 radius。 */
+static Vec3 display_half_ext(PCoreShape type, double radius, Vec3 half_ext)
+{
+    if (type == PCORE_SHAPE_SPHERE)
+        return (Vec3){radius, radius, radius};
+    if (type == PCORE_SHAPE_CAPSULE)
+        return (Vec3){radius, half_ext.y, radius};
+    return half_ext;
+}
+
+static void fill_render_part(PCoreRenderPart *p, PCoreShape type, Vec3 half_ext, Vec3 local_pos,
+                             const PCoreShapeAsset *asset)
+{
+    Vec3 disp = display_half_ext(type, asset ? asset->radius : 0.0, half_ext);
+    p->shape = (int)type;
+    p->local_pos = (PCoreVec3){local_pos.x, local_pos.y, local_pos.z};
+    p->half_ext = (PCoreVec3){disp.x, disp.y, disp.z};
+    if (type == PCORE_SHAPE_CONVEX && asset && asset->convex_verts)
+    {
+        /* Vec3 就是三个连续的 double，直接交出去给渲染层用 */
+        p->points = (const double *)asset->convex_verts;
+        p->point_count = asset->convex_vert_count;
+        p->edges = asset->convex_edges;
+        p->edge_count = asset->convex_edge_count;
+    }
+    else
+    {
+        p->points = NULL;
+        p->point_count = 0;
+        p->edges = NULL;
+        p->edge_count = 0;
+    }
+}
+
+PCORE_API int pcore_sdk_get_body_render_parts(const PCoreWorld *w, int body_id, PCoreRenderPart *out_parts, int max_parts)
+{
+    if (!w || !out_parts || max_parts <= 0)
+        return 0;
+    if (body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
+        return 0;
+    const PCoreBody *b = &w->bodies[body_id];
+
+    if (b->shape == PCORE_SHAPE_COMPOUND && b->shape_asset)
+    {
+        int n = 0;
+        for (int c = 0; c < b->shape_asset->child_count && n < max_parts; ++c)
+        {
+            const PCoreCompoundChild *ch = &b->shape_asset->children[c];
+            if (!ch->child_asset)
+                continue;
+            fill_render_part(&out_parts[n], ch->child_asset->type, ch->child_asset->half_extents,
+                             ch->local_pos, ch->child_asset);
+            n++;
+        }
+        return n;
+    }
+
+    fill_render_part(&out_parts[0], b->shape, b->half_extents, (Vec3){0.0, 0.0, 0.0}, b->shape_asset);
+    /* 裸形体没有 shape_asset，只能从刚体自己的 radius 拿尺寸 */
+    Vec3 disp = display_half_ext(b->shape, b->radius, b->half_extents);
+    out_parts[0].half_ext = (PCoreVec3){disp.x, disp.y, disp.z};
+    return 1;
 }
 
 PCORE_API bool pcore_sdk_get_body_aabb(const PCoreWorld *w, int body_id, PCoreAABBInfo *out_aabb)
