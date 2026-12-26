@@ -10,10 +10,157 @@
    全绿时退出码 0。
    ============================================================================ */
 #include "pcore_api.h"
+#include "pcore_world.h" /* 只为拿 pcore_world_clear_shapes 做收尾账本核对 */
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+/* ============================================================================
+   内存账本：用链接器的 --wrap 把本编译单元/引擎里的 malloc/free 全拦下来。
+   编译时必须带：
+     -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free
+   注意 --wrap 只作用于"我们自己的目标文件里的引用"，msvcrt 内部那些调用拦不到，
+   正好——我们只想算引擎自己借还的账。
+
+   权威判据用指针登记表（静态数组，不会递归调用 malloc）：
+   结束时活块数必须为 0、活字节必须为 0。
+   计数器同时保留，并扣掉进程启动阶段的基线（stdio 等会在第一次 printf 时分配）。
+   ============================================================================ */
+
+extern void *__real_malloc(size_t);
+extern void *__real_calloc(size_t, size_t);
+extern void *__real_realloc(void *, size_t);
+extern void __real_free(void *);
+
+#define LEDGER_SLOTS (1u << 16)
+typedef struct
+{
+    void *p;
+    size_t n;
+} LedgerEntry;
+
+static LedgerEntry g_ledger[LEDGER_SLOTS]; /* 64K × 16B = 1MB 静态，零堆开销 */
+static size_t g_live_blocks = 0;
+static size_t g_live_bytes = 0;
+static size_t g_alloc_calls = 0;  /* 只要指针非空就计一次 */
+static size_t g_free_calls = 0;   /* 只统计"我们自己分配过"的指针 */
+static size_t g_unknown_frees = 0;
+static size_t g_alloc_bytes_total = 0;
+
+static size_t ledger_hash(void *p)
+{
+    return (size_t)(((uintptr_t)p >> 4) * 2654435761u) & (LEDGER_SLOTS - 1);
+}
+
+static void ledger_add(void *p, size_t n)
+{
+    if (!p)
+        return;
+    size_t i = ledger_hash(p);
+    for (size_t k = 0; k < LEDGER_SLOTS; ++k)
+    {
+        size_t idx = (i + k) & (LEDGER_SLOTS - 1);
+        if (g_ledger[idx].p == NULL)
+        {
+            g_ledger[idx].p = p;
+            g_ledger[idx].n = n;
+            g_live_blocks++;
+            g_live_bytes += n;
+            return;
+        }
+        if (g_ledger[idx].p == p) /* 重复登记，按新尺寸覆盖 */
+        {
+            g_live_bytes -= g_ledger[idx].n;
+            g_ledger[idx].n = n;
+            g_live_bytes += n;
+            return;
+        }
+    }
+    /* 表满：直接 abort，不能装作没事 */
+    fprintf(stderr, "[ledger] LEDGER_SLOTS overflow\n");
+    abort();
+}
+
+static int ledger_remove(void *p)
+{
+    if (!p)
+        return 1;
+    size_t i = ledger_hash(p);
+    for (size_t k = 0; k < LEDGER_SLOTS; ++k)
+    {
+        size_t idx = (i + k) & (LEDGER_SLOTS - 1);
+        if (g_ledger[idx].p == p)
+        {
+            g_live_bytes -= g_ledger[idx].n;
+            g_ledger[idx].p = NULL;
+            g_ledger[idx].n = 0;
+            g_live_blocks--;
+            return 1;
+        }
+        if (g_ledger[idx].p == NULL)
+            return 0;
+    }
+    return 0;
+}
+
+void *__wrap_malloc(size_t n)
+{
+    void *p = __real_malloc(n);
+    if (p)
+    {
+        g_alloc_calls++;
+        g_alloc_bytes_total += n;
+        ledger_add(p, n);
+    }
+    return p;
+}
+
+void *__wrap_calloc(size_t cnt, size_t n)
+{
+    void *p = __real_calloc(cnt, n);
+    if (p)
+    {
+        g_alloc_calls++;
+        g_alloc_bytes_total += cnt * n;
+        ledger_add(p, cnt * n);
+    }
+    return p;
+}
+
+void *__wrap_realloc(void *p, size_t n)
+{
+    if (p == NULL)
+        return __wrap_malloc(n);
+    if (n == 0)
+    {
+        if (ledger_remove(p))
+            g_free_calls++;
+        __real_free(p);
+        return NULL;
+    }
+    void *q = __real_realloc(p, n);
+    if (q)
+    {
+        ledger_remove(p);
+        ledger_add(q, n);
+        g_alloc_bytes_total += n;
+    }
+    return q;
+}
+
+void __wrap_free(void *p)
+{
+    if (!p)
+        return;
+    if (ledger_remove(p))
+        g_free_calls++;
+    else
+        g_unknown_frees++; /* 不是我们分配的（理论上不该出现） */
+    __real_free(p);
+}
 
 #define PI_VAL 3.14159265358979323846
 
@@ -547,20 +694,38 @@ static void regress_shape_lifecycle(void)
 
 /* ============================ main ============================ */
 
+/* 每段结束检查一次：活块与活字节必须回到基线，泄漏能定位到具体维度 */
+static void section_leak_check(const char *name, size_t base_blocks, size_t base_bytes)
+{
+    char buf[192];
+    snprintf(buf, sizeof(buf), "活块 %lu（基线 %lu），活字节 %ld（基线 %ld）", (unsigned long)g_live_blocks,
+             (unsigned long)base_blocks, (long)g_live_bytes, (long)base_bytes);
+    check(name, g_live_blocks == base_blocks && g_live_bytes == base_bytes, buf);
+}
+
 int main(void)
 {
     printf("======== 1. 性能基准 ========\n");
+    fflush(stdout); /* 让 stdio 的一次性分配先落地，基线才稳 */
+    const size_t base_blocks = g_live_blocks;
+    const size_t base_bytes = g_live_bytes;
+    const size_t base_allocs = g_alloc_calls;
+    const size_t base_frees = g_free_calls;
+
     bench_raycast();
     bench_rotation();
+    section_leak_check("[泄漏] 性能基准段落", base_blocks, base_bytes);
 
     printf("\n======== 2. 准确度量化 ========\n");
     test_angular_analytic();
     test_octahedron_raycast();
     test_mixed_gravity_fall();
+    section_leak_check("[泄漏] 准确度段落", base_blocks, base_bytes);
 
     printf("\n======== 3. 边界与正确性 ========\n");
     test_rotation_edge_cases();
     test_raycast_edge_cases();
+    section_leak_check("[泄漏] 边界段落", base_blocks, base_bytes);
 
     printf("\n======== 4. 回归 ========\n");
     regress_free_fall();
@@ -568,6 +733,51 @@ int main(void)
     regress_joints();
     regress_ccd();
     regress_shape_lifecycle();
+    section_leak_check("[泄漏] 回归段落", base_blocks, base_bytes);
+
+    /* ---- 5. 显式走一遍 clear_shapes 的账 ----
+       凸包会额外分配 convex_verts / convex_edges / convex_planes 三块，
+       clear_shapes 必须把它们全还回去。 */
+    printf("\n======== 5. 内存账本 ========\n");
+    {
+        PCoreWorld *w = pcore_sdk_create_world(9.8, 0.0);
+        pcore_sdk_init_tables(w);
+        pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+        PCoreVec3 ico[12];
+        icosahedron(ico);
+        int s1 = pcore_sdk_create_convex_shape(w, ico, 12);
+        int box = pcore_sdk_create_box_shape(w, v3(0.3, 0.3, 0.3));
+        int kids[2] = {s1, box};
+        PCoreVec3 lp[2] = {{0, 0, 0}, {1, 0, 0}};
+        double wt[2] = {1.0, 1.0};
+        int comp = pcore_sdk_create_compound_shape(w, kids, lp, wt, 2);
+        pcore_sdk_add_body_with_shape(w, comp, v3(0, 3, 0), 1.0, 0);
+        pcore_sdk_add_body_with_shape(w, s1, v3(3, 3, 0), 1.0, 0);
+
+        size_t before_clear = g_live_blocks;
+        pcore_world_clear_shapes(w);
+        char lbuf[192];
+        snprintf(lbuf, sizeof(lbuf), "clear_shapes 回收 %lu 块（顶点/棱/平面/复合体）",
+                 (unsigned long)(before_clear - g_live_blocks));
+        check("pcore_world_clear_shapes 释放全部形状内存", g_live_blocks < before_clear, lbuf);
+
+        pcore_sdk_destroy_world(w);
+    }
+
+    {
+        long net_blocks = (long)g_live_blocks - (long)base_blocks;
+        long net_bytes = (long)g_live_bytes - (long)base_bytes;
+        long net_calls = ((long)g_alloc_calls - (long)base_allocs) - ((long)g_free_calls - (long)base_frees);
+        char buf[256];
+        snprintf(buf, sizeof(buf), "alloc %lu 次 / free %lu 次 / 净字节 %ld / 未知释放 %lu",
+                 (unsigned long)(g_alloc_calls - base_allocs), (unsigned long)(g_free_calls - base_frees),
+                 net_bytes, (unsigned long)g_unknown_frees);
+        check("[账本] 分配次数 == 释放次数 且净字节为 0", net_calls == 0 && net_bytes == 0 && net_blocks == 0,
+              buf);
+        printf("    累计分配字节 %.2f MB，登记表活块 %lu，未知释放 %lu\n",
+               (double)(g_alloc_bytes_total - 0) / (1024.0 * 1024.0), (unsigned long)g_live_blocks,
+               (unsigned long)g_unknown_frees);
+    }
 
     printf("\n通过 %d 项，失败 %d 项\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
