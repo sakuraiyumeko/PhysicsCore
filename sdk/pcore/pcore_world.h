@@ -1,5 +1,7 @@
 #ifndef PCORE_WORLD_H
 #define PCORE_WORLD_H
+#include "pcore_integrator.h"
+#include "pcore_platform.h"
 #include "pcore_types.h"
 /* 单步七个子阶段的耗时（微秒）。enabled=0 时这些字段恒为 0。 */
 typedef struct
@@ -16,6 +18,14 @@ typedef struct
 
 typedef struct PCoreWorld
 {
+    /* 平台服务：内存分配器与时钟钩子。world_init 必须保留它们（只重置世界内容）。 */
+    PCoreAllocator allocator;
+    PCoreClockHook clock_hook;
+    void *clock_ctx;
+    /* 当前积分器策略（匀强重力 / 平滑保守力场），由引力子系统切换 */
+    const PCoreIntegratorOps *integration;
+    /* 渲染棱表缓存（惰性填充，不占形状资产） */
+    PCoreDebugEdgeCache debug_edges[PCORE_MAX_SHAPES];
     PCoreMaterial materials[PCORE_MAX_MATERIALS];
     PCorePairProp pair_table[PCORE_PAIR_TABLE_SIZE];
     PCoreShapeAsset shapes[PCORE_MAX_SHAPES];

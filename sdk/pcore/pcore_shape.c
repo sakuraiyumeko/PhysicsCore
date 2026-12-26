@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "pcore_convex.h"
+#include "pcore_debug_draw.h"
 #include "pcore_math.h"
 #include "pcore_mesh.h"
 #include "pcore_single.h"
@@ -106,19 +107,19 @@ static int bvh_build(PCoreBVHNode *nodes, int *node_count,
 }
 
 /* 为网格形状构建 BVH；失败就留 NULL，mesh 的三个查询会自动回退到全量扫描 */
-static void build_mesh_bvh(PCoreShapeAsset *s)
+static void build_mesh_bvh(PCoreWorld *w, PCoreShapeAsset *s)
 {
     int n = s->triangle_count;
     if (n <= 0)
         return;
-    PCoreBVHNode *nodes = (PCoreBVHNode *)malloc(sizeof(PCoreBVHNode) * (size_t)(2 * n));
-    int *idx = (int *)malloc(sizeof(int) * (size_t)n);
-    PCoreTriangle *scratch = (PCoreTriangle *)malloc(sizeof(PCoreTriangle) * (size_t)n);
+    PCoreBVHNode *nodes = (PCoreBVHNode *)pcore_allocator_alloc(&w->allocator, sizeof(PCoreBVHNode) * (size_t)(2 * n));
+    int *idx = (int *)pcore_allocator_alloc(&w->allocator, sizeof(int) * (size_t)n);
+    PCoreTriangle *scratch = (PCoreTriangle *)pcore_allocator_alloc(&w->allocator, sizeof(PCoreTriangle) * (size_t)n);
     if (!nodes || !idx || !scratch)
     {
-        free(nodes);
-        free(idx);
-        free(scratch);
+        pcore_allocator_free(&w->allocator, nodes);
+        pcore_allocator_free(&w->allocator, idx);
+        pcore_allocator_free(&w->allocator, scratch);
         return;
     }
     for (int i = 0; i < n; ++i)
@@ -132,8 +133,8 @@ static void build_mesh_bvh(PCoreShapeAsset *s)
     for (int i = 0; i < n; ++i)
         s->triangles[i] = scratch[idx[i]];
 
-    free(scratch);
-    free(idx);
+    pcore_allocator_free(&w->allocator, scratch);
+    pcore_allocator_free(&w->allocator, idx);
     s->bvh_nodes = nodes;
     s->bvh_node_count = node_count;
 }
@@ -730,14 +731,14 @@ int pcore_world_create_mesh_shape(PCoreWorld *w, const Vec3 *vertices, int verte
     if (!w || !vertices || !indices || vertex_count < PCORE_TRI_INDICES || index_count < PCORE_TRI_INDICES)
         return PCORE_INVALID_INDEX;
     int tri_count = index_count / PCORE_TRI_INDICES;
-    PCoreTriangle *tris = (PCoreTriangle *)malloc(sizeof(PCoreTriangle) * (size_t)tri_count);
+    PCoreTriangle *tris = (PCoreTriangle *)pcore_allocator_alloc(&w->allocator, sizeof(PCoreTriangle) * (size_t)tri_count);
     if (!tris)
         return PCORE_INVALID_INDEX;
 
     int id = alloc_shape_slot(w);
     if (id < 0)
     {
-        free(tris);
+        pcore_allocator_free(&w->allocator, tris);
         return PCORE_INVALID_INDEX;
     }
 
@@ -790,7 +791,7 @@ int pcore_world_create_mesh_shape(PCoreWorld *w, const Vec3 *vertices, int verte
 
     if (valid_tris == 0)
     {
-        free(tris);
+        pcore_allocator_free(&w->allocator, tris);
         w->shapes[id].active = false;
         return PCORE_INVALID_INDEX;
     }
@@ -805,18 +806,22 @@ int pcore_world_create_mesh_shape(PCoreWorld *w, const Vec3 *vertices, int verte
         fmax(fabs(min_p.x), fabs(max_p.x)),
         fmax(fabs(min_p.y), fabs(max_p.y)),
         fmax(fabs(min_p.z), fabs(max_p.z))};
-    build_mesh_bvh(s);
+    /* 三角网格必须建 BVH：射线/重叠查询都靠它把 O(n) 降到 O(log n) */
+    build_mesh_bvh(w, s);
     return id;
 }
 
-static int *build_convex_topology(const Vec3 *verts, int n, int *out_edge_count,
-                                  PCoreConvexPlane **out_planes, int *out_plane_count)
+/* 凸包的半空间平面表（Cyrus-Beck 射线裁剪用）：三点定面 + 全点同侧，再按法线去重。
+   平面约定：n_local 指向凸包外部，n_local·x_local <= offset。
+   顶点数超过 PCORE_CONVEX_FACET_MAX_VERTS 时直接放弃（碰撞不受影响，射线走 GJK 回退）。
+   注意：凸包的**棱表**已经搬去 pcore_debug_draw.c，内核不再持有视图拓扑。 */
+static void build_convex_planes(PCoreWorld *w, const Vec3 *verts, int n,
+                                PCoreConvexPlane **out_planes, int *out_plane_count)
 {
-    *out_edge_count = 0;
     *out_planes = NULL;
     *out_plane_count = 0;
     if (n < 4 || n > PCORE_CONVEX_FACET_MAX_VERTS)
-        return NULL;
+        return;
 
     double scale = 1.0;
     for (int i = 0; i < n; ++i)
@@ -835,7 +840,6 @@ static int *build_convex_topology(const Vec3 *verts, int n, int *out_edge_count,
 
     Vec3 facet_n[PCORE_CONVEX_FACET_MAX];
     double facet_d[PCORE_CONVEX_FACET_MAX];
-    int facet_i[PCORE_CONVEX_FACET_MAX][PCORE_TRI_INDICES];
     int facet_count = 0;
 
     for (int i = 0; i < n && facet_count < PCORE_CONVEX_FACET_MAX; ++i)
@@ -879,119 +883,48 @@ static int *build_convex_topology(const Vec3 *verts, int n, int *out_edge_count,
                 {
                     continue;
                 }
-                facet_i[facet_count][0] = i;
-                facet_i[facet_count][1] = j;
-                facet_i[facet_count][2] = k;
                 facet_count++;
             }
         }
     }
     if (facet_count == 0)
-        return NULL;
+        return;
 
-    /* ---- 半空间平面：按法线去重 ---- */
-    PCoreConvexPlane *planes = (PCoreConvexPlane *)malloc(sizeof(PCoreConvexPlane) * PCORE_CONVEX_FACET_MAX);
+    /* 按法线去重 */
+    PCoreConvexPlane *planes =
+        (PCoreConvexPlane *)pcore_allocator_alloc(&w->allocator, sizeof(PCoreConvexPlane) * PCORE_CONVEX_FACET_MAX);
+    if (!planes)
+        return;
     int plane_count = 0;
-    if (planes)
-    {
-        for (int f = 0; f < facet_count; ++f)
-        {
-            bool dup = false;
-            for (int q = 0; q < plane_count; ++q)
-            {
-                double dot = planes[q].normal.x * facet_n[f].x + planes[q].normal.y * facet_n[f].y +
-                             planes[q].normal.z * facet_n[f].z;
-                if (dot > 1.0 - 1e-6)
-                {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup)
-            {
-                planes[plane_count].normal = facet_n[f];
-                planes[plane_count].offset = facet_d[f];
-                plane_count++;
-            }
-        }
-        if (plane_count > 0)
-        {
-            *out_planes = planes;
-            *out_plane_count = plane_count;
-        }
-        else
-        {
-            free(planes);
-        }
-    }
-
-    /* ---- 棱表：剔除三角剖分留下的共面对角线 ---- */
-    enum { EDGE_MAX = PCORE_CONVEX_FACET_MAX * PCORE_TRI_INDICES };
-    int ea[EDGE_MAX];
-    int eb[EDGE_MAX];
-    Vec3 en1[EDGE_MAX];
-    Vec3 en2[EDGE_MAX];
-    int eu[EDGE_MAX];
-    int edge_total = 0;
-
     for (int f = 0; f < facet_count; ++f)
     {
-        for (int e = 0; e < PCORE_TRI_INDICES; ++e)
+        bool dup = false;
+        for (int q = 0; q < plane_count; ++q)
         {
-            int va = facet_i[f][e];
-            int vb = facet_i[f][(e + 1) % PCORE_TRI_INDICES];
-            int lo = (va < vb) ? va : vb;
-            int hi = (va < vb) ? vb : va;
-            int found = -1;
-            for (int q = 0; q < edge_total; ++q)
+            double dot = planes[q].normal.x * facet_n[f].x + planes[q].normal.y * facet_n[f].y +
+                         planes[q].normal.z * facet_n[f].z;
+            if (dot > 1.0 - PCORE_CONVEX_PLANE_DEDUP_DOT)
             {
-                if (ea[q] == lo && eb[q] == hi)
-                {
-                    found = q;
-                    break;
-                }
-            }
-            if (found < 0)
-            {
-                if (edge_total >= EDGE_MAX)
-                    continue;
-                ea[edge_total] = lo;
-                eb[edge_total] = hi;
-                en1[edge_total] = facet_n[f];
-                en2[edge_total] = facet_n[f];
-                eu[edge_total] = 1;
-                edge_total++;
-            }
-            else
-            {
-                en2[found] = facet_n[f];
-                if (eu[found] < 2)
-                    eu[found]++;
+                dup = true;
+                break;
             }
         }
+        if (!dup)
+        {
+            planes[plane_count].normal = facet_n[f];
+            planes[plane_count].offset = facet_d[f];
+            plane_count++;
+        }
     }
-
-    int *out = (int *)malloc(sizeof(int) * 2 * (size_t)edge_total);
-    if (!out)
-        return NULL;
-    int keep = 0;
-    for (int q = 0; q < edge_total; ++q)
+    if (plane_count > 0)
     {
-        bool coplanar = (eu[q] >= 2) &&
-                        (fabs(en1[q].x * en2[q].x + en1[q].y * en2[q].y + en1[q].z * en2[q].z) > 1.0 - 1e-6);
-        if (coplanar)
-            continue;
-        out[keep * 2 + 0] = ea[q];
-        out[keep * 2 + 1] = eb[q];
-        keep++;
+        *out_planes = planes;
+        *out_plane_count = plane_count;
     }
-    if (keep == 0)
+    else
     {
-        free(out);
-        return NULL;
+        pcore_allocator_free(&w->allocator, planes);
     }
-    *out_edge_count = keep;
-    return out;
 }
 
 int pcore_world_create_convex_shape(PCoreWorld *w, const Vec3 *vertices, int vertex_count)
@@ -999,14 +932,14 @@ int pcore_world_create_convex_shape(PCoreWorld *w, const Vec3 *vertices, int ver
     if (!w || !vertices || vertex_count < 4)
         return PCORE_INVALID_INDEX;
 
-    Vec3 *vcopy = (Vec3 *)malloc(sizeof(Vec3) * (size_t)vertex_count);
+    Vec3 *vcopy = (Vec3 *)pcore_allocator_alloc(&w->allocator, sizeof(Vec3) * (size_t)vertex_count);
     if (!vcopy)
         return PCORE_INVALID_INDEX;
 
     int id = alloc_shape_slot(w);
     if (id < 0)
     {
-        free(vcopy);
+        pcore_allocator_free(&w->allocator, vcopy);
         return PCORE_INVALID_INDEX;
     }
 
@@ -1033,15 +966,14 @@ int pcore_world_create_convex_shape(PCoreWorld *w, const Vec3 *vertices, int ver
     s->type = PCORE_SHAPE_CONVEX;
     s->convex_verts = vcopy;
     s->convex_vert_count = vertex_count;
-    s->convex_edges = build_convex_topology(vcopy, vertex_count, &s->convex_edge_count,
-                                            &s->convex_planes, &s->convex_plane_count);
+    build_convex_planes(w, vcopy, vertex_count, &s->convex_planes, &s->convex_plane_count);
     s->local_aabb.min = min_p;
     s->local_aabb.max = max_p;
     s->half_extents = (Vec3){
         fmax(fabs(min_p.x), fabs(max_p.x)),
         fmax(fabs(min_p.y), fabs(max_p.y)),
         fmax(fabs(min_p.z), fabs(max_p.z))};
-    build_mesh_bvh(s);
+    /* 凸包没有三角形，不需要建 BVH（原先这里有一句空转的 build_mesh_bvh） */
     return id;
 }
 
@@ -1104,7 +1036,7 @@ int pcore_world_create_compound_shape(PCoreWorld *w, const int *child_shape_ids,
         fmax(fabs(min_p.x), fabs(max_p.x)),
         fmax(fabs(min_p.y), fabs(max_p.y)),
         fmax(fabs(min_p.z), fabs(max_p.z))};
-    build_mesh_bvh(s);
+    /* 复合体同样没有三角形，不用建 BVH */
     return id;
 }
 
@@ -1117,33 +1049,29 @@ bool pcore_world_destroy_shape(PCoreWorld *w, int shape_id)
         return false;
     if (s->triangles)
     {
-        free(s->triangles);
+        pcore_allocator_free(&w->allocator, s->triangles);
         s->triangles = NULL;
     }
     if (s->bvh_nodes)
     {
-        free(s->bvh_nodes);
+        pcore_allocator_free(&w->allocator, s->bvh_nodes);
         s->bvh_nodes = NULL;
     }
     s->bvh_node_count = 0;
     if (s->convex_verts)
     {
-        free(s->convex_verts);
+        pcore_allocator_free(&w->allocator, s->convex_verts);
         s->convex_verts = NULL;
-    }
-    if (s->convex_edges)
-    {
-        free(s->convex_edges);
-        s->convex_edges = NULL;
     }
     if (s->convex_planes)
     {
-        free(s->convex_planes);
+        pcore_allocator_free(&w->allocator, s->convex_planes);
         s->convex_planes = NULL;
     }
     s->convex_vert_count = 0;
-    s->convex_edge_count = 0;
     s->convex_plane_count = 0;
+    /* 渲染棱表属于视图层缓存，形状没了它也得跟着走 */
+    pcore_debug_draw_drop_shape(w, shape_id);
     if (s->type == PCORE_SHAPE_COMPOUND)
     {
         for (int c = 0; c < s->child_count && c < PCORE_MAX_COMPOUND_CHILDREN; ++c)
@@ -1166,37 +1094,33 @@ void pcore_world_clear_shapes(PCoreWorld *w)
     {
         if (w->shapes[i].active && w->shapes[i].triangles)
         {
-            free(w->shapes[i].triangles);
+            pcore_allocator_free(&w->allocator, w->shapes[i].triangles);
             w->shapes[i].triangles = NULL;
         }
         if (w->shapes[i].bvh_nodes)
         {
-            free(w->shapes[i].bvh_nodes);
+            pcore_allocator_free(&w->allocator, w->shapes[i].bvh_nodes);
             w->shapes[i].bvh_nodes = NULL;
         }
         w->shapes[i].bvh_node_count = 0;
         if (w->shapes[i].convex_verts)
         {
-            free(w->shapes[i].convex_verts);
+            pcore_allocator_free(&w->allocator, w->shapes[i].convex_verts);
             w->shapes[i].convex_verts = NULL;
-        }
-        if (w->shapes[i].convex_edges)
-        {
-            free(w->shapes[i].convex_edges);
-            w->shapes[i].convex_edges = NULL;
         }
         if (w->shapes[i].convex_planes)
         {
-            free(w->shapes[i].convex_planes);
+            pcore_allocator_free(&w->allocator, w->shapes[i].convex_planes);
             w->shapes[i].convex_planes = NULL;
         }
         w->shapes[i].convex_vert_count = 0;
-        w->shapes[i].convex_edge_count = 0;
         w->shapes[i].convex_plane_count = 0;
         w->shapes[i].child_count = 0;
         memset(w->shapes[i].children, 0, sizeof(w->shapes[i].children));
         w->shapes[i].active = false;
         w->shapes[i].ref_count = 0;
+        /* 视图棱表跟着形状一起走（内存归世界分配器） */
+        pcore_debug_draw_drop_shape(w, i);
     }
 }
 

@@ -1,22 +1,53 @@
 #include "pcore_api.h"
+#include "pcore_debug_draw.h"
+#include "pcore_platform.h"
 #include "pcore_query.h"
 #include "pcore_world.h"
-#include <stdlib.h>
 #include <string.h>
 
 static inline Vec3 to_v3(PCoreVec3 v) { return (Vec3){v.x, v.y, v.z}; }
 
 PCORE_API PCoreWorld *pcore_sdk_create_world(double gravity, double medium_density)
 {
-    PCoreWorld *w = (PCoreWorld *)malloc(sizeof(PCoreWorld));
-    if (w)
+    return pcore_sdk_create_world_ex(gravity, medium_density, NULL);
+}
+
+/* 带自定义分配器的构造：world 自身也用同一个分配器分配，
+   这样 pcore_sdk_destroy_world 把 allocator 拷到栈上再还它就是自洽的。 */
+PCORE_API PCoreWorld *pcore_sdk_create_world_ex(double gravity, double medium_density,
+                                                const PCoreAllocatorSpec *spec)
+{
+    PCoreAllocator alloc;
+    pcore_allocator_set_default(&alloc);
+    if (spec)
     {
-        /* 必须整体清零：pcore_world_init 会释放形状表里的指针，赌不得野值 */
-        memset(w, 0, sizeof(PCoreWorld));
-        pcore_init_tables(w);
-        pcore_world_init(w, gravity, medium_density);
+        if (!spec->alloc || !spec->free)
+            return NULL;
+        alloc.ctx = spec->user;
+        alloc.alloc = spec->alloc;
+        alloc.free = spec->free;
     }
+    PCoreWorld *w = (PCoreWorld *)pcore_allocator_alloc(&alloc, sizeof(PCoreWorld));
+    if (!w)
+        return NULL;
+    /* 必须整体清零：pcore_world_init 会释放形状表里的指针，赌不得野值 */
+    memset(w, 0, sizeof(PCoreWorld));
+    w->allocator = alloc;
+    w->clock_hook = NULL; /* NULL = 用平台默认时钟 */
+    w->clock_ctx = NULL;
+    pcore_init_tables(w);
+    pcore_world_init(w, gravity, medium_density);
     return w;
+}
+
+PCORE_API void pcore_sdk_set_clock(PCoreWorld *w, PCoreClockFn now_us, void *ctx)
+{
+    if (!w)
+        return;
+    /* 公开的 PCoreClockFn 与内部的 PCoreClockHook 签名一致（double(void*)），
+       只是 typedef 名字不同（红线 3：公开/内部类型不同名），可以直接赋值。 */
+    w->clock_hook = now_us;
+    w->clock_ctx = ctx;
 }
 
 PCORE_API void pcore_sdk_world_init(PCoreWorld *w, double gravity, double medium_density)
@@ -207,27 +238,33 @@ static Vec3 display_half_ext(PCoreShape type, double radius, Vec3 half_ext)
     return half_ext;
 }
 
-static void fill_render_part(PCoreRenderPart *p, PCoreShape type, Vec3 half_ext, Vec3 local_pos,
-                             const PCoreShapeAsset *asset)
+/* 填一个可绘制部件。棱表不再是形状资产的一部分：它由 pcore_debug_draw 按 shape_id
+   惰性生成并缓存在世界里，返回的指针归世界分配器管，调用方不需要也不允许 free。
+   这里对 const PCoreWorld* 做显式去 const 转型是因为"惰性建缓存"必然要写世界；
+   公开签名保持 const 是为了不破坏既有 C ABI。 */
+static void fill_render_part(PCoreWorld *w, PCoreRenderPart *p, PCoreShape type, Vec3 half_ext, Vec3 local_pos,
+                             const PCoreShapeAsset *asset, int shape_id)
 {
     Vec3 disp = display_half_ext(type, asset ? asset->radius : 0.0, half_ext);
     p->shape = (int)type;
     p->local_pos = (PCoreVec3){local_pos.x, local_pos.y, local_pos.z};
     p->half_ext = (PCoreVec3){disp.x, disp.y, disp.z};
+    p->points = NULL;
+    p->point_count = 0;
+    p->edges = NULL;
+    p->edge_count = 0;
     if (type == PCORE_SHAPE_CONVEX && asset && asset->convex_verts)
     {
         /* Vec3 就是三个连续的 double，直接交出去给渲染层用 */
         p->points = (const double *)asset->convex_verts;
         p->point_count = asset->convex_vert_count;
-        p->edges = asset->convex_edges;
-        p->edge_count = asset->convex_edge_count;
-    }
-    else
-    {
-        p->points = NULL;
-        p->point_count = 0;
-        p->edges = NULL;
-        p->edge_count = 0;
+        const int *edges = NULL;
+        int edge_count = 0;
+        if (shape_id >= 0 && pcore_debug_draw_convex_edges(w, shape_id, &edges, &edge_count))
+        {
+            p->edges = edges;
+            p->edge_count = edge_count;
+        }
     }
 }
 
@@ -238,6 +275,8 @@ PCORE_API int pcore_sdk_get_body_render_parts(const PCoreWorld *w, int body_id, 
     if (body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
         return 0;
     const PCoreBody *b = &w->bodies[body_id];
+    /* 惰性棱表缓存要写世界，公开签名是 const 的（历史 ABI），这里显式转型 */
+    PCoreWorld *mw = (PCoreWorld *)w;
 
     if (b->shape == PCORE_SHAPE_COMPOUND && b->shape_asset)
     {
@@ -247,14 +286,15 @@ PCORE_API int pcore_sdk_get_body_render_parts(const PCoreWorld *w, int body_id, 
             const PCoreCompoundChild *ch = &b->shape_asset->children[c];
             if (!ch->child_asset)
                 continue;
-            fill_render_part(&out_parts[n], ch->child_asset->type, ch->child_asset->half_extents,
-                             ch->local_pos, ch->child_asset);
+            fill_render_part(mw, &out_parts[n], ch->child_asset->type, ch->child_asset->half_extents,
+                             ch->local_pos, ch->child_asset, ch->child_shape_id);
             n++;
         }
         return n;
     }
 
-    fill_render_part(&out_parts[0], b->shape, b->half_extents, (Vec3){0.0, 0.0, 0.0}, b->shape_asset);
+    fill_render_part(mw, &out_parts[0], b->shape, b->half_extents, (Vec3){0.0, 0.0, 0.0}, b->shape_asset,
+                     b->shape_id);
     /* 裸形体没有 shape_asset，只能从刚体自己的 radius 拿尺寸 */
     Vec3 disp = display_half_ext(b->shape, b->radius, b->half_extents);
     out_parts[0].half_ext = (PCoreVec3){disp.x, disp.y, disp.z};
@@ -343,11 +383,13 @@ PCORE_API int pcore_sdk_overlap_aabb(const PCoreWorld *w, PCoreAABBInfo box, uin
 
 PCORE_API void pcore_sdk_destroy_world(PCoreWorld *w)
 {
-    if (w)
-    {
-        pcore_world_clear_shapes(w);
-        free(w);
-    }
+    if (!w)
+        return;
+    /* 红线 5：先把分配器拷到栈上，再依次销毁形状、调试棱表、最后用**局部分配器**
+       释放 PCoreWorld 自身——那时 w 已经不能访问了。 */
+    PCoreAllocator alloc = w->allocator;
+    pcore_world_clear_shapes(w); /* 形状资源 + 惰性调试棱表都在这里回收 */
+    pcore_allocator_free(&alloc, w);
 }
 
 PCORE_API int pcore_sdk_create_sphere_shape(PCoreWorld *w, double radius)

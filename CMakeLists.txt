@@ -5,6 +5,12 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+# pcore_platform.c 在非 Windows 上用 clock_gettime(CLOCK_MONOTONIC)，
+# 严格 -std=c11 下要显式声明 POSIX.1-1993 才会看到声明（否则回退到 timespec_get）。
+if(NOT WIN32)
+    add_compile_definitions(_POSIX_C_SOURCE=199309L)
+endif()
+
 set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 if(MINGW OR CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     set(CMAKE_C_FLAGS_RELEASE "-O3 -march=native -DNDEBUG -ffast-math")
@@ -76,6 +82,12 @@ endforeach()
 # ---------------------------------------------------------------------------
 if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
 
+    # UBSan 目标直接调编译器，平台宏要手动补上
+    set(PCORE_POSIX_DEFINE "")
+    if(NOT WIN32)
+        set(PCORE_POSIX_DEFINE "-D_POSIX_C_SOURCE=199309L")
+    endif()
+
     # 内存账本版验收套件：把 SDK 源码直接编进可执行文件，
     # 这样才能用 --wrap 拦到 SDK 自己的 malloc/free（链接 DLL 就拦不到了）
     add_executable(upgrade_test tests/test_analytical_upgrade.c ${PCORE_SDK_SOURCES})
@@ -110,6 +122,7 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
             COMMAND ${CMAKE_C_COMPILER}
                     -O1 -g -std=c11 -fsanitize=undefined
                     -fsanitize-undefined-trap-on-error -fno-omit-frame-pointer
+                    ${PCORE_POSIX_DEFINE}
                     -I${CMAKE_SOURCE_DIR}/include -I${CMAKE_SOURCE_DIR}/sdk/pcore
                     ${CMAKE_SOURCE_DIR}/tests/${suite}.c ${PCORE_SDK_SOURCES}
                     -lm ${SUITE_WRAP} -o "${CMAKE_SOURCE_DIR}/build/ubsan/${suite}.exe"

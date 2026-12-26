@@ -210,6 +210,23 @@ static void render_parts_sanity(void)
 
     check("非凸包部件不带顶点", parts[0].points == NULL && parts[0].point_count == 0, NULL);
 
+    /* 复合体里的凸包子形状也必须拿到棱表：棱表是按 child_shape_id 惰性建的，
+       这里就是防"复合体路径忘了传 shape_id"那条退化。 */
+    {
+        int kids2[2] = {ramp_shape, ball};
+        PCoreVec3 lp2[2] = {{0, 0, 0}, {0, 1.2, 0}};
+        double wt2[2] = {1.0, 1.0};
+        int comp2 = pcore_sdk_create_compound_shape(w, kids2, lp2, wt2, 2);
+        int cb = pcore_sdk_add_body_with_shape(w, comp2, (PCoreVec3){5, 2, 0}, 2.0, 0);
+        np = pcore_sdk_get_body_render_parts(w, cb, parts, 16);
+        snprintf(buf, sizeof(buf), "parts=%d shape0=%d edges=%d", np, parts[0].shape, parts[0].edge_count);
+        check("复合体里的凸包部件带棱表", np == 2 && parts[0].shape == 4 && parts[0].points != NULL &&
+                                                 parts[0].edges != NULL && parts[0].edge_count > 0,
+              buf);
+        pcore_sdk_remove_body(w, cb);
+        pcore_sdk_destroy_shape(w, comp2);
+    }
+
     /* 销毁后查询必须安全地返回 0，而不是拿到野指针 */
     pcore_sdk_remove_body(w, ramp);
     np = pcore_sdk_get_body_render_parts(w, ramp, parts, 16);

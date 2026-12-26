@@ -8,11 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "pcore_math.h"
+#include "pcore_platform.h"
 #include "pcore_shape.h"
-
-#ifdef _WIN32
-#include <windows.h>
-#endif
 
 enum
 {
@@ -22,21 +19,11 @@ enum
     AX_DIM = 3
 };
 
-/* 高精度单调时钟（微秒）。只有开启剖析时才会被调用。 */
-static double pcore_now_us(void)
+/* 时钟一律走平台层（pcore_platform.h）：默认 QPC / CLOCK_MONOTONIC / timespec_get，
+   也可以由 pcore_sdk_set_clock 注入。这里只保留一个转发，方便世界内统一调用。 */
+static inline double world_now_us(const PCoreWorld *w)
 {
-#ifdef _WIN32
-    static LARGE_INTEGER freq;
-    LARGE_INTEGER now;
-    if (freq.QuadPart == 0)
-        QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&now);
-    return (double)now.QuadPart * 1e6 / (double)freq.QuadPart;
-#else
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec / 1e3;
-#endif
+    return pcore_platform_clock_us(w->clock_hook, w->clock_ctx);
 }
 
 /* ---------- 持久化流形的哈希映射（开放寻址） ---------- */
@@ -802,6 +789,64 @@ static void island_wake_pass(PCoreWorld *w)
     }
 }
 
+/* ---------- 积分器策略表 ---------- */
+
+static void integrator_uniform_field_step(PCoreWorld *w, double dt)
+{
+    /* 匀强重力在单刚体闭式解里处理，阶段 A 什么都不做 */
+    (void)w;
+    (void)dt;
+}
+
+static double integrator_uniform_g(const PCoreWorld *w)
+{
+    return w->gravity;
+}
+
+static bool integrator_uniform_advance(const PCoreWorld *w)
+{
+    (void)w;
+    return true;
+}
+
+static double integrator_smooth_g(const PCoreWorld *w)
+{
+    /* 匀强重力已经被阶段 A 的四阶辛格式算进去了，这里必须归零，否则算两遍 */
+    (void)w;
+    return 0.0;
+}
+
+static bool integrator_smooth_advance(const PCoreWorld *w)
+{
+    /* 位置由辛格式的 drift 负责，闭式解只更新动量 */
+    (void)w;
+    return false;
+}
+
+const PCoreIntegratorOps pcore_integrator_uniform_ops = {
+    "uniform-gravity",
+    integrator_uniform_field_step,
+    integrator_uniform_g,
+    integrator_uniform_advance,
+    true,
+};
+
+const PCoreIntegratorOps pcore_integrator_smooth_ops = {
+    "smooth-gravity-field",
+    pcore_gravity_yoshida_step,
+    integrator_smooth_g,
+    integrator_smooth_advance,
+    false, /* 轨道运动禁止睡眠 */
+};
+
+void pcore_integrator_select(PCoreWorld *w)
+{
+    if (!w)
+        return;
+    w->integration = (w->gravity_source_count > 0) ? &pcore_integrator_smooth_ops
+                                                    : &pcore_integrator_uniform_ops;
+}
+
 void pcore_world_set_profiling(PCoreWorld *w, bool enable)
 {
     if (!w)
@@ -853,7 +898,11 @@ void pcore_world_init(PCoreWorld *w, double gravity, double medium_density)
     memset(w->isl_sleep_ok, 0, sizeof(w->isl_sleep_ok));
     w->island_count = 0;
     w->solve_count = 0;
-    /* 重置世界时把共享形状也放掉，否则反复切场景会把 128 个形状槽位漏光 */
+    /* 积分器策略回到默认（匀强重力） */
+    pcore_integrator_select(w);
+    /* 重置世界时把共享形状与调试棱表也放掉，否则反复切场景会把 128 个形状槽位漏光。
+       注意：allocator / clock_hook / clock_ctx 三个平台字段**不重置**，
+       那是世界创建时配置的，重置内容不该把它们抹掉。 */
     pcore_world_clear_shapes(w);
 }
 static int alloc_body_slot(PCoreWorld *w)
@@ -1343,22 +1392,29 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
         w->stats.t_vel_solver = 0.0;
         w->stats.t_pos_solver = 0.0;
         w->stats.t_sleep = 0.0;
-        prof_t = pcore_now_us();
+        prof_t = world_now_us(w);
     }
 #define PCORE_PROF_MARK(field)                        \
     do                                                \
     {                                                 \
         if (prof)                                     \
         {                                             \
-            double now_ = pcore_now_us();             \
+            double now_ = world_now_us(w);             \
             w->stats.field = now_ - prof_t;           \
             prof_t = now_;                            \
         }                                             \
     } while (0)
 
-    /* 阶段 A：光滑保守引力场单独用四阶辛格式推进（算子分裂） */
-    pcore_gravity_yoshida_step(w, dt);
+    /* 当前积分器策略：匀强重力（默认）或平滑保守力场。
+       引力子系统增删源时会切换策略表，主循环不再特判 gravity_source_count。 */
+    const PCoreIntegratorOps *ops = w->integration ? w->integration : &pcore_integrator_uniform_ops;
+
+    /* 阶段 A：光滑保守力场单独用四阶辛格式推进（算子分裂）；匀强重力策略是空实现 */
+    ops->field_step(w, dt);
     PCORE_PROF_MARK(t_gravity);
+    /* 策略查询是循环不变量，提到循环外（每帧只算一次，不在每体上做间接调用） */
+    const double uniform_g = ops->uniform_g(w);
+    const bool advance_pos = ops->advance_position(w);
     /* 阶段 B：匀强重力 / 外力 / 阻尼 / 旋转 / CCD / 碰撞与约束 */
 
     for (int i = 0; i < w->body_count; ++i)
@@ -1371,9 +1427,7 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
             Vec3 old_pos = b->pos;
             /* 有引力源时：自由飞行与匀强重力都已经由阶段 A 的四阶辛格式处理过，
                这里的 g 必须传 0，否则匀强重力会被算两遍 */
-            pcore_single_step(b, &w->materials[b->mat_id], dt,
-                              (w->gravity_source_count > 0) ? 0.0 : w->gravity, w->medium_density,
-                              w->gravity_source_count == 0);
+            pcore_single_step(b, &w->materials[b->mat_id], dt, uniform_g, w->medium_density, advance_pos);
             if (b->ccd_motion_threshold > 0.0)
             {
                 apply_swept_ccd_clamp(w, i, old_pos);
@@ -1626,10 +1680,8 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
         Vec3 w_vec = pcore_single_ang_vel(b, axes);
         double lin_v = sqrt(b->mom.x * b->mom.x + b->mom.y * b->mom.y + b->mom.z * b->mom.z) / b->mass;
         double ang_v = sqrt(w_vec.x * w_vec.x + w_vec.y * w_vec.y + w_vec.z * w_vec.z);
-        /* 有平方反比引力源时不允许睡眠：远地点的速度可能很小，
-           一旦睡下去轨道就冻死了 */
-        if (w->gravity_source_count == 0 &&
-            lin_v < PCORE_SLEEP_LIN_VEL_THRESH && ang_v < PCORE_SLEEP_ANG_VEL_THRESH)
+        /* allow_sleep 是策略标记：轨道运动不允许睡眠，远地点一睡轨道就冻死了 */
+        if (ops->allow_sleep && lin_v < PCORE_SLEEP_LIN_VEL_THRESH && ang_v < PCORE_SLEEP_ANG_VEL_THRESH)
         {
             b->sleep_timer += dt;
             if (b->sleep_timer <= PCORE_SLEEP_TIME_THRESH)

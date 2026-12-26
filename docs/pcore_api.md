@@ -66,17 +66,42 @@ pcore_sdk_destroy_world(w);
 
 ```c
 PCoreWorld* pcore_sdk_create_world(double gravity, double medium_density);
+PCoreWorld* pcore_sdk_create_world_ex(double gravity, double medium_density,
+                                     const PCoreAllocatorSpec* allocator);
 void pcore_sdk_world_init(PCoreWorld* w, double gravity, double medium_density);
 void pcore_sdk_destroy_world(PCoreWorld* w);
 void pcore_sdk_step(PCoreWorld* w, double dt, int sub_steps, int solver_iterations);
+void pcore_sdk_set_clock(PCoreWorld* w, PCoreClockFn now_us, void* ctx);
 ```
 
 - `gravity`：标量，施加在 −Y。想要零重力就给 0。
 - `medium_density`：介质密度，**同时**进线阻力和角阻尼（见下），平时给 0 或 0.15。
-- `world_init` 是**完全重置**：停用所有刚体、释放所有共享形状（含凸包顶点和复合体引用）、
-  清空平面与关节，然后重设重力。可以反复调用来切场景。
+- `world_init` 是**完全重置**：停用所有刚体、释放所有共享形状（含凸包顶点、半空间平面、
+  惰性调试棱表）与复合体引用、清空平面与关节，然后重设重力。可以反复调用来切场景。
+  **分配器与时钟钩子不会被重置**——那是创建世界时配置的平台服务。
 - `step`：内部按 `dt / sub_steps` 跑 `sub_steps` 次。推荐 `4 子步 × 14 迭代`。
   `solver_iterations` 最小 1，越小越软。
+
+### 4.1 平台钩子：自定义分配器与时钟
+
+```c
+typedef struct {
+    void* user;                                  /* 原样传回下面两个钩子 */
+    void* (*alloc)(void* user, size_t size);
+    void  (*free)(void* user, void* ptr);
+} PCoreAllocatorSpec;
+
+typedef double (*PCoreClockFn)(void* ctx);        /* 单调递增微秒数，只看差 */
+```
+
+- 世界内部**所有**堆分配都走这两个钩子：`PCoreWorld` 自身、凸包顶点与半空间平面、
+  网格三角形与 BVH、惰性调试棱表。`alloc` / `free` 必须成对提供，否则 `create_world_ex`
+  返回 `NULL`。没有 `realloc` 钩子——引擎不存在"原地扩容"的分配形态。
+- `pcore_sdk_set_clock(w, fn, ctx)` 注入剖析器用的时钟；传 `NULL` 回到平台默认
+  （Windows QPC / POSIX `CLOCK_MONOTONIC` / C11 `timespec_get`）。
+- 销毁顺序是有讲究的：`destroy_world` 先把 `w->allocator` 拷到栈上，释放完形状与调试缓存后
+  再用**局部分配器**还掉 `PCoreWorld` 自身。自己用钩子记账时不要指望能看到最后那次 `free`
+  发生在世界还在的时候。
 
 ### 阻力模型（标定参数时用得上）
 
@@ -383,6 +408,10 @@ typedef struct {
 `edges` 是去重后的凸包棱（三角剖分产生的共面对角线已经被剔掉），拿去画 `GL_LINES` 就是线框。
 顶点数超过 24 的凸包不生成棱表（`edges = NULL`），碰撞不受影响。
 
+棱表**不在形状资产里**：它是纯视图数据，由 `sdk/pcore/pcore_debug_draw.c` 按 `shape_id`
+惰性生成并缓存在世界里（第一次查询才枚举面，之后命中缓存）。缓存内存归世界分配器，
+形状销毁 / 清空形状 / 世界重置时统一回收，所以**永远不会返回一块需要你 free 的裸指针**。
+
 ---
 
 ## 13. 上限（编译期常量，`pcore_types.h`）
@@ -404,8 +433,8 @@ typedef struct {
 
 ## 14. 已知限制
 
-1. **凸包没有面信息**。碰撞用 GJK/EPA，渲染线框靠创建时暴力枚举支撑面再抽棱，
-   顶点数 > 24 时不生成棱（`edges = NULL`）。
+1. **凸包不存面信息**。碰撞用 GJK/EPA + 半空间平面表；渲染线框靠 `pcore_debug_draw`
+   惰性枚举支撑面再抽棱，顶点数 > 24 时不生成棱（`edges = NULL`）。
 2. **EPA 在"顶点/棱正好重合"的退化情形构不出四面体**。SDK 会退回一个保守接触
    （法线取两质心连线、穿透量 1e-3），不会谎报"没碰撞"。表现是极浅接触时冲量方向略糙。
 3. **复合体只有平移，没有子旋转**，且不支持嵌套。
@@ -473,11 +502,13 @@ typedef struct {
   实测（1500 步）：3 层塔侧向漂移 0.0098 → **0.0012**，5 层 0.1552 → **0.0037**；
   8 层塔在 50 次速度迭代下 1000 步不塌且 8/8 入睡。
 - **单步剖析**：`pcore_sdk_set_step_profiling(w, true)` + `pcore_sdk_get_step_stats()`
-  可读七个阶段的微秒耗时（QPC / CLOCK_MONOTONIC）。关闭时只有一个 `if` 的开销。
+  可读七个阶段的微秒耗时。时钟来自 `pcore_platform.h`（Windows QPC / POSIX `CLOCK_MONOTONIC` /
+  C11 `timespec_get`），也可以用 `pcore_sdk_set_clock` 换成自己的。关闭时只有一个 `if` 的开销。
 - **Split Impulse**：`pcore_pair_solve_position` 不再直接改 `pos`，而是把穿透
   折算成伪速度（`PCoreBody.pseudo_vel`），多轮迭代后一次性积分位姿。
-  伪冲量只作用在平动上——`PCORE_SPLIT_IMPULSE_ANGULAR` 打开会同时带动角向，
-  实测那样 5 层塔会在 300 步内被推倒，所以默认关闭。
+  伪冲量只作用在平动上：曾经试过让伪冲量也带动角向，四角接触会解出非零净角速度，
+  5 层塔 300 步内就被推倒；只走平动时同一座塔 1500 步竖向变化只有 0.04。
+  那条实验分支已经删除，`PCoreBody` 里不再有角向伪速度字段。
 
 ## 16. 改 SDK 时跑什么
 

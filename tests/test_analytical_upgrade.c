@@ -1117,6 +1117,160 @@ static void test_island_adaptive(void)
     pcore_sdk_destroy_world(w);
 }
 
+/* ---- 5.4 平台钩子：自定义分配器 + 外部时钟（阶段八） ---- */
+
+/* 带尺寸头的最小记账分配器。头部用 16 字节对齐，不破 Vec3(double) 的对齐要求。 */
+typedef union
+{
+    size_t n;
+    double align_[2];
+} HookHdr;
+
+static long g_hook_allocs = 0;
+static long g_hook_frees = 0;
+static size_t g_hook_live = 0;
+
+static void *hook_alloc(void *user, size_t size)
+{
+    (void)user;
+    unsigned char *base = (unsigned char *)malloc(size + sizeof(HookHdr));
+    if (!base)
+        return NULL;
+    ((HookHdr *)base)->n = size;
+    g_hook_allocs++;
+    g_hook_live += size;
+    return base + sizeof(HookHdr);
+}
+
+static void hook_free(void *user, void *ptr)
+{
+    (void)user;
+    if (!ptr)
+        return;
+    unsigned char *base = (unsigned char *)ptr - sizeof(HookHdr);
+    g_hook_live -= ((HookHdr *)base)->n;
+    g_hook_frees++;
+    free(base);
+}
+
+static double g_fake_us = 0.0;
+static long g_fake_calls = 0;
+
+static double fake_clock(void *ctx)
+{
+    g_fake_calls++;
+    g_fake_us += (ctx ? *(const double *)ctx : 1000.0);
+    return g_fake_us;
+}
+
+static void test_custom_allocator(void)
+{
+    char buf[256];
+    g_hook_allocs = 0;
+    g_hook_frees = 0;
+    g_hook_live = 0;
+    PCoreAllocatorSpec spec;
+    spec.user = NULL;
+    spec.alloc = hook_alloc;
+    spec.free = hook_free;
+    PCoreWorld *w = pcore_sdk_create_world_ex(9.8, 0.0, &spec);
+    if (!w)
+    {
+        check("自定义分配器：世界创建成功", 0, "create_world_ex 返回 NULL");
+        return;
+    }
+    check("自定义分配器：世界创建成功", 1, NULL);
+    pcore_sdk_init_tables(w);
+    pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+
+    PCoreVec3 ico[12];
+    icosahedron(ico);
+    int hull = pcore_sdk_create_convex_shape(w, ico, 12);
+    int body = pcore_sdk_add_body_with_shape(w, hull, v3(0, 2, 0), 1.0, 0);
+    check("自定义分配器：形状内存走钩子", hull >= 0 && g_hook_live > sizeof(PCoreWorld), NULL);
+
+    /* 惰性调试棱表：没问过就不该分配，问了才分配，再问一次必须命中缓存 */
+    long before = g_hook_allocs;
+    PCoreRenderPart parts[4];
+    int np = pcore_sdk_get_body_render_parts(w, body, parts, 4);
+    long after_first = g_hook_allocs;
+    int edge0 = parts[0].edge_count;
+    pcore_sdk_get_body_render_parts(w, body, parts, 4);
+    long after_second = g_hook_allocs;
+    snprintf(buf, sizeof(buf), "部件 %d，棱 %d 条，首次分配 %ld 块，再查 %ld 块", np, edge0,
+             after_first - before, after_second - after_first);
+    check("惰性调试棱表：按需分配且只建一次", np == 1 && edge0 > 0 && after_first == before + 1 &&
+                                                  after_second == after_first,
+          buf);
+
+    /* world_init 必须保留 allocator：重置后仍然走钩子，棱表与形状内存全回收 */
+    long allocs_before_reset = g_hook_allocs;
+    long frees_before_reset = g_hook_frees;
+    pcore_sdk_world_init(w, 9.8, 0.0);
+    snprintf(buf, sizeof(buf), "重置后释放 %ld 块，活字节 %lu（世界自身 %lu）", g_hook_frees - frees_before_reset,
+             (unsigned long)g_hook_live, (unsigned long)sizeof(PCoreWorld));
+    check("world_init 保留分配器：形状与调试缓存全回收",
+          g_hook_live == sizeof(PCoreWorld) && g_hook_frees > frees_before_reset &&
+              g_hook_allocs == allocs_before_reset,
+          buf);
+
+    /* 重置后继续可用（钩子没被抹掉）。用凸包：它必然分配顶点与半空间平面两块，
+       比盒体（零堆分配）更能证明走的还是同一个钩子。 */
+    int hull2 = pcore_sdk_create_convex_shape(w, ico, 12);
+    check("world_init 后仍能用同一个分配器建形状", hull2 >= 0 && g_hook_live > sizeof(PCoreWorld), NULL);
+
+    pcore_sdk_destroy_world(w);
+    snprintf(buf, sizeof(buf), "alloc %ld / free %ld，活字节 %lu", g_hook_allocs, g_hook_frees,
+             (unsigned long)g_hook_live);
+    check("自定义分配器：计数成对、净字节归零",
+          g_hook_allocs > 0 && g_hook_allocs == g_hook_frees && g_hook_live == 0, buf);
+}
+
+static void test_external_clock(void)
+{
+    char buf[256];
+    g_fake_us = 0.0;
+    g_fake_calls = 0;
+    PCoreWorld *w = mk_world(9.8, 0.0);
+    pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+    pcore_sdk_add_plane(w, v3(0, 0, 0), v3(0, 1, 0), 0);
+    int b = pcore_sdk_add_box(w, v3(0, 2, 0), v3(0.3, 0.3, 0.3), 1.0, 0);
+    (void)b;
+
+    /* 注入一个每次调用 +1000 µs 的假时钟：每个子阶段应该恰好读到 1000 µs。
+       这是确定性断言，不是“大概不为零”。 */
+    double step_us = 1000.0;
+    pcore_sdk_set_clock(w, fake_clock, &step_us);
+    pcore_sdk_set_step_profiling(w, 1);
+    long before_calls = g_fake_calls;
+    pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
+    PCoreStepStatsInfo st;
+    pcore_sdk_get_step_stats(w, &st);
+    long used = g_fake_calls - before_calls;
+    double sum = st.t_gravity + st.t_integrate + st.t_broadphase + st.t_narrowphase + st.t_vel_solver +
+                 st.t_pos_solver + st.t_sleep;
+    snprintf(buf, sizeof(buf), "钩子被调 %ld 次，七段合计 %.0f µs（期望 7000）", used, sum);
+    check("外部时钟：剖析器真的调用了注入的钩子", used >= 8 && fabs(sum - 7000.0) < 1e-6, buf);
+
+    /* world_init 必须保留时钟钩子 */
+    pcore_sdk_world_init(w, 9.8, 0.0);
+    pcore_sdk_add_plane(w, v3(0, 0, 0), v3(0, 1, 0), 0);
+    pcore_sdk_add_box(w, v3(0, 2, 0), v3(0.3, 0.3, 0.3), 1.0, 0);
+    pcore_sdk_set_step_profiling(w, 1);
+    before_calls = g_fake_calls;
+    pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
+    snprintf(buf, sizeof(buf), "重置后钩子再被调 %ld 次", g_fake_calls - before_calls);
+    check("world_init 保留时钟钩子", g_fake_calls > before_calls, buf);
+
+    /* 传 NULL 回到平台默认时钟，钩子不应该再被调用 */
+    pcore_sdk_set_clock(w, NULL, NULL);
+    before_calls = g_fake_calls;
+    pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
+    snprintf(buf, sizeof(buf), "解绑后钩子调用 %ld 次", g_fake_calls - before_calls);
+    check("外部时钟：传 NULL 回到平台默认时钟", g_fake_calls == before_calls, buf);
+    pcore_sdk_destroy_world(w);
+}
+
 /* ---- 5.3 策略表完整性与越界保护 ---- */
 static void test_shape_ops_table(void)
 {
@@ -1236,6 +1390,10 @@ int main(void)
     test_eight_layer_tower();
     test_twenty_layer_tower();
     test_island_adaptive();
+    printf("\n======== 6. 平台钩子与 SDK 边界 ========\n");
+    test_custom_allocator();
+    test_external_clock();
+    section_leak_check("[泄漏] 平台钩子段落", base_blocks, base_bytes);
     test_stack_sleeps();
     test_shape_ops_table();
     section_leak_check("[泄漏] 专项段落", base_blocks, base_bytes);

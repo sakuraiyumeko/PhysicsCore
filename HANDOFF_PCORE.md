@@ -28,7 +28,8 @@
 | `2cdf94c` | 跨帧持久接触流形池 + 哈希 + 4 点面积剪枝；七阶段剖析器（阶段五） |
 | `e168c6d` | 分层 + 冲击传播（阶段六，20 层塔从倒塌变站立） |
 | `47008d0` | BFS 分层 + `PCORE_SHOCK_PASSES=8` + 半步长单向位置修正 |
-| **阶段七下半程** | **并查集模拟岛 + 整岛同睡同醒 + 按岛层数分配冲击遍数 + `sep_cache` 分离轴早退** |
+| `ba40ccf` | 阶段七下半程：并查集模拟岛 + 整岛同睡同醒 + 按岛层数分配冲击遍数 + `sep_cache` 分离轴早退 |
+| **阶段八终章** | **调试棱表剥离 + 平台层（时钟/分配器）+ `PCoreIntegratorOps` 策略化 + 死代码清理** |
 
 ### 1.2 核心机制清单（都已提交并验收）
 
@@ -57,11 +58,11 @@
 ### 1.3 当前审计状态
 
 ```
-六套测试 -O2：      test_analytical_upgrade 47 项全绿；其余五套 0 失败
-内存账本：          alloc 955 == free 955，净字节 0，未知释放 0
-UBSan trap 全套：   六套全部 exit=0（objdump 3639 条 ud2，检查确实编进去了）
-全量 CMake 构建：   无错误无警告（-Wall -Wextra）；-O3 -march=native -ffast-math 档 47/47 也全绿
--demo：             正常运行
+六套测试 -O2：      test_analytical_upgrade 57 项全绿；其余五套 0 失败
+内存账本：          alloc 658 == free 658，净字节 0，未知释放 0
+UBSan trap 全套：   六套全部 exit=0（objdump 3696 条 ud2，检查确实编进去了）
+全量 CMake 构建：   无错误无警告（-Wall -Wextra），SDK + base + 5 个插件全过
+引擎内 printf：     0（无残留诊断输出）
 ```
 
 测试文件：`tests/` 下 `test_analytical_upgrade.c`（42 项四维度）、`pcore_shape_probe.c`、`pcore_gjk_sat_fuzz.c`（SAT 对拍 4000 例）、`pcore_scene_smoke.c`、`pcore_gravity.c`、`pcore_integrator.c`、`pcore_bench.c`（压测）。
@@ -165,17 +166,29 @@ L8=52 L9=32 L10=5 L11=3 L12=1`，`island_max_layer` 在 N=1000/1500/2000 分别�
 | 7.4 | `sep_cache` 分离轴缓存早退 | 完成，`PCORE_SEP_CACHE_BUCKETS = 1<<14` 开放寻址；`remove_body`/`world_init` 失效 |
 | 7.5 | 重跑七阶段压测对比 | 完成，见 §2.4 |
 
-### 3.2 阶段八终章
+### 3.2 阶段八终章（已完成）
 
-| # | 任务 | 说明 |
+| # | 任务 | 状态 |
 |---|---|---|
-| 8.1 | **剥离 `pcore_debug_draw.h/.c`** | 把 `PCoreShapeAsset.convex_edges/convex_edge_count` 移出内核；共面棱剔除逻辑挪到扩展模块；按 `shape_id` 惰性缓存棱表，`destroy_shape`/`clear_shapes` 统一回收；**严禁在 `get_body_render_parts` 里 malloc 裸指针返回** |
-| 8.2 | **`pcore_platform.h` 零 OS 依赖** | 移除 `pcore_world.c` 里的 `<windows.h>` 与 `clock_gettime`；支持注入 `double (*now_us)(void*)`；CMake 补 `-D_POSIX_C_SOURCE=199309L` 或回退 `timespec_get` |
-| 8.3 | **`PCoreAllocator` 内存钩子** | `pcore_sdk_create_world_ex(gravity, density, const PCoreAllocatorSpec*)`；形状/网格/BVH/凸包/调试棱表全部走 `w->allocator`；`world_init` 保留 allocator 与时钟钩子 |
-| 8.4 | **`PCoreIntegratorOps` 策略解耦** | 消除 `gravity_source_count > 0` 在主循环/`advance_position`/休眠判定里的穿插特判，改由引力子系统切换策略钩子（`allow_sleep` 等）；`pcore_world_set_circular_orbit` 标记为引力扩展辅助 |
-| 8.5 | **清理与收官** | 删 `#ifdef PCORE_SPLIT_IMPULSE_ANGULAR` 实验分支；删 `pcore_shape.c` 里 CONVEX/COMPOUND 的 `build_mesh_bvh` 空转调用；全量审计 |
+| 8.1 | 剥离 `pcore_debug_draw.h/.c` | 完成。`PCoreShapeAsset` 不再有 `convex_edges/convex_edge_count`；棱表由 `pcore_debug_draw_convex_edges(w, shape_id, ...)` 按 shape_id 惰性生成并缓存在 `w->debug_edges[]`，内存走世界分配器，`destroy_shape`/`clear_shapes` 回收；`get_body_render_parts` 里对 `const PCoreWorld*` 显式去 const 写缓存，**不再返回任何裸 malloc 指针** |
+| 8.2 | `pcore_platform.h` 零 OS 依赖 | 完成。新建 `pcore_platform.h/.c`：Windows QPC / POSIX `clock_gettime(CLOCK_MONOTONIC)` / C11 `timespec_get` 三级回退；`pcore_world.c` 里的 `<windows.h>` 与 `clock_gettime` 已删净（`grep` 只剩 platform 模块自己）。CMake 非 Windows 补 `-D_POSIX_C_SOURCE=199309L`（UBSan 目标也补了）|
+| 8.3 | `PCoreAllocatorSpec` 内存钩子 | 完成。`pcore_sdk_create_world_ex()` / `pcore_sdk_set_clock()` 已导出；`pcore_world_init` 保留 `allocator`/`clock_hook`/`clock_ctx`；`pcore_sdk_destroy_world` 先把 `w->allocator` 拷到栈上再依次放形状与调试缓存，最后用局部分配器还 `PCoreWorld` 自身（无 UAF）|
+| 8.4 | `PCoreIntegratorOps` 策略解耦 | 完成。两张静态策略表（`uniform` / `smooth`）+ `allow_sleep` 标记；引力子系统增删源时自动 `pcore_integrator_select()`，主循环/睡眠判定里三处 `gravity_source_count` 特判全部消失；`pcore_world_init` 重置为默认策略 |
+| 8.5 | 清理与收官 | 完成。删 `#ifdef PCORE_SPLIT_IMPULSE_ANGULAR` 全部实验分支与 `PCoreBody.pseudo_ang_vel` 死状态；删 CONVEX/COMPOUND 上的 `build_mesh_bvh` 空转调用（**网格工厂那次必须保留**，第一遍改错过了地方，被 `网格 BVH：射线检测显著加速` 用例逮到）；引擎内无 `isnan/isinf`（`-ffast-math` 下只用阈值比较） |
 
----
+新增验收（`test_analytical_upgrade.c` 第 6 段，9 项）：
+自定义分配器计数成对且**含惰性调试棱表释放后净字节归零**、世界重置保留分配器/时钟、
+`world_init` 后仍能建形状；外部时钟注入后七段耗时**恰好**等于注入的 1000 µs × 7
+（确定性断言，不是"不为零"）。另在 `pcore_scene_smoke.c` 补了一条「复合体里的凸包部件带棱表」，
+防的就是复合体路径忘了传 `child_shape_id`。
+
+### 3.3 阶段八之后还能怎么走（未做，仅记录）
+
+- 阶段八的分配器改造让 `PCoreWorld` 从 ~3.7 MB（`PCORE_MAX_BODIES = 4096` 时 ~15 MB）的
+  大块结构变成"可以自己管内存"的形态，但**池容量仍是编译期常量**；做运行时容量需要把
+  `manifold_pool` / `sap_indices` / 岛数组改成指针 + 分配器分配，工作量集中在 `pcore_world.c`。
+- `sep_cache` 只在"检测到碰撞"时记轴，命中率 11~19%（§2.5）。若在 `detect_*` 返回 false 时
+  也把分离轴带出来，命中率能再上一档；代价是给 5 个窄相函数加一个 out 参数。
 
 ## 4. 关键防呆红线
 
@@ -189,6 +202,10 @@ L8=52 L9=32 L10=5 L11=3 L12=1`，`island_max_layer` 在 N=1000/1500/2000 分别�
 8. **断言不许静默放宽**：若某条断言因算法改进而失效，必须在提交信息与汇报里点名（例：`pcore_scene_smoke` 复合体场景上界从 1.5 改 2.5，因为有个 T 型块现在合法地停在斜坡上）。
 9. **求解顺序依赖层号**：`solve_order` 必须按 `min(layer[a], layer[b])` 升序；改分层算法后要确认 25 层塔仍能站（`build/t_tower.c` 那种塔测）。
 10. **持久流形锚点**：平面流形的 `local_pt_b` 存的是**世界坐标**，刚体对存的是**体坐标**；复合体子形状的锚点必须相对父刚体，否则坐标错位。
+11. **`build_mesh_bvh` 只属于网格**：`pcore_shape.c` 里三个形状工厂长得像，改签名时极易把调用留在
+    CONVEX 上而把 MESH 的删掉 —— 后者会让 `网格 BVH：射线检测显著加速` 从 86x 掉到 1.7x。
+12. **分配器/时钟钩子不是世界内容**：`pcore_world_init` 只重置世界内容，平台字段必须保留；
+    顺序上永远先用栈上的局部分配器、后碰（或再也不碰）`w` 本身。
 
 ---
 

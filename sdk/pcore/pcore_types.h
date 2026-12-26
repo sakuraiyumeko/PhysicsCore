@@ -92,10 +92,6 @@ typedef struct PCoreShapeAsset
     int bvh_node_count;
     Vec3 *convex_verts;
     int convex_vert_count;
-    /* 凸包的棱（顶点索引对，2 * convex_edge_count 个）。
-       只用于渲染与调试显示，碰撞不走它。 */
-    int *convex_edges;
-    int convex_edge_count;
     /* 凸包半空间平面（Cyrus-Beck 射线裁剪用）；顶点过多时不生成，走 GJK 回退 */
     PCoreConvexPlane *convex_planes;
     int convex_plane_count;
@@ -136,9 +132,9 @@ typedef struct
     Quat rot;
     Vec3 ang_mom;
     Vec3 torque;
-    /* Split Impulse 用的伪速度：只用来把穿透推开，步末清零，绝不污染 mom / ang_mom */
+    /* Split Impulse 用的伪速度：只用来把穿透推开，步末清零，绝不污染 mom / ang_mom。
+       只作用于平动——角向伪速度的实现在 5 层塔上 300 步内就倒，实验分支已删除。 */
     Vec3 pseudo_vel;
-    Vec3 pseudo_ang_vel;
     double mass;
     double radius;
     Vec3 half_extents;
@@ -258,6 +254,16 @@ typedef struct
     PCoreContactPoint points[PCORE_MAX_MANIFOLD_POINTS];
     int point_count;
 } PCoreManifold;
+
+/* 调试/渲染棱表缓存条目：索引就是 shape_id，由 pcore_debug_draw.c 惰性填充。
+   built=1 表示"已经尝试过"（哪怕枚举失败），避免每帧重试 O(n^4) 的面枚举。
+   内存归世界分配器管，形状销毁时回收。 */
+typedef struct
+{
+    int *edges;
+    int edge_count;
+    unsigned char built;
+} PCoreDebugEdgeCache;
 
 /* 窄相分离轴缓存条目（独立的开放寻址表，不占 manifold_pool 的计数）。
    只缓存 BOX/BOX 与含 CONVEX 的刚体对上一次的最小穿透轴：

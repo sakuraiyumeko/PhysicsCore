@@ -2,6 +2,7 @@
 #define PCORE_API_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef _WIN32
@@ -29,6 +30,18 @@ typedef struct {
     PCoreVec3 min;
     PCoreVec3 max;
 } PCoreAABBInfo;
+
+/* 可插拔内存分配器。user 会原样传回两个钩子。
+   只提供 alloc / free：引擎的堆分配只有"建时一次分配、销毁时整块释放"一种形态，
+   没有任何路径需要原地扩容（新增一个永远不被调用的 realloc 只会变成死 API）。 */
+typedef struct {
+    void* user;
+    void* (*alloc)(void* user, size_t size);
+    void  (*free)(void* user, void* ptr);
+} PCoreAllocatorSpec;
+
+/* 单调微秒时钟钩子：返回递增的微秒数（值本身无绝对意义，只看差）。 */
+typedef double (*PCoreClockFn)(void* ctx);
 
 typedef struct {
     int body_a;
@@ -63,9 +76,16 @@ typedef struct {
 
 // World lifecycle & stepping
 PCORE_API PCoreWorld* pcore_sdk_create_world(double gravity, double medium_density);
+/* 带自定义内存分配器构造世界：spec 为 NULL 等同 pcore_sdk_create_world。
+   世界内部所有堆分配（形状顶点/平面、网格三角形与 BVH、惰性调试棱表）
+   以及 PCoreWorld 自身都走这三个钩子；alloc / free 必须同时给。 */
+PCORE_API PCoreWorld* pcore_sdk_create_world_ex(double gravity, double medium_density,
+                                               const PCoreAllocatorSpec* allocator);
 PCORE_API void        pcore_sdk_world_init(PCoreWorld* w, double gravity, double medium_density);
 PCORE_API void        pcore_sdk_destroy_world(PCoreWorld* w);
 PCORE_API void        pcore_sdk_step(PCoreWorld* w, double dt, int sub_steps, int solver_iterations);
+/* 注入单调微秒时钟（剖析器用）。now_us 为 NULL 则回到平台默认。 */
+PCORE_API void        pcore_sdk_set_clock(PCoreWorld* w, PCoreClockFn now_us, void* ctx);
 
 // Per-world material & surface interaction tables
 PCORE_API void pcore_sdk_init_tables(PCoreWorld* w);

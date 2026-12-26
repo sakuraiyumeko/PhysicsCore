@@ -3,6 +3,7 @@
 #include <math.h>
 #include <string.h>
 
+#include "pcore_integrator.h"
 #include "pcore_math.h"
 #include "pcore_world.h"
 
@@ -122,6 +123,8 @@ int pcore_world_add_gravity_source(PCoreWorld *w, Vec3 pos, double mu)
         w->bodies[i].sleeping = false;
         w->bodies[i].sleep_timer = 0.0;
     }
+    /* 引力子系统负责切换积分器策略：主循环不再特判 gravity_source_count */
+    pcore_integrator_select(w);
     return id;
 }
 
@@ -141,6 +144,7 @@ int pcore_world_add_gravity_source_for_body(PCoreWorld *w, int body_id, double m
         w->bodies[i].sleeping = false;
         w->bodies[i].sleep_timer = 0.0;
     }
+    pcore_integrator_select(w);
     return id;
 }
 
@@ -150,6 +154,7 @@ void pcore_world_clear_gravity_sources(PCoreWorld *w)
         return;
     memset(w->gravity_sources, 0, sizeof(w->gravity_sources));
     w->gravity_source_count = 0;
+    pcore_integrator_select(w);
 }
 
 void pcore_world_set_gravity_source_pos(PCoreWorld *w, int idx, Vec3 pos)
@@ -215,4 +220,5 @@ void pcore_gravity_reset(PCoreWorld *w)
     memset(w->gravity_sources, 0, sizeof(w->gravity_sources));
     w->gravity_source_count = 0;
     w->gravity_softening = 0.0;
+    pcore_integrator_select(w);
 }
