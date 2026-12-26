@@ -464,6 +464,16 @@ typedef struct {
   每帧只做 O(N) 的增删与近序校正。
 - `PCoreWorld.manifold_bufs[2]`：接触流形双缓冲。`manifolds` / `prev_manifolds`
   是指向两块的指针，`w->manifolds[i]` 的写法不变，但每帧省掉一次整块 memcpy。
+- **跨帧持久接触流形**：`PCoreWorld.manifold_pool` 是常驻池，`manifold_hash`
+  用开放寻址以 `(body_a, body_b, plane_idx)` 为键做 O(1) 查找，彻底取代了原来的
+  O(M²) 距离匹配。接触点在 `local_pt_a / local_pt_b` 里存局部锚点（无限平面存世界坐标），
+  每帧重建回世界系；法向分离或切向滑移超过 `PCORE_PERSIST_BREAK_DIST` 才失效。
+  新点若落在 `PCORE_PERSIST_MATCH_DIST` 内则保留原有冲量。超过 4 点时按
+  "最深点 + 两点最远 + 撑出最大四边形面积" 贪心剪枝。
+  实测（1500 步）：3 层塔侧向漂移 0.0098 → **0.0012**，5 层 0.1552 → **0.0037**；
+  8 层塔在 50 次速度迭代下 1000 步不塌且 8/8 入睡。
+- **单步剖析**：`pcore_sdk_set_step_profiling(w, true)` + `pcore_sdk_get_step_stats()`
+  可读七个阶段的微秒耗时（QPC / CLOCK_MONOTONIC）。关闭时只有一个 `if` 的开销。
 - **Split Impulse**：`pcore_pair_solve_position` 不再直接改 `pos`，而是把穿透
   折算成伪速度（`PCoreBody.pseudo_vel`），多轮迭代后一次性积分位姿。
   伪冲量只作用在平动上——`PCORE_SPLIT_IMPULSE_ANGULAR` 打开会同时带动角向，

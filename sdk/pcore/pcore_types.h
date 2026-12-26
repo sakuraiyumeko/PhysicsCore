@@ -10,7 +10,9 @@
 #define PCORE_PAIR_TABLE_SIZE ((PCORE_MAX_MATERIALS * (PCORE_MAX_MATERIALS + 1)) / 2)
 #define PCORE_MAX_SHAPES 128
 #define PCORE_MAX_COMPOUND_CHILDREN 16
+#ifndef PCORE_MAX_BODIES
 #define PCORE_MAX_BODIES 1024
+#endif
 #define PCORE_MAX_PLANES 32
 #define PCORE_MAX_JOINTS 256
 #define PCORE_MAX_GRAVITY_SOURCES 64
@@ -235,6 +237,13 @@ typedef struct
     double acc_jt1;
     double acc_jt2;
     double acc_push; /* Split Impulse 的伪冲量累计（非负钳位，不参与真实动量） */
+    /* 跨帧持久化用的局部锚点：
+       刚体对 -> 两侧体坐标；无限平面 -> local_pt_b 存世界坐标。
+       下一帧把它们变换回世界系，就能判断接触点是否还成立。 */
+    Vec3 local_pt_a;
+    Vec3 local_pt_b;
+    int feature_id; /* 预留的特征编号（-1 表示按距离匹配） */
+    int life_frames; /* 存活帧数，用于调试与老化统计 */
 } PCoreContactPoint;
 
 typedef struct

@@ -400,6 +400,25 @@ PCORE_API int pcore_sdk_create_compound_shape(PCoreWorld *w, const int *child_sh
     return pcore_world_create_compound_shape(w, child_shape_ids, (const Vec3 *)local_positions, weights, child_count);
 }
 
+PCORE_API void pcore_sdk_set_step_profiling(PCoreWorld *w, bool enable)
+{
+    pcore_world_set_profiling(w, enable);
+}
+
+PCORE_API bool pcore_sdk_get_step_stats(const PCoreWorld *w, PCoreStepStatsInfo *out_stats)
+{
+    if (!w || !out_stats)
+        return false;
+    out_stats->t_gravity = w->stats.t_gravity;
+    out_stats->t_integrate = w->stats.t_integrate;
+    out_stats->t_broadphase = w->stats.t_broadphase;
+    out_stats->t_narrowphase = w->stats.t_narrowphase;
+    out_stats->t_vel_solver = w->stats.t_vel_solver;
+    out_stats->t_pos_solver = w->stats.t_pos_solver;
+    out_stats->t_sleep = w->stats.t_sleep;
+    return w->stats.enabled != 0;
+}
+
 PCORE_API int pcore_sdk_add_gravity_source(PCoreWorld *w, PCoreVec3 pos, double mu)
 {
     return pcore_world_add_gravity_source(w, to_v3(pos), mu);

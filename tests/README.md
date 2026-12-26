@@ -51,3 +51,17 @@ gcc -O1 -g -std=c11 -fsanitize=undefined -fsanitize-undefined-trap-on-error     
 `object-size`、`pointer-overflow`…）会直接 Illegal instruction。
 可用 `objdump -d binary | grep -c ud2` 确认检查真的编进去了
 （普通 -O1 构建是 0，UBSan 构建实测 2843 条）。
+
+## 极限吞吐量压测
+
+```bash
+# 默认容量（1024 刚体）
+gcc -O2 -std=c11 -Iinclude -Isdk/pcore tests/pcore_bench.c sdk/pcore/*.c -lm -o build/bench && ./build/bench
+
+# 把容量调到 4096 才能摸到 60/30/15 FPS 临界点（只影响这次编译）
+gcc -O2 -std=c11 -DPCORE_MAX_BODIES=4096 -Iinclude -Isdk/pcore tests/pcore_bench.c sdk/pcore/*.c -lm -o build/bench && ./build/bench
+```
+
+`PCORE_MAX_BODIES` 现在是可覆盖的；`pcore_bench` 用七阶段剖析（`pcore_sdk_set_step_profiling`）
+统计 gravity / integrate / broadphase / narrowphase / vel_solver / pos_solver / sleep 的微秒级耗时，
+并给出 60/30/15 FPS 的最大承载刚体数。

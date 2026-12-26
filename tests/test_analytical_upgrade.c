@@ -979,6 +979,44 @@ static void test_stack_sleeps(void)
     pcore_sdk_destroy_world(w);
 }
 
+/* ---- 5.2b 8 层方块塔：几何稳定 + 入睡 ---- */
+static void test_eight_layer_tower(void)
+{
+    const int layers = 8;
+    const int iterations = 50; /* 顺序冲量在 8 层塔上需要更多迭代才收敛（实测 14 会倒） */
+    PCoreWorld *w = mk_world(9.8, 0.0);
+    pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+    pcore_sdk_add_plane(w, v3(0, 0, 0), v3(0, 1, 0), 0);
+    for (int i = 0; i < layers; ++i)
+        pcore_sdk_add_box(w, v3(0, 0.3 + i * 0.6, 0), v3(0.3, 0.3, 0.3), 1.0, 0);
+    for (int s = 0; s < 1000; ++s)
+        pcore_sdk_step(w, 1.0 / 120.0, 1, iterations);
+
+    double mx = 0.0, mz = 0.0, mdy = 0.0;
+    int asleep = 0;
+    for (int i = 0; i < layers; ++i)
+    {
+        PCoreVec3 p;
+        PCoreQuat q;
+        pcore_sdk_get_transform(w, i, &p, &q);
+        if (fabs(p.x) > mx)
+            mx = fabs(p.x);
+        if (fabs(p.z) > mz)
+            mz = fabs(p.z);
+        double expect = 0.3 + i * 0.6;
+        if (fabs(p.y - expect) > mdy)
+            mdy = fabs(p.y - expect);
+        if (w->bodies[i].sleeping)
+            asleep++;
+    }
+    char buf[256];
+    snprintf(buf, sizeof(buf), "|x|=%.4f |z|=%.4f |dy|=%.4f（期望 0.3..4.5）", mx, mz, mdy);
+    check("8 层塔：1000 步后几何稳定不倒塌", mx < 0.10 && mz < 0.10 && mdy < 0.10, buf);
+    snprintf(buf, sizeof(buf), "入睡 %d/%d", asleep, layers);
+    check("8 层塔：进入休眠", asleep == layers, buf);
+    pcore_sdk_destroy_world(w);
+}
+
 /* ---- 5.3 策略表完整性与越界保护 ---- */
 static void test_shape_ops_table(void)
 {
@@ -1095,6 +1133,7 @@ int main(void)
     printf("\n======== 5. 架构与性能专项 ========\n");
     test_mesh_bvh();
     test_split_impulse_stack();
+    test_eight_layer_tower();
     test_stack_sleeps();
     test_shape_ops_table();
     section_leak_check("[泄漏] 专项段落", base_blocks, base_bytes);

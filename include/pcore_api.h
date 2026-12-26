@@ -110,6 +110,20 @@ PCORE_API bool pcore_sdk_raycast(const PCoreWorld* w, PCoreVec3 origin, PCoreVec
 PCORE_API int  pcore_sdk_overlap_sphere(const PCoreWorld* w, PCoreVec3 center, double radius, uint32_t layer_mask, int* out_body_ids, int max_results);
 PCORE_API int  pcore_sdk_overlap_aabb(const PCoreWorld* w, PCoreAABBInfo box, uint32_t layer_mask, int* out_body_ids, int max_results);
 
+// Step profiler (seven sub-stages, microseconds)
+typedef struct {
+    double t_gravity;
+    double t_integrate;
+    double t_broadphase;
+    double t_narrowphase;
+    double t_vel_solver;
+    double t_pos_solver;
+    double t_sleep;
+} PCoreStepStatsInfo;
+
+PCORE_API void pcore_sdk_set_step_profiling(PCoreWorld* w, bool enable);
+PCORE_API bool pcore_sdk_get_step_stats(const PCoreWorld* w, PCoreStepStatsInfo* out_stats);
+
 // Inverse-square gravity sources (a = mu * rhat / r^2, mu = G*M)
 PCORE_API int  pcore_sdk_add_gravity_source(PCoreWorld* w, PCoreVec3 pos, double mu);
 PCORE_API int  pcore_sdk_add_gravity_source_for_body(PCoreWorld* w, int body_id, double mu);

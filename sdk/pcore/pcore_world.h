@@ -1,6 +1,19 @@
 #ifndef PCORE_WORLD_H
 #define PCORE_WORLD_H
 #include "pcore_types.h"
+/* 单步七个子阶段的耗时（微秒）。enabled=0 时这些字段恒为 0。 */
+typedef struct
+{
+    int enabled;
+    double t_gravity;     /* 阶段 A：引力场 Yoshida 辛积分 */
+    double t_integrate;   /* 阶段 B：单刚体闭式积分 + CCD + AABB */
+    double t_broadphase;  /* 持久化 SAP 维护与配对筛选 */
+    double t_narrowphase; /* 窄相检测 + 持久流形刷新/剪枝 */
+    double t_vel_solver;  /* 热启动 + 速度约束迭代 + 关节速度 */
+    double t_pos_solver;  /* Split Impulse 迭代 + 关节位置 */
+    double t_sleep;       /* 支撑传播与休眠状态更新 */
+} PCoreStepStats;
+
 typedef struct PCoreWorld
 {
     PCoreMaterial materials[PCORE_MAX_MATERIALS];
@@ -16,14 +29,16 @@ typedef struct PCoreWorld
     int joint_count;
     int free_joints[PCORE_MAX_JOINTS];
     int free_joint_count;
-    /* 接触流形双缓冲：manifolds / prev_manifolds 是指向下面两块的指针，
-       外部代码 w->manifolds[i] 的写法完全不变，但每帧不再需要 memcpy */
-    PCoreManifold manifold_bufs[2][PCORE_MAX_BODIES * PCORE_MANIFOLD_CAP_MULT];
-    int cur_manifold_buf;
+    /* 跨帧持久化流形池。
+       每帧窄相只会"刷新/新建"命中的流形，没被命中的直接回收；
+       manifolds 指向池首，外部 w->manifolds[i] 的写法不变。 */
+    PCoreManifold manifold_pool[PCORE_MAX_BODIES * PCORE_MANIFOLD_POOL_MULT];
+    int manifold_count; /* 池中活跃流形数（= 对外可见的流形数） */
+    int manifold_hash[PCORE_MANIFOLD_HASH_BUCKETS]; /* 开放寻址，值是池下标，-1 空 */
+    unsigned char manifold_seen[PCORE_MAX_BODIES * PCORE_MANIFOLD_POOL_MULT];
     PCoreManifold *manifolds;
-    PCoreManifold *prev_manifolds;
-    int manifold_count;
-    int prev_manifold_count;
+    /* 单步性能剖析（默认关闭，关闭时代价只有一个 if） */
+    PCoreStepStats stats;
     /* 持久化 SAP：索引数组跨帧复用，靠插入排序吃到帧间连贯性 */
     int sap_indices[PCORE_MAX_BODIES];
     int sap_count;
@@ -83,5 +98,8 @@ void pcore_world_set_gravity_source_pos(PCoreWorld *w, int idx, Vec3 pos);
 void pcore_world_set_gravity_source_mu(PCoreWorld *w, int idx, double mu);
 void pcore_world_set_gravity_softening(PCoreWorld *w, double softening);
 void pcore_world_set_circular_orbit(PCoreWorld *w, int body_id, int source_idx);
+
+// 单步性能剖析开关（默认关闭）
+void pcore_world_set_profiling(PCoreWorld *w, bool enable);
 void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations);
 #endif

@@ -10,6 +10,345 @@
 #include "pcore_math.h"
 #include "pcore_shape.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+/* 高精度单调时钟（微秒）。只有开启剖析时才会被调用。 */
+static double pcore_now_us(void)
+{
+#ifdef _WIN32
+    static LARGE_INTEGER freq;
+    LARGE_INTEGER now;
+    if (freq.QuadPart == 0)
+        QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    return (double)now.QuadPart * 1e6 / (double)freq.QuadPart;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec / 1e3;
+#endif
+}
+
+/* ---------- 持久化流形的哈希映射（开放寻址） ---------- */
+
+static inline unsigned int manifold_hash_of(int body_a, int body_b, int plane)
+{
+    unsigned int h = (unsigned int)body_a * 73856093u;
+    h ^= (unsigned int)(body_b + 1) * 19349663u;
+    h ^= (unsigned int)(plane + 1) * 83492791u;
+    return h & (PCORE_MANIFOLD_HASH_BUCKETS - 1);
+}
+
+static int manifold_lookup(const PCoreWorld *w, int body_a, int body_b, int plane)
+{
+    unsigned int mask = PCORE_MANIFOLD_HASH_BUCKETS - 1;
+    unsigned int h = manifold_hash_of(body_a, body_b, plane);
+    for (int i = 0; i < PCORE_MANIFOLD_HASH_BUCKETS; ++i)
+    {
+        int slot = w->manifold_hash[(h + i) & mask];
+        if (slot < 0)
+            return PCORE_INVALID_INDEX;
+        const PCoreManifold *m = &w->manifold_pool[slot];
+        if (m->body_a == body_a && m->body_b == body_b && m->plane_idx == plane)
+            return slot;
+    }
+    return PCORE_INVALID_INDEX;
+}
+
+static void manifold_hash_insert(PCoreWorld *w, int slot)
+{
+    unsigned int mask = PCORE_MANIFOLD_HASH_BUCKETS - 1;
+    const PCoreManifold *m = &w->manifold_pool[slot];
+    unsigned int h = manifold_hash_of(m->body_a, m->body_b, m->plane_idx);
+    for (int i = 0; i < PCORE_MANIFOLD_HASH_BUCKETS; ++i)
+    {
+        unsigned int idx = (h + i) & mask;
+        if (w->manifold_hash[idx] < 0)
+        {
+            w->manifold_hash[idx] = slot;
+            return;
+        }
+    }
+}
+
+static void manifold_rebuild_hash(PCoreWorld *w)
+{
+    memset(w->manifold_hash, 0xFF, sizeof(w->manifold_hash));
+    for (int i = 0; i < w->manifold_count; ++i)
+        manifold_hash_insert(w, i);
+}
+
+/* ---------- 接触点的局部锚点 ---------- */
+
+static void point_capture_anchors(PCoreWorld *w, PCoreManifold *m, PCoreContactPoint *cp)
+{
+    PCoreBody *a = &w->bodies[m->body_a];
+    Vec3 ax_a[3];
+    pcore_single_quat_axes(a->rot, ax_a);
+    cp->local_pt_a = world_to_local(a, ax_a, cp->world_pt);
+    if (m->body_b >= 0)
+    {
+        PCoreBody *b = &w->bodies[m->body_b];
+        Vec3 ax_b[3];
+        pcore_single_quat_axes(b->rot, ax_b);
+        cp->local_pt_b = world_to_local(b, ax_b, cp->world_pt);
+    }
+    else
+    {
+        /* 无限平面：存世界坐标，下一帧用来算切向滑移 */
+        cp->local_pt_b = cp->world_pt;
+    }
+    cp->feature_id = PCORE_INVALID_INDEX;
+    cp->life_frames = 0;
+}
+
+/* 用锚点重建世界位置，并判断这个接触点是否还成立。
+   成立返回 1 并刷新 world_pt / penetration；失效返回 0。 */
+static int point_refresh(PCoreWorld *w, PCoreManifold *m, PCoreContactPoint *cp)
+{
+    PCoreBody *a = &w->bodies[m->body_a];
+    Vec3 ax_a[3];
+    pcore_single_quat_axes(a->rot, ax_a);
+    Vec3 p_a = local_to_world(a, ax_a, cp->local_pt_a);
+
+    Vec3 p_b;
+    if (m->body_b >= 0)
+    {
+        PCoreBody *b = &w->bodies[m->body_b];
+        Vec3 ax_b[3];
+        pcore_single_quat_axes(b->rot, ax_b);
+        p_b = local_to_world(b, ax_b, cp->local_pt_b);
+    }
+    else
+    {
+        /* 平面：把当前锚点投影到平面上，得到"平面一侧"的位置 */
+        const PCorePlane *pl = &w->planes[m->plane_idx];
+        double d = v3_dot(v3_sub(p_a, pl->point), pl->normal);
+        p_b = v3_sub(p_a, v3_scale(pl->normal, d));
+    }
+
+    Vec3 delta = v3_sub(p_b, p_a);
+    double pen = -v3_dot(delta, m->normal);
+    Vec3 dn = v3_scale(m->normal, v3_dot(delta, m->normal));
+    Vec3 dt = v3_sub(delta, dn);
+    if (pen < -PCORE_PERSIST_BREAK_DIST || v3_len_sq(dt) > PCORE_PERSIST_BREAK_DIST * PCORE_PERSIST_BREAK_DIST)
+        return 0;
+
+    cp->world_pt = v3_scale(v3_add(p_a, p_b), 0.5);
+    cp->penetration = (pen > 0.0) ? pen : 0.0;
+    cp->life_frames++;
+    if (m->body_b < 0)
+        cp->local_pt_b = p_b;
+    return 1;
+}
+
+/* 4 点剪枝：保留最深点，其余按"拉开距离/面积"贪心挑三个，
+   保证支撑多边形尽可能大（高层堆叠抗倾覆靠这个）。
+   直接在候选数组上工作并返回保留数量，结果写回 pts[0..ret)。 */
+static int manifold_prune_points(PCoreContactPoint *pts, int count)
+{
+    if (count <= PCORE_MAX_MANIFOLD_POINTS)
+        return count;
+    int keep[PCORE_MAX_MANIFOLD_POINTS];
+    int keep_n = 0;
+
+    /* 1) 最深点 */
+    int deepest = 0;
+    for (int i = 1; i < count; ++i)
+        if (pts[i].penetration > pts[deepest].penetration)
+            deepest = i;
+    keep[keep_n++] = deepest;
+
+    /* 2) 距最深点最远 */
+    int far_idx = -1;
+    double far_d2 = -1.0;
+    for (int i = 0; i < count; ++i)
+    {
+        if (i == deepest)
+            continue;
+        double d2 = v3_len_sq(v3_sub(pts[i].world_pt, pts[deepest].world_pt));
+        if (d2 > far_d2)
+        {
+            far_d2 = d2;
+            far_idx = i;
+        }
+    }
+    if (far_idx >= 0)
+        keep[keep_n++] = far_idx;
+
+    /* 3) 离两点连线最远 */
+    if (keep_n == 2)
+    {
+        Vec3 e = v3_sub(pts[keep[1]].world_pt, pts[keep[0]].world_pt);
+        double best = -1.0;
+        int pick = -1;
+        for (int i = 0; i < count; ++i)
+        {
+            if (i == keep[0] || i == keep[1])
+                continue;
+            Vec3 r = v3_sub(pts[i].world_pt, pts[keep[0]].world_pt);
+            double a = v3_len_sq(v3_cross(e, r));
+            if (a > best)
+            {
+                best = a;
+                pick = i;
+            }
+        }
+        if (pick >= 0)
+            keep[keep_n++] = pick;
+    }
+
+    /* 4) 与已知三角形成四边形面积最大的那个 */
+    if (keep_n == 3)
+    {
+        Vec3 p0 = pts[keep[0]].world_pt;
+        Vec3 p1 = pts[keep[1]].world_pt;
+        Vec3 p2 = pts[keep[2]].world_pt;
+        double best = -1.0;
+        int pick = -1;
+        for (int i = 0; i < count; ++i)
+        {
+            if (i == keep[0] || i == keep[1] || i == keep[2])
+                continue;
+            Vec3 q = pts[i].world_pt;
+            double a1 = v3_len_sq(v3_cross(v3_sub(p1, p0), v3_sub(q, p0)));
+            double a2 = v3_len_sq(v3_cross(v3_sub(p2, p1), v3_sub(q, p1)));
+            double a = a1 + a2;
+            if (a > best)
+            {
+                best = a;
+                pick = i;
+            }
+        }
+        if (pick >= 0)
+            keep[keep_n++] = pick;
+    }
+
+    PCoreContactPoint out[PCORE_MAX_MANIFOLD_POINTS];
+    for (int i = 0; i < keep_n; ++i)
+        out[i] = pts[keep[i]];
+    for (int i = 0; i < keep_n; ++i)
+        pts[i] = out[i];
+    return keep_n;
+}
+
+/* 把一次窄相检测结果并进持久池：命中就刷新+合并，没命中就新建 */
+static void manifold_merge(PCoreWorld *w, const PCoreManifold *fresh)
+{
+    int slot = manifold_lookup(w, fresh->body_a, fresh->body_b, fresh->plane_idx);
+    if (slot < 0)
+    {
+        if (w->manifold_count >= PCORE_MANIFOLD_POOL_CAP)
+            return;
+        slot = w->manifold_count++;
+        w->manifold_pool[slot] = *fresh;
+        PCoreManifold *m = &w->manifold_pool[slot];
+        for (int i = 0; i < m->point_count; ++i)
+        {
+            m->points[i].acc_jn = 0.0;
+            m->points[i].acc_jt1 = 0.0;
+            m->points[i].acc_jt2 = 0.0;
+            m->points[i].acc_push = 0.0;
+            point_capture_anchors(w, m, &m->points[i]);
+        }
+        w->manifold_seen[slot] = 1;
+        manifold_hash_insert(w, slot);
+        return;
+    }
+
+    PCoreManifold *m = &w->manifold_pool[slot];
+    w->manifold_seen[slot] = 1;
+    /* 法线/切向/材质以本帧窄相为准 */
+    m->normal = fresh->normal;
+    m->tangent1 = fresh->tangent1;
+    m->tangent2 = fresh->tangent2;
+    m->prop = fresh->prop;
+
+    /* 候选集最多 2×4 个：旧点先重建，新点再并进来，最后统一剪枝到 4 个 */
+    PCoreContactPoint cand[PCORE_MAX_MANIFOLD_POINTS * 2];
+    int cand_n = 0;
+
+    /* 1) 旧点：用锚点重建，失效的剔除 */
+    for (int i = 0; i < m->point_count && cand_n < (int)(sizeof(cand) / sizeof(cand[0])); ++i)
+    {
+        PCoreContactPoint cp = m->points[i];
+        if (point_refresh(w, m, &cp))
+            cand[cand_n++] = cp;
+    }
+
+    /* 2) 新点：匹配上就保留旧冲量只换几何，否则作为新候选 */
+    const double match2 = PCORE_PERSIST_MATCH_DIST * PCORE_PERSIST_MATCH_DIST;
+    for (int i = 0; i < fresh->point_count; ++i)
+    {
+        const PCoreContactPoint *np = &fresh->points[i];
+        int best = -1;
+        double best_d2 = match2;
+        for (int j = 0; j < cand_n; ++j)
+        {
+            double d2 = v3_len_sq(v3_sub(np->world_pt, cand[j].world_pt));
+            if (d2 < best_d2)
+            {
+                best_d2 = d2;
+                best = j;
+            }
+        }
+        if (best >= 0)
+        {
+            cand[best].world_pt = np->world_pt;
+            cand[best].penetration = np->penetration;
+            point_capture_anchors(w, m, &cand[best]);
+        }
+        else if (cand_n < (int)(sizeof(cand) / sizeof(cand[0])))
+        {
+            PCoreContactPoint cp = *np;
+            cp.acc_jn = 0.0;
+            cp.acc_jt1 = 0.0;
+            cp.acc_jt2 = 0.0;
+            cp.acc_push = 0.0;
+            point_capture_anchors(w, m, &cp);
+            cand[cand_n++] = cp;
+        }
+    }
+
+    cand_n = manifold_prune_points(cand, cand_n);
+    m->point_count = cand_n;
+    for (int i = 0; i < cand_n; ++i)
+        m->points[i] = cand[i];
+}
+
+/* 帧末压实：只留下这一帧被命中的流形，重建哈希，清 seen */
+static void manifold_compact(PCoreWorld *w)
+{
+    int n = 0;
+    for (int i = 0; i < w->manifold_count; ++i)
+    {
+        if (w->manifold_seen[i] && w->manifold_pool[i].point_count > 0)
+            w->manifold_pool[n++] = w->manifold_pool[i];
+    }
+    w->manifold_count = n;
+    memset(w->manifold_seen, 0, sizeof(w->manifold_seen));
+    manifold_rebuild_hash(w);
+}
+
+/* 刚体被移除时把所有涉及它的流形摘掉（否则槽位复用会串号） */
+static void manifold_remove_body(PCoreWorld *w, int body_idx)
+{
+    int n = 0;
+    for (int i = 0; i < w->manifold_count; ++i)
+    {
+        PCoreManifold *m = &w->manifold_pool[i];
+        if (m->body_a == body_idx || m->body_b == body_idx)
+            continue;
+        w->manifold_pool[n++] = *m;
+    }
+    w->manifold_count = n;
+    memset(w->manifold_seen, 0, sizeof(w->manifold_seen));
+    manifold_rebuild_hash(w);
+}
+
+
 /* 凸包棱表生成的上限：超过这个顶点数就只画点不画线（枚举中子集代价 O(n^4)） */
 
 enum
@@ -86,6 +425,15 @@ static PCorePairProp query_pair(const PCoreWorld *w, int id_a, int id_b)
 /* 用"三点定面 + 全点同侧"暴力枚举凸包面，一次算出棱表和半空间平面表。
    顶点数超过 PCORE_CONVEX_FACET_MAX_VERTS 时直接放弃（碰撞不受影响，射线走 GJK 回退）。
    平面约定：n_local 指向凸包外部，n_local·x_local <= offset。 */
+void pcore_world_set_profiling(PCoreWorld *w, bool enable)
+{
+    if (!w)
+        return;
+    w->stats.enabled = enable ? 1 : 0;
+    if (!enable)
+        memset(&w->stats, 0, sizeof(w->stats));
+}
+
 void pcore_world_init(PCoreWorld *w, double gravity, double medium_density)
 {
     if (!w)
@@ -105,14 +453,15 @@ void pcore_world_init(PCoreWorld *w, double gravity, double medium_density)
     w->joint_count = 0;
     w->free_joint_count = 0;
     w->manifold_count = 0;
-    w->prev_manifold_count = 0;
     w->gravity = gravity;
     w->medium_density = medium_density;
     pcore_gravity_reset(w);
-    /* 流形双缓冲与持久 SAP 的初始状态 */
-    w->manifolds = w->manifold_bufs[0];
-    w->prev_manifolds = w->manifold_bufs[1];
-    w->cur_manifold_buf = 0;
+    /* 持久流形池与持久 SAP 的初始状态 */
+    w->manifolds = w->manifold_pool;
+    w->manifold_count = 0;
+    memset(w->manifold_seen, 0, sizeof(w->manifold_seen));
+    memset(w->manifold_hash, 0xFF, sizeof(w->manifold_hash));
+    memset(&w->stats, 0, sizeof(w->stats));
     memset(w->sap_member, 0, sizeof(w->sap_member));
     w->sap_count = 0;
     /* 重置世界时把共享形状也放掉，否则反复切场景会把 128 个形状槽位漏光 */
@@ -237,14 +586,8 @@ bool pcore_world_remove_body(PCoreWorld *w, int body_id)
             pcore_world_remove_joint(w, j);
         }
     }
-    // 清除涉及该刚体的上一帧 Warm-Start 接触缓存，防止槽位复用时冲量串号
-    for (int pm = 0; pm < w->prev_manifold_count; ++pm)
-    {
-        if (w->prev_manifolds[pm].body_a == body_id || w->prev_manifolds[pm].body_b == body_id)
-        {
-            w->prev_manifolds[pm].point_count = 0;
-        }
-    }
+    /* 摘掉所有涉及该刚体的持久流形：不然槽位被复用时会带着旧冲量串号 */
+    manifold_remove_body(w, body_id);
     b->active = false;
     b->shape_asset = NULL;
     w->free_bodies[w->free_body_count++] = body_id;
@@ -527,47 +870,6 @@ static bool are_bodies_joint_connected(const PCoreWorld *w, int idx_a, int idx_b
     }
     return false;
 }
-static void carry_over_warm_impulses(PCoreWorld *w)
-{
-    const double match_dist_sq = PCORE_WARM_MATCH_DIST * PCORE_WARM_MATCH_DIST;
-    for (int m = 0; m < w->manifold_count; ++m)
-    {
-        PCoreManifold *cur = &w->manifolds[m];
-        for (int pm = 0; pm < w->prev_manifold_count; ++pm)
-        {
-            const PCoreManifold *prev = &w->prev_manifolds[pm];
-            if (prev->point_count <= 0)
-                continue;
-            if (cur->body_a != prev->body_a || cur->body_b != prev->body_b || cur->plane_idx != prev->plane_idx)
-                continue;
-            for (int i = 0; i < cur->point_count; ++i)
-            {
-                PCoreContactPoint *cp = &cur->points[i];
-                int best_j = PCORE_INVALID_INDEX;
-                double best_d2 = match_dist_sq;
-                for (int j = 0; j < prev->point_count; ++j)
-                {
-                    double dx = cp->world_pt.x - prev->points[j].world_pt.x;
-                    double dy = cp->world_pt.y - prev->points[j].world_pt.y;
-                    double dz = cp->world_pt.z - prev->points[j].world_pt.z;
-                    double d2 = dx * dx + dy * dy + dz * dz;
-                    if (d2 < best_d2)
-                    {
-                        best_d2 = d2;
-                        best_j = j;
-                    }
-                }
-                if (best_j >= 0)
-                {
-                    cp->acc_jn = prev->points[best_j].acc_jn * PCORE_WARM_START_FACTOR;
-                    cp->acc_jt1 = prev->points[best_j].acc_jt1 * PCORE_WARM_START_FACTOR;
-                    cp->acc_jt2 = prev->points[best_j].acc_jt2 * PCORE_WARM_START_FACTOR;
-                }
-            }
-            break;
-        }
-    }
-}
 static void reset_joint_accumulators(PCoreJoint *j)
 {
     if (j->type == PCORE_JOINT_DISTANCE)
@@ -637,16 +939,36 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
         return;
     if (solver_iterations < PCORE_MIN_SOLVER_ITERS)
         solver_iterations = PCORE_MIN_SOLVER_ITERS;
+
+    /* 七阶段剖析：关闭时只有一个 if，开销可以忽略 */
+    const int prof = w->stats.enabled;
+    double prof_t = 0.0;
+    if (prof)
+    {
+        w->stats.t_gravity = 0.0;
+        w->stats.t_integrate = 0.0;
+        w->stats.t_broadphase = 0.0;
+        w->stats.t_narrowphase = 0.0;
+        w->stats.t_vel_solver = 0.0;
+        w->stats.t_pos_solver = 0.0;
+        w->stats.t_sleep = 0.0;
+        prof_t = pcore_now_us();
+    }
+#define PCORE_PROF_MARK(field)                        \
+    do                                                \
+    {                                                 \
+        if (prof)                                     \
+        {                                             \
+            double now_ = pcore_now_us();             \
+            w->stats.field = now_ - prof_t;           \
+            prof_t = now_;                            \
+        }                                             \
+    } while (0)
+
     /* 阶段 A：光滑保守引力场单独用四阶辛格式推进（算子分裂） */
     pcore_gravity_yoshida_step(w, dt);
+    PCORE_PROF_MARK(t_gravity);
     /* 阶段 B：匀强重力 / 外力 / 阻尼 / 旋转 / CCD / 碰撞与约束 */
-
-    /* 流形双缓冲：本帧结果写进 manifolds，上一帧的结果变成 prev_manifolds。
-       交换放在步首，这样 get_contact 在两步之间读到的仍是刚算完的那一份。 */
-    w->prev_manifolds = w->manifolds;
-    w->prev_manifold_count = w->manifold_count;
-    w->cur_manifold_buf ^= 1;
-    w->manifolds = w->manifold_bufs[w->cur_manifold_buf];
 
     for (int i = 0; i < w->body_count; ++i)
     {
@@ -668,6 +990,8 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
             pcore_shape_update_aabb(b);
         }
     }
+
+    PCORE_PROF_MARK(t_integrate);
 
     /* 持久化 SAP 集合：先剔除失效项，再把新激活的追加到尾部。
        上一帧的数组基本有序，所以接下来的插入排序接近 O(N)。 */
@@ -706,8 +1030,10 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
         }
         sap_indices[j + 1] = key_idx;
     }
-    w->manifold_count = 0;
-    int max_m = PCORE_MAX_BODIES * PCORE_MANIFOLD_CAP_MULT;
+    PCORE_PROF_MARK(t_broadphase);
+
+    /* 窄相不再是"清空重建"：检测结果先进 scratch，再由 manifold_merge 并进持久池 */
+    PCoreManifold scratch;
     for (int i = 0; i < w->body_count; ++i)
     {
         const PCoreBody *b = &w->bodies[i];
@@ -715,13 +1041,9 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
             continue;
         for (int p = 0; p < w->plane_count; ++p)
         {
-            if (w->manifold_count >= max_m)
-                break;
             PCorePairProp prop = query_pair(w, b->mat_id, w->planes[p].mat_id);
-            if (pcore_pair_detect_plane(b, i, &w->planes[p], p, prop, &w->manifolds[w->manifold_count]))
-            {
-                w->manifold_count++;
-            }
+            if (pcore_pair_detect_plane(b, i, &w->planes[p], p, prop, &scratch))
+                manifold_merge(w, &scratch);
         }
     }
     for (int si = 0; si < sap_count; ++si)
@@ -731,7 +1053,7 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
         double max_x_a = ba->aabb.max.x;
         for (int sj = si + 1; sj < sap_count; ++sj)
         {
-            if (w->manifold_count >= max_m)
+            if (w->manifold_count >= PCORE_MANIFOLD_POOL_CAP)
                 break;
             int idx_b = sap_indices[sj];
             const PCoreBody *bb = &w->bodies[idx_b];
@@ -752,18 +1074,18 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
             if (are_bodies_joint_connected(w, lo, hi))
                 continue;
             PCorePairProp prop = query_pair(w, b1->mat_id, b2->mat_id);
-            if (pcore_pair_detect_bodies(b1, lo, b2, hi, prop, &w->manifolds[w->manifold_count]))
-            {
-                w->manifold_count++;
-            }
+            if (pcore_pair_detect_bodies(b1, lo, b2, hi, prop, &scratch))
+                manifold_merge(w, &scratch);
         }
     }
+    /* 只保留这一帧被命中的流形；没命中的直接回收，哈希重建 */
+    manifold_compact(w);
+    PCORE_PROF_MARK(t_narrowphase);
     for (int j = 0; j < w->joint_count; ++j)
     {
         if (w->joints[j].active)
             reset_joint_accumulators(&w->joints[j]);
     }
-    carry_over_warm_impulses(w);
     for (int m = 0; m < w->manifold_count; ++m)
     {
         pcore_pair_warm_start(w->bodies, &w->manifolds[m]);
@@ -780,6 +1102,8 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
             pcore_joint_solve_velocity(w->bodies, &w->joints[j], dt);
         }
     }
+    PCORE_PROF_MARK(t_vel_solver);
+
     /* 位置求解：Split Impulse。多轮累加伪速度，最后统一积分一次位姿，
        不再像以前那样每个流形直接改 pos（那会把位置能量直接注入系统）。 */
     for (int it = 0; it < PCORE_POSITION_ITERATIONS; ++it)
@@ -807,6 +1131,8 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
             pcore_shape_update_aabb(b);
     }
     /* prev_manifolds 已经在步首指向本帧这块缓冲，不需要再整块 memcpy */
+    PCORE_PROF_MARK(t_pos_solver);
+
     bool has_support[PCORE_MAX_BODIES] = {false};
     for (int m = 0; m < w->manifold_count; ++m)
     {
@@ -870,5 +1196,7 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
             b->sleep_timer = 0.0;
         }
     }
+    PCORE_PROF_MARK(t_sleep);
+#undef PCORE_PROF_MARK
     pcore_world_clear_forces(w);
 }
