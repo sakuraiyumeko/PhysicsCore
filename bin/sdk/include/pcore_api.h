@@ -96,6 +96,20 @@ PCORE_API bool pcore_sdk_raycast(const PCoreWorld* w, PCoreVec3 origin, PCoreVec
 PCORE_API int  pcore_sdk_overlap_sphere(const PCoreWorld* w, PCoreVec3 center, double radius, uint32_t layer_mask, int* out_body_ids, int max_results);
 PCORE_API int  pcore_sdk_overlap_aabb(const PCoreWorld* w, PCoreAABBInfo box, uint32_t layer_mask, int* out_body_ids, int max_results);
 
+// Shared Collision Shape & Mesh Assets
+PCORE_API int  pcore_sdk_create_sphere_shape(PCoreWorld* w, double radius);
+PCORE_API int  pcore_sdk_create_box_shape(PCoreWorld* w, PCoreVec3 half_extents);
+PCORE_API int  pcore_sdk_create_capsule_shape(PCoreWorld* w, double radius, double half_height);
+PCORE_API int  pcore_sdk_create_mesh_shape(PCoreWorld* w, const PCoreVec3* vertices, int vertex_count, const int* indices, int index_count);
+PCORE_API int  pcore_sdk_create_convex_shape(PCoreWorld* w, const PCoreVec3* vertices, int vertex_count);
+PCORE_API int  pcore_sdk_create_compound_shape(PCoreWorld* w, const int* child_shape_ids, const PCoreVec3* local_positions, const double* weights, int child_count);
+PCORE_API bool pcore_sdk_destroy_shape(PCoreWorld* w, int shape_id);
+
+// Instance creation & slot recycling
+PCORE_API int  pcore_sdk_add_body_with_shape(PCoreWorld* w, int shape_id, PCoreVec3 pos, double mass, int mat_id);
+PCORE_API bool pcore_sdk_remove_body(PCoreWorld* w, int body_id);
+PCORE_API bool pcore_sdk_remove_joint(PCoreWorld* w, int joint_id);
+
 #ifdef __cplusplus
 }
 #endif

@@ -20,11 +20,14 @@ function(apply_static_mingw target)
     endif()
 endfunction()
 
-# 1. Pure Standalone Physics SDK (libpcore_sdk.a + pcore_api.h)
+# 1. Pure Standalone Physics SDK (pcore_sdk.dll + libpcore_sdk.dll.a + pcore_api.h)
 file(GLOB PCORE_SDK_SOURCES CONFIGURE_DEPENDS "sdk/pcore/*.c")
-add_library(pcore_sdk STATIC ${PCORE_SDK_SOURCES})
+add_library(pcore_sdk SHARED ${PCORE_SDK_SOURCES})
 target_include_directories(pcore_sdk PRIVATE "sdk/pcore")
+target_compile_definitions(pcore_sdk PRIVATE PCORE_BUILD_DLL)
+apply_static_mingw(pcore_sdk)
 set_target_properties(pcore_sdk PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/bin"
     ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/bin/sdk/lib"
 )
 add_custom_command(TARGET pcore_sdk POST_BUILD
@@ -60,7 +63,8 @@ foreach(PLUGIN_NAME ${PLUGIN_SUBDIRS})
             if(PLUGIN_NAME STREQUAL "renderer")
                 target_link_libraries(${TARGET_NAME} PRIVATE opengl32 glu32 gdi32 user32)
             endif()
-            if(PLUGIN_NAME STREQUAL "pcore")
+            if(PLUGIN_NAME STREQUAL "pcore" OR PLUGIN_NAME STREQUAL "demo")
+                target_compile_definitions(${TARGET_NAME} PRIVATE PCORE_USE_DLL)
                 target_link_libraries(${TARGET_NAME} PRIVATE pcore_sdk)
             endif()
         endif()
