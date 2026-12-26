@@ -41,9 +41,9 @@ static int srv_get_render_bodies(RenderBodyDesc *out_buf, int max_count)
 
         if (shape == 0)
         {
-            out_buf[i].color[0] = 0.25f;
-            out_buf[i].color[1] = 0.75f;
-            out_buf[i].color[2] = 0.95f;
+            out_buf[i].color[0] = (i == tracked) ? 0.20f : 0.95f;
+            out_buf[i].color[1] = (i == tracked) ? 0.95f : 0.30f;
+            out_buf[i].color[2] = (i == tracked) ? 0.85f : 0.30f;
         }
         else if (shape == 2)
         {
@@ -181,6 +181,11 @@ static void srv_world_set_joint_motor(void *world_ptr, int joint_id, bool enable
     pcore_sdk_set_joint_motor((PCoreWorld *)world_ptr, joint_id, enable, motor_speed, max_motor_force);
 }
 
+static void srv_world_set_ccd(void *world_ptr, int body_id, double motion_threshold)
+{
+    pcore_sdk_set_ccd((PCoreWorld *)world_ptr, body_id, motion_threshold);
+}
+
 static void srv_world_set_momentum(void *world_ptr, int body_id, BaseVec3 mom)
 {
     pcore_sdk_set_momentum((PCoreWorld *)world_ptr, body_id, (PCoreVec3){mom.x, mom.y, mom.z});
@@ -251,6 +256,7 @@ static PCoreService g_pcore_srv = {
     srv_world_set_joint_softness,
     srv_world_set_joint_limit,
     srv_world_set_joint_motor,
+    srv_world_set_ccd,
     srv_world_set_momentum,
     srv_world_set_mass,
     srv_world_get_mass,

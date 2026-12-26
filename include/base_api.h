@@ -62,6 +62,7 @@ typedef struct {
     void   (*world_set_joint_softness)(void* world_ptr, int joint_id, double frequency_hz, double damping, bool tension_only);
     void   (*world_set_joint_limit)(void* world_ptr, int joint_id, bool enable, double lower_limit, double upper_limit);
     void   (*world_set_joint_motor)(void* world_ptr, int joint_id, bool enable, double motor_speed, double max_motor_force);
+    void   (*world_set_ccd)(void* world_ptr, int body_id, double motion_threshold);
     void   (*world_set_momentum)(void* world_ptr, int body_id, BaseVec3 mom);
     void   (*world_set_mass)(void* world_ptr, int body_id, double mass);
     double (*world_get_mass)(void* world_ptr, int body_id);
@@ -84,10 +85,17 @@ typedef struct {
     void (*update_player)(double dt, CameraView* out_cam);
 } PlayerService;
 
+typedef void (*SceneBuildFn)(void);
+
+typedef struct {
+    void (*register_scene)(const char* title, SceneBuildFn build_fn);
+} SceneService;
+
 typedef struct {
     PCoreService*    pcore;
     RendererService* renderer;
     PlayerService*   player;
+    SceneService*    scene;
     void*            world_ctx;
     int              tracked_body_id;
     int              active_camera_mode;

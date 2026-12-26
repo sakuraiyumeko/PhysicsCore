@@ -58,6 +58,7 @@ typedef struct
     int mat_id;
     uint32_t category_bits;
     uint32_t mask_bits;
+    double ccd_motion_threshold;
     Vec3 pos;
     Vec3 mom;
     Vec3 force;

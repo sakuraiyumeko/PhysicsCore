@@ -41,6 +41,7 @@ void pcore_world_set_joint_motor(PCoreWorld *w, int joint_id, bool enable, doubl
 
 void pcore_world_set_mass(PCoreWorld *w, int body_id, double mass);
 void pcore_world_set_collision_filter(PCoreWorld *w, int body_id, uint32_t category_bits, uint32_t mask_bits);
+void pcore_world_set_ccd(PCoreWorld *w, int body_id, double motion_threshold);
 bool pcore_world_get_body_aabb(const PCoreWorld *w, int body_id, PCoreAABB *out_aabb);
 void pcore_world_apply_impulse(PCoreWorld *w, int body_id, Vec3 impulse, Vec3 contact_r);
 void pcore_world_apply_force(PCoreWorld *w, int body_id, Vec3 force, Vec3 contact_r);

@@ -79,6 +79,11 @@ PCORE_API void pcore_sdk_set_collision_filter(PCoreWorld *w, int body_id, uint32
     pcore_world_set_collision_filter(w, body_id, category_bits, mask_bits);
 }
 
+PCORE_API void pcore_sdk_set_ccd(PCoreWorld *w, int body_id, double motion_threshold)
+{
+    pcore_world_set_ccd(w, body_id, motion_threshold);
+}
+
 PCORE_API int pcore_sdk_add_ball_joint(PCoreWorld *w, int body_a, int body_b, PCoreVec3 anchor_a, PCoreVec3 anchor_b)
 {
     return pcore_world_add_ball_joint(w, body_a, body_b, to_v3(anchor_a), to_v3(anchor_b));

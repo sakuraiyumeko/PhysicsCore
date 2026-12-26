@@ -60,12 +60,13 @@ PCORE_API void pcore_sdk_init_tables(PCoreWorld* w);
 PCORE_API void pcore_sdk_register_material(PCoreWorld* w, int id, double e, double mu, double cd1, double cd2, double rot_drag);
 PCORE_API void pcore_sdk_set_pair(PCoreWorld* w, int id_a, int id_b, double e, double mu);
 
-// Atomic rigid bodies & filters
+// Atomic rigid bodies, filters & CCD
 PCORE_API int  pcore_sdk_add_sphere(PCoreWorld* w, PCoreVec3 pos, double radius, double mass, int mat_id);
 PCORE_API int  pcore_sdk_add_capsule(PCoreWorld* w, PCoreVec3 pos, double radius, double half_height, double mass, int mat_id);
 PCORE_API int  pcore_sdk_add_box(PCoreWorld* w, PCoreVec3 pos, PCoreVec3 half_extents, double mass, int mat_id);
 PCORE_API int  pcore_sdk_add_plane(PCoreWorld* w, PCoreVec3 point, PCoreVec3 normal, int mat_id);
 PCORE_API void pcore_sdk_set_collision_filter(PCoreWorld* w, int body_id, uint32_t category_bits, uint32_t mask_bits);
+PCORE_API void pcore_sdk_set_ccd(PCoreWorld* w, int body_id, double motion_threshold);
 
 // Atomic constraints & softness / limits / motors
 PCORE_API int  pcore_sdk_add_ball_joint(PCoreWorld* w, int body_a, int body_b, PCoreVec3 anchor_a, PCoreVec3 anchor_b);
