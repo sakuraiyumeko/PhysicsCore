@@ -38,6 +38,9 @@ typedef struct PCoreWorld
     unsigned char manifold_seen[PCORE_MAX_BODIES * PCORE_MANIFOLD_POOL_MULT];
     /* 冲击传播用的层号与求解顺序 */
     int layer[PCORE_MAX_BODIES];
+    int layer_head[PCORE_MAX_BODIES + 1];      /* BFS 邻接链表头（按刚体索引） */
+    int layer_next[PCORE_MANIFOLD_POOL_CAP * 2]; /* 邻接链表：每条流形两端各一个节点 */
+    int layer_queue[PCORE_MAX_BODIES];         /* BFS 队列 */
     int solve_order[PCORE_MAX_BODIES * PCORE_MANIFOLD_POOL_MULT];
     PCoreManifold *manifolds;
     /* 单步性能剖析（默认关闭，关闭时代价只有一个 if） */

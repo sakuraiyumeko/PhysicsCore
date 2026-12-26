@@ -425,46 +425,71 @@ static PCorePairProp query_pair(const PCoreWorld *w, int id_a, int id_b)
 /* 用"三点定面 + 全点同侧"暴力枚举凸包面，一次算出棱表和半空间平面表。
    顶点数超过 PCORE_CONVEX_FACET_MAX_VERTS 时直接放弃（碰撞不受影响，射线走 GJK 回退）。
    平面约定：n_local 指向凸包外部，n_local·x_local <= offset。 */
-/* 自底向上分层：静态刚体与无限平面是第 0 层，沿接触把层级往上推。
-   用松弛法迭代到不动点（层数上限很浅，代价 O(layers × M)）。 */
+/* 自底向上分层：静态刚体与无限平面是第 0 层，沿接触做标准队列 BFS，
+   复杂度严格 O(V + E)。悬空（没连到任何静态支撑）的刚体统一记第 1 层。 */
 static void build_layers(PCoreWorld *w)
 {
-    for (int i = 0; i < w->body_count; ++i)
-        w->layer[i] = (w->bodies[i].active && w->bodies[i].mass <= 0.0) ? 0 : -1;
+    int head = 0;
+    int tail = 0;
 
-    for (int pass = 0; pass < PCORE_MAX_BODIES; ++pass)
+    for (int i = 0; i < w->body_count; ++i)
     {
-        int changed = 0;
-        for (int k = 0; k < w->manifold_count; ++k)
+        if (w->bodies[i].active && w->bodies[i].mass <= 0.0)
         {
+            w->layer[i] = 0;
+            w->layer_queue[tail++] = i;
+        }
+        else
+        {
+            w->layer[i] = PCORE_INVALID_INDEX;
+        }
+    }
+
+    /* 邻接用"流形两端"的线性扫描太慢，这里改成按体索引桶 + 两遍扫描：
+       先把每个刚体参与的第一个流形建成链表头，再顺着链表扩展。 */
+    for (int i = 0; i <= w->body_count; ++i)
+        w->layer_head[i] = PCORE_INVALID_INDEX;
+    for (int k = 0; k < w->manifold_count; ++k)
+    {
+        PCoreManifold *m = &w->manifold_pool[k];
+        if (m->body_b < 0)
+            continue; /* 平面在下面单独处理 */
+        w->layer_next[k * 2 + 0] = w->layer_head[m->body_a];
+        w->layer_head[m->body_a] = k * 2 + 0;
+        w->layer_next[k * 2 + 1] = w->layer_head[m->body_b];
+        w->layer_head[m->body_b] = k * 2 + 1;
+    }
+
+    /* 平面流形：直接给第 1 层 */
+    for (int k = 0; k < w->manifold_count; ++k)
+    {
+        PCoreManifold *m = &w->manifold_pool[k];
+        if (m->body_b < 0 && w->layer[m->body_a] < 0)
+        {
+            w->layer[m->body_a] = 1;
+            w->layer_queue[tail++] = m->body_a;
+        }
+    }
+
+    while (head < tail && tail < PCORE_MAX_BODIES)
+    {
+        int idx = w->layer_queue[head++];
+        int base = w->layer[idx];
+        for (int e = w->layer_head[idx]; e >= 0; e = w->layer_next[e])
+        {
+            int k = e / 2;
             PCoreManifold *m = &w->manifold_pool[k];
-            if (m->body_b < 0)
-            {
-                /* 无限平面自己就是第 0 层支撑：只要底部刚体不是第 1 层就压回第 1 层 */
-                if (w->layer[m->body_a] != 1)
-                {
-                    w->layer[m->body_a] = 1;
-                    changed = 1;
-                }
+            int other = (m->body_a == idx) ? m->body_b : m->body_a;
+            if (other < 0 || other >= w->body_count)
                 continue;
-            }
-            int la = w->layer[m->body_a];
-            int lb = w->layer[m->body_b];
-            if (la >= 0 && (lb < 0 || lb > la + 1))
+            if (w->layer[other] < 0)
             {
-                w->layer[m->body_b] = la + 1;
-                changed = 1;
-            }
-            if (lb >= 0 && (la < 0 || la > lb + 1))
-            {
-                w->layer[m->body_a] = lb + 1;
-                changed = 1;
+                w->layer[other] = base + 1;
+                w->layer_queue[tail++] = other;
             }
         }
-        if (!changed)
-            break;
     }
-    /* 没被任何静态支撑连到的悬空岛，统一记第 1 层 */
+
     for (int i = 0; i < w->body_count; ++i)
         if (w->bodies[i].active && w->bodies[i].mass > 0.0 && w->layer[i] < 0)
             w->layer[i] = 1;
@@ -1206,13 +1231,17 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
     {
         for (int si = 0; si < w->manifold_count; ++si)
         {
+            /* 位置层也自底向上单向推开，但只给一半步长：
+               单向锁会把"两个刚体分摊"的纠偏全压到上层，等质量的小堆叠
+               （3 层塔）会被推开约 2 倍距离而弹起来；乘 0.5 正好还原成
+               双体分摊的量级。20 层塔需要这个单向性才能不震荡。 */
             PCoreManifold *m = &w->manifolds[w->solve_order[si]];
             int la = (m->body_b < 0) ? 0 : w->layer[m->body_a];
             int lb = (m->body_b < 0) ? 0 : w->layer[m->body_b];
             if (la < lb)
-                pcore_pair_solve_position_shock(w->bodies, m, dt, true, false);
+                pcore_pair_solve_position_shock(w->bodies, m, 0.5 * dt, true, false);
             else if (lb < la)
-                pcore_pair_solve_position_shock(w->bodies, m, dt, false, true);
+                pcore_pair_solve_position_shock(w->bodies, m, 0.5 * dt, false, true);
             else
                 pcore_pair_solve_position(w->bodies, m, dt);
         }

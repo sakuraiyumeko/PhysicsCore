@@ -32,7 +32,7 @@
 #ifndef PCORE_POSITION_BETA
 #define PCORE_POSITION_BETA 0.25          /* 伪速度法的纠偏比例 */
 #endif
-#define PCORE_SHOCK_PASSES 2               /* 速度层冲击传播遍数（默认迭代之外追加） */
+#define PCORE_SHOCK_PASSES 8              /* 速度层冲击传播遍数：实测 20 层塔需要 8 遍才能压到入睡阈值以下 */
 #define PCORE_WARM_START_FACTOR 0.85      /* 跨帧热启动冲量保留比例 (无量纲) */
 #define PCORE_WARM_MATCH_DIST 0.04        /* 热启动接触点匹配距离 m */
 #define PCORE_RESTITUTION_SLOP_G_MULT 2.0 /* 弹性阈值 = 该系数 * g * dt m/s */
