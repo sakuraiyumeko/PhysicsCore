@@ -761,7 +761,7 @@ static void on_update(BaseHost *host, double dt)
         if (down && !num_was_down[i])
         {
             host->on_reset_scene = scenes[i];
-            scenes[i];
+            scenes[i]();   /* 少了这对括号就是空语句，按数字键只会换掉回调不会建场景 */
         }
         num_was_down[i] = down;
     }

@@ -3,6 +3,7 @@
 #include <gl/GL.h>
 #include <gl/GLU.h>
 #include <math.h>
+#include <string.h>
 #include "base_api.h"
 
 static HWND g_hwnd = NULL;
@@ -10,8 +11,25 @@ static HDC g_hdc = NULL;
 static HGLRC g_hrc = NULL;
 static bool g_open = false;
 
+/* 键盘状态必须靠窗口消息维护：GetAsyncKeyState 在某些环境下（不同输入队列 /
+   注入输入）永远返回 0，拿它轮询会发生“按键完全没反应”。 */
+static bool g_key_down[256];
+
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_CLOSE || msg == WM_DESTROY) { g_open = false; PostQuitMessage(0); return 0; }
+    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+        if (wp < 256) g_key_down[wp] = true;
+        return 0;
+    }
+    if (msg == WM_KEYUP || msg == WM_SYSKEYUP) {
+        if (wp < 256) g_key_down[wp] = false;
+        return 0;
+    }
+    if (msg == WM_KILLFOCUS || msg == WM_ACTIVATEAPP) {
+        /* 失焦时按住的键收不到 KEYUP，必须主动清掉，否则会“卡键” */
+        if (msg == WM_KILLFOCUS || wp == 0)
+            memset(g_key_down, 0, sizeof(g_key_down));
+        return 0;
+    }
     return DefWindowProcA(hwnd, msg, wp, lp);
 }
 
@@ -138,7 +156,11 @@ static void r_draw_body(const RenderBodyDesc* b) {
 }
 
 static void r_end_frame(void) { SwapBuffers(g_hdc); }
-static bool r_is_key(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+static bool r_is_key(int vk) {
+    if (vk >= 0 && vk < 256 && g_key_down[vk]) return true;
+    /* 消息通道失效时退到轮询，两边任一为准 */
+    return (GetAsyncKeyState(vk) & 0x8000) != 0;
+}
 
 static RendererService g_r_srv = { r_is_open, r_begin_frame, r_draw_grid, r_draw_body, r_end_frame, r_is_key };
 
@@ -158,6 +180,11 @@ static bool on_load(BaseHost* host) {
     g_hrc = wglCreateContext(g_hdc);
     wglMakeCurrent(g_hdc, g_hrc);
     glEnable(GL_DEPTH_TEST);
+
+    /* 启动就把焦点拿到手，不然一启动按键就是死的 */
+    ShowWindow(g_hwnd, SW_SHOW);
+    SetForegroundWindow(g_hwnd);
+    SetFocus(g_hwnd);
 
     g_open = true;
     host->renderer = &g_r_srv;
