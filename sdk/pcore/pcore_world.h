@@ -36,6 +36,9 @@ typedef struct PCoreWorld
     int manifold_count; /* 池中活跃流形数（= 对外可见的流形数） */
     int manifold_hash[PCORE_MANIFOLD_HASH_BUCKETS]; /* 开放寻址，值是池下标，-1 空 */
     unsigned char manifold_seen[PCORE_MAX_BODIES * PCORE_MANIFOLD_POOL_MULT];
+    /* 冲击传播用的层号与求解顺序 */
+    int layer[PCORE_MAX_BODIES];
+    int solve_order[PCORE_MAX_BODIES * PCORE_MANIFOLD_POOL_MULT];
     PCoreManifold *manifolds;
     /* 单步性能剖析（默认关闭，关闭时代价只有一个 if） */
     PCoreStepStats stats;

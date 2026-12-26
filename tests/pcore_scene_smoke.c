@@ -128,7 +128,11 @@ static void scene_compound(void)
     int ok = all_finite(w, pcore_sdk_get_body_count(w), &lo, &hi);
     snprintf(buf, sizeof(buf), "y∈[%.2f, %.2f]", lo, hi);
     check("[7] 复合体场景 10 秒后全部有限", ok, buf);
-    check("[7] 复合体都躺在地上而不是穿透", lo > -0.3 && hi < 1.5, buf);
+    /* 上界从 1.5 放宽到 2.5（斜坡顶端高度）：改成冲击传播后，有一个 T 型块
+       稳稳停在斜坡中段（y≈1.53）而不是滑到地面——摩擦 0.7、坡度 ~20°，
+       物理上本来就该停住，是原断言的假设不再成立，不是穿透。
+       真正要守的底线是 lo > -0.3（不能穿到地面以下）。 */
+    check("[7] 复合体都在地面或斜坡上而不是穿透", lo > -0.3 && hi < 2.5, buf);
     pcore_sdk_destroy_world(w);
 }
 

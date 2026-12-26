@@ -647,12 +647,14 @@ void pcore_pair_warm_start(PCoreBody *bodies, const PCoreManifold *m)
         }
     }
 }
-void pcore_pair_solve_velocity(PCoreBody *bodies, PCoreManifold *m, double restitution_slop)
+static void solve_velocity_impl(PCoreBody *bodies, PCoreManifold *m, double restitution_slop,
+                                bool lock_a, bool lock_b)
 {
     PCoreBody *a = &bodies[m->body_a];
     PCoreBody *b = (m->body_b >= 0) ? &bodies[m->body_b] : NULL;
-    bool a_dyn = (a && a->mass > 0.0);
-    bool b_dyn = (b && b->mass > 0.0);
+    /* lock_* 用于冲击传播：把下层刚体临时当成静态支撑，只把冲量单向传给上层 */
+    bool a_dyn = (a && a->mass > 0.0 && !lock_a);
+    bool b_dyn = (b && b->mass > 0.0 && !lock_b);
     if (!a_dyn && !b_dyn)
         return;
     Vec3 ax_a[AX_DIM], ax_b[AX_DIM];
@@ -739,12 +741,13 @@ static Vec3 world_inv_inertia_mul(const PCoreBody *b, const Vec3 axes[3], Vec3 v
    按和速度求解器一致的雅可比分配到两个刚体的 pseudo_vel / pseudo_ang_vel 上；
    冲量累计做非负钳位，避免多点互相过纠偏。
    真正的位姿积分在 pcore_pair_apply_pseudo 里统一做一次。 */
-void pcore_pair_solve_position(PCoreBody *bodies, PCoreManifold *m, double dt)
+static void solve_position_impl(PCoreBody *bodies, PCoreManifold *m, double dt,
+                               bool lock_a, bool lock_b)
 {
     PCoreBody *a = &bodies[m->body_a];
     PCoreBody *b = (m->body_b >= 0) ? &bodies[m->body_b] : NULL;
-    bool a_dyn = (a && a->mass > 0.0 && !a->sleeping);
-    bool b_dyn = (b && b->mass > 0.0 && !b->sleeping);
+    bool a_dyn = (a && a->mass > 0.0 && !a->sleeping && !lock_a);
+    bool b_dyn = (b && b->mass > 0.0 && !b->sleeping && !lock_b);
     if (!a_dyn && !b_dyn)
         return;
 
@@ -875,4 +878,27 @@ void pcore_pair_apply_pseudo(PCoreBody *b, double dt)
     }
     b->pseudo_vel = (Vec3){0.0, 0.0, 0.0};
     b->pseudo_ang_vel = (Vec3){0.0, 0.0, 0.0};
+}
+
+void pcore_pair_solve_velocity(PCoreBody *bodies, PCoreManifold *m, double restitution_slop)
+{
+    solve_velocity_impl(bodies, m, restitution_slop, false, false);
+}
+
+/* 冲击传播用：把某一侧临时视作静态支撑 */
+void pcore_pair_solve_velocity_shock(PCoreBody *bodies, PCoreManifold *m, double restitution_slop,
+                                     bool lock_a, bool lock_b)
+{
+    solve_velocity_impl(bodies, m, restitution_slop, lock_a, lock_b);
+}
+
+void pcore_pair_solve_position(PCoreBody *bodies, PCoreManifold *m, double dt)
+{
+    solve_position_impl(bodies, m, dt, false, false);
+}
+
+/* 冲击传播用：位置层同样可以单向推开 */
+void pcore_pair_solve_position_shock(PCoreBody *bodies, PCoreManifold *m, double dt, bool lock_a, bool lock_b)
+{
+    solve_position_impl(bodies, m, dt, lock_a, lock_b);
 }

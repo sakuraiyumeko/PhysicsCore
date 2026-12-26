@@ -425,6 +425,79 @@ static PCorePairProp query_pair(const PCoreWorld *w, int id_a, int id_b)
 /* 用"三点定面 + 全点同侧"暴力枚举凸包面，一次算出棱表和半空间平面表。
    顶点数超过 PCORE_CONVEX_FACET_MAX_VERTS 时直接放弃（碰撞不受影响，射线走 GJK 回退）。
    平面约定：n_local 指向凸包外部，n_local·x_local <= offset。 */
+/* 自底向上分层：静态刚体与无限平面是第 0 层，沿接触把层级往上推。
+   用松弛法迭代到不动点（层数上限很浅，代价 O(layers × M)）。 */
+static void build_layers(PCoreWorld *w)
+{
+    for (int i = 0; i < w->body_count; ++i)
+        w->layer[i] = (w->bodies[i].active && w->bodies[i].mass <= 0.0) ? 0 : -1;
+
+    for (int pass = 0; pass < PCORE_MAX_BODIES; ++pass)
+    {
+        int changed = 0;
+        for (int k = 0; k < w->manifold_count; ++k)
+        {
+            PCoreManifold *m = &w->manifold_pool[k];
+            if (m->body_b < 0)
+            {
+                /* 无限平面自己就是第 0 层支撑：只要底部刚体不是第 1 层就压回第 1 层 */
+                if (w->layer[m->body_a] != 1)
+                {
+                    w->layer[m->body_a] = 1;
+                    changed = 1;
+                }
+                continue;
+            }
+            int la = w->layer[m->body_a];
+            int lb = w->layer[m->body_b];
+            if (la >= 0 && (lb < 0 || lb > la + 1))
+            {
+                w->layer[m->body_b] = la + 1;
+                changed = 1;
+            }
+            if (lb >= 0 && (la < 0 || la > lb + 1))
+            {
+                w->layer[m->body_a] = lb + 1;
+                changed = 1;
+            }
+        }
+        if (!changed)
+            break;
+    }
+    /* 没被任何静态支撑连到的悬空岛，统一记第 1 层 */
+    for (int i = 0; i < w->body_count; ++i)
+        if (w->bodies[i].active && w->bodies[i].mass > 0.0 && w->layer[i] < 0)
+            w->layer[i] = 1;
+}
+
+/* 按"接触双方的较低层级"给流形排序（低层先解，支撑才能自下而上传递） */
+static void sort_manifolds_by_layer(PCoreWorld *w)
+{
+    int n = w->manifold_count;
+    for (int i = 0; i < n; ++i)
+        w->solve_order[i] = i;
+    for (int i = 1; i < n; ++i)
+    {
+        int k = w->solve_order[i];
+        PCoreManifold *mk = &w->manifold_pool[k];
+        int kk = (mk->body_b < 0) ? 0 : ((w->layer[mk->body_a] < w->layer[mk->body_b]) ? w->layer[mk->body_a]
+                                                                                        : w->layer[mk->body_b]);
+        int j = i - 1;
+        while (j >= 0)
+        {
+            PCoreManifold *mj = &w->manifold_pool[w->solve_order[j]];
+            int jk = (mj->body_b < 0) ? 0
+                                      : ((w->layer[mj->body_a] < w->layer[mj->body_b]) ? w->layer[mj->body_a]
+                                                                                        : w->layer[mj->body_b]);
+            if (jk <= kk)
+                break;
+            w->solve_order[j + 1] = w->solve_order[j];
+            j--;
+        }
+        w->solve_order[j + 1] = k;
+    }
+}
+
 void pcore_world_set_profiling(PCoreWorld *w, bool enable)
 {
     if (!w)
@@ -1091,15 +1164,38 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
         pcore_pair_warm_start(w->bodies, &w->manifolds[m]);
     }
     double restitution_slop = PCORE_RESTITUTION_SLOP_G_MULT * w->gravity * dt;
+
+    /* 建层 + 低层优先的求解顺序（冲击传播要用） */
+    build_layers(w);
+    sort_manifolds_by_layer(w);
+
     for (int iter = 0; iter < solver_iterations; ++iter)
     {
-        for (int m = 0; m < w->manifold_count; ++m)
+        for (int si = 0; si < w->manifold_count; ++si)
         {
-            pcore_pair_solve_velocity(w->bodies, &w->manifolds[m], restitution_slop);
+            pcore_pair_solve_velocity(w->bodies, &w->manifolds[w->solve_order[si]], restitution_slop);
         }
         for (int j = 0; j < w->joint_count; ++j)
         {
             pcore_joint_solve_velocity(w->bodies, &w->joints[j], dt);
+        }
+    }
+
+    /* 冲击传播：自底向上单向扫掠，把下层的支撑力继续往上推。
+       沿用并累加原有 acc_jn / acc_jt1 / acc_jt2，不清零重算。 */
+    for (int pass = 0; pass < PCORE_SHOCK_PASSES; ++pass)
+    {
+        for (int si = 0; si < w->manifold_count; ++si)
+        {
+            PCoreManifold *m = &w->manifolds[w->solve_order[si]];
+            int la = (m->body_b < 0) ? 0 : w->layer[m->body_a];
+            int lb = (m->body_b < 0) ? 0 : w->layer[m->body_b];
+            if (la < lb)
+                pcore_pair_solve_velocity_shock(w->bodies, m, restitution_slop, true, false);
+            else if (lb < la)
+                pcore_pair_solve_velocity_shock(w->bodies, m, restitution_slop, false, true);
+            else
+                pcore_pair_solve_velocity(w->bodies, m, restitution_slop);
         }
     }
     PCORE_PROF_MARK(t_vel_solver);
@@ -1108,9 +1204,17 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
        不再像以前那样每个流形直接改 pos（那会把位置能量直接注入系统）。 */
     for (int it = 0; it < PCORE_POSITION_ITERATIONS; ++it)
     {
-        for (int m = 0; m < w->manifold_count; ++m)
+        for (int si = 0; si < w->manifold_count; ++si)
         {
-            pcore_pair_solve_position(w->bodies, &w->manifolds[m], dt);
+            PCoreManifold *m = &w->manifolds[w->solve_order[si]];
+            int la = (m->body_b < 0) ? 0 : w->layer[m->body_a];
+            int lb = (m->body_b < 0) ? 0 : w->layer[m->body_b];
+            if (la < lb)
+                pcore_pair_solve_position_shock(w->bodies, m, dt, true, false);
+            else if (lb < la)
+                pcore_pair_solve_position_shock(w->bodies, m, dt, false, true);
+            else
+                pcore_pair_solve_position(w->bodies, m, dt);
         }
     }
     for (int j = 0; j < w->joint_count; ++j)
