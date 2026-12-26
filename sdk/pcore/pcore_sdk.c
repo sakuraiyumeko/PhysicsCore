@@ -172,7 +172,7 @@ PCORE_API bool pcore_sdk_get_transform(const PCoreWorld *w, int body_id, PCoreVe
 
 PCORE_API bool pcore_sdk_get_body_render_data(const PCoreWorld *w, int body_id, int *out_shape, PCoreVec3 *out_pos, PCoreQuat *out_rot, PCoreVec3 *out_half_ext)
 {
-    if (!w || body_id < 0 || body_id >= w->body_count)
+    if (!w || body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
         return false;
     const PCoreBody *b = &w->bodies[body_id];
     if (out_shape)
@@ -271,4 +271,53 @@ PCORE_API int pcore_sdk_overlap_aabb(const PCoreWorld *w, PCoreAABBInfo box, uin
 {
     PCoreAABB b = {to_v3(box.min), to_v3(box.max)};
     return pcore_world_overlap_aabb(w, b, layer_mask, out_body_ids, max_results);
+}
+
+PCORE_API void pcore_sdk_destroy_world(PCoreWorld *w)
+{
+    if (w)
+    {
+        pcore_world_clear_shapes(w);
+        free(w);
+    }
+}
+
+PCORE_API int pcore_sdk_create_sphere_shape(PCoreWorld *w, double radius)
+{
+    return pcore_world_create_sphere_shape(w, radius);
+}
+
+PCORE_API int pcore_sdk_create_box_shape(PCoreWorld *w, PCoreVec3 half_extents)
+{
+    return pcore_world_create_box_shape(w, to_v3(half_extents));
+}
+
+PCORE_API int pcore_sdk_create_capsule_shape(PCoreWorld *w, double radius, double half_height)
+{
+    return pcore_world_create_capsule_shape(w, radius, half_height);
+}
+
+PCORE_API int pcore_sdk_create_mesh_shape(PCoreWorld *w, const PCoreVec3 *vertices, int vertex_count, const int *indices, int index_count)
+{
+    return pcore_world_create_mesh_shape(w, (const Vec3 *)vertices, vertex_count, indices, index_count);
+}
+
+PCORE_API bool pcore_sdk_destroy_shape(PCoreWorld *w, int shape_id)
+{
+    return pcore_world_destroy_shape(w, shape_id);
+}
+
+PCORE_API int pcore_sdk_add_body_with_shape(PCoreWorld *w, int shape_id, PCoreVec3 pos, double mass, int mat_id)
+{
+    return pcore_world_add_body_with_shape(w, shape_id, to_v3(pos), mass, mat_id);
+}
+
+PCORE_API bool pcore_sdk_remove_body(PCoreWorld *w, int body_id)
+{
+    return pcore_world_remove_body(w, body_id);
+}
+
+PCORE_API bool pcore_sdk_remove_joint(PCoreWorld *w, int joint_id)
+{
+    return pcore_world_remove_joint(w, joint_id);
 }

@@ -7,12 +7,17 @@ typedef struct PCoreWorld
 {
     PCoreMaterial materials[PCORE_MAX_MATERIALS];
     PCorePairProp pair_table[PCORE_PAIR_TABLE_SIZE];
+    PCoreShapeAsset shapes[PCORE_MAX_SHAPES];
     PCoreBody bodies[PCORE_MAX_BODIES];
     int body_count;
+    int free_bodies[PCORE_MAX_BODIES];
+    int free_body_count;
     PCorePlane planes[PCORE_MAX_PLANES];
     int plane_count;
     PCoreJoint joints[PCORE_MAX_JOINTS];
     int joint_count;
+    int free_joints[PCORE_MAX_JOINTS];
+    int free_joint_count;
     PCoreManifold manifolds[PCORE_MAX_BODIES * 4];
     int manifold_count;
     PCoreManifold prev_manifolds[PCORE_MAX_BODIES * 4];
@@ -25,16 +30,27 @@ void pcore_init_tables(PCoreWorld *w);
 void pcore_register_material(PCoreWorld *w, int id, PCoreMaterial mat);
 void pcore_set_pair(PCoreWorld *w, int id_a, int id_b, double e, double mu);
 
-void pcore_world_init(PCoreWorld *w, double gravity, double medium_density);
-int pcore_world_add_sphere(PCoreWorld *w, Vec3 pos, double radius, double mass, int mat_id);
-int pcore_world_add_capsule(PCoreWorld *w, Vec3 pos, double radius, double half_height, double mass, int mat_id);
-int pcore_world_add_box(PCoreWorld *w, Vec3 pos, Vec3 half_extents, double mass, int mat_id);
-int pcore_world_add_plane(PCoreWorld *w, Vec3 point, Vec3 normal, int mat_id);
+// Shared Collision Shape & Mesh Asset Lifecycle
+int  pcore_world_create_sphere_shape(PCoreWorld *w, double radius);
+int  pcore_world_create_box_shape(PCoreWorld *w, Vec3 half_extents);
+int  pcore_world_create_capsule_shape(PCoreWorld *w, double radius, double half_height);
+int  pcore_world_create_mesh_shape(PCoreWorld *w, const Vec3 *vertices, int vertex_count, const int *indices, int index_count);
+bool pcore_world_destroy_shape(PCoreWorld *w, int shape_id);
 
-int pcore_world_add_ball_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anchor_a, Vec3 anchor_b);
-int pcore_world_add_distance_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anchor_a, Vec3 anchor_b, double rest_length);
-int pcore_world_add_hinge_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anchor_a, Vec3 anchor_b, Vec3 axis_a, Vec3 axis_b);
-int pcore_world_add_slider_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anchor_a, Vec3 anchor_b, Vec3 axis_a, Vec3 axis_b, double rest_offset);
+void pcore_world_init(PCoreWorld *w, double gravity, double medium_density);
+void pcore_world_clear_shapes(PCoreWorld *w);
+int  pcore_world_add_body_with_shape(PCoreWorld *w, int shape_id, Vec3 pos, double mass, int mat_id);
+int  pcore_world_add_sphere(PCoreWorld *w, Vec3 pos, double radius, double mass, int mat_id);
+int  pcore_world_add_capsule(PCoreWorld *w, Vec3 pos, double radius, double half_height, double mass, int mat_id);
+int  pcore_world_add_box(PCoreWorld *w, Vec3 pos, Vec3 half_extents, double mass, int mat_id);
+bool pcore_world_remove_body(PCoreWorld *w, int body_id);
+int  pcore_world_add_plane(PCoreWorld *w, Vec3 point, Vec3 normal, int mat_id);
+
+int  pcore_world_add_ball_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anchor_a, Vec3 anchor_b);
+int  pcore_world_add_distance_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anchor_a, Vec3 anchor_b, double rest_length);
+int  pcore_world_add_hinge_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anchor_a, Vec3 anchor_b, Vec3 axis_a, Vec3 axis_b);
+int  pcore_world_add_slider_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anchor_a, Vec3 anchor_b, Vec3 axis_a, Vec3 axis_b, double rest_offset);
+bool pcore_world_remove_joint(PCoreWorld *w, int joint_id);
 void pcore_world_set_joint_softness(PCoreWorld *w, int joint_id, double frequency_hz, double damping, bool tension_only);
 void pcore_world_set_joint_limit(PCoreWorld *w, int joint_id, bool enable, double lower_limit, double upper_limit);
 void pcore_world_set_joint_motor(PCoreWorld *w, int joint_id, bool enable, double motor_speed, double max_motor_force);

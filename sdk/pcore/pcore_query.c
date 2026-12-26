@@ -1,5 +1,6 @@
 #include "pcore_query.h"
 #include "pcore_single.h"
+#include "pcore_mesh.h"
 #include <math.h>
 #include <string.h>
 
@@ -308,6 +309,10 @@ bool pcore_world_raycast(const PCoreWorld *w, Vec3 origin, Vec3 dir, double max_
         {
             hit_b = ray_intersect_capsule(origin, ndir, best_t, b, &t, &n);
         }
+        else if (b->shape == PCORE_SHAPE_MESH)
+        {
+            hit_b = pcore_mesh_raycast(b, origin, ndir, best_t, &t, &n);
+        }
 
         if (hit_b)
         {
@@ -397,6 +402,13 @@ int pcore_world_overlap_sphere(const PCoreWorld *w, Vec3 center, double radius,
             Vec3 closest = v3_add(p0, v3_scale(ab, t));
             double r_sum = radius + b->radius;
             if (v3_len_sq(v3_sub(center, closest)) <= r_sum * r_sum)
+            {
+                out_body_ids[count++] = i;
+            }
+        }
+        else if (b->shape == PCORE_SHAPE_MESH)
+        {
+            if (pcore_mesh_overlap_sphere(b, center, radius))
             {
                 out_body_ids[count++] = i;
             }

@@ -1,4 +1,5 @@
 #include "pcore_pair.h"
+#include "pcore_mesh.h"
 #include "pcore_single.h"
 #include <math.h>
 #include <string.h>
@@ -380,6 +381,15 @@ bool pcore_pair_detect_bodies(const PCoreBody *a, int idx_a, const PCoreBody *b,
     out_m->body_b = idx_b;
     out_m->plane_idx = -1;
     out_m->prop = prop;
+    if (a->shape == PCORE_SHAPE_MESH || b->shape == PCORE_SHAPE_MESH)
+    {
+        if (a->shape == PCORE_SHAPE_MESH && b->shape == PCORE_SHAPE_MESH)
+            return false; // 静态三角网格之间不产生碰撞
+        if (a->shape == PCORE_SHAPE_MESH)
+            return pcore_mesh_detect_body(a, idx_a, b, idx_b, true, prop, out_m);
+        else
+            return pcore_mesh_detect_body(b, idx_b, a, idx_a, false, prop, out_m);
+    }
     // 1. Sphere - Sphere
     if (a->shape == PCORE_SHAPE_SPHERE && b->shape == PCORE_SHAPE_SPHERE)
     {

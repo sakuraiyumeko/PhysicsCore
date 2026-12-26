@@ -4,6 +4,7 @@
 #include "pcore_joint.h"
 #include "pcore_query.h"
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define PCORE_PI 3.14159265358979323846
@@ -24,6 +25,7 @@
 #define PCORE_INVALID_INDEX -1
 #define PCORE_ALL_BITS_MASK 0xFFFFFFFFu
 #define PCORE_AXIS_ALIGN_THRESH 0.7
+#define PCORE_TRI_INDICES 3
 
 enum
 {
@@ -126,9 +128,180 @@ static PCorePairProp query_pair(const PCoreWorld *w, int id_a, int id_b)
     return res;
 }
 
+static int alloc_shape_slot(PCoreWorld *w)
+{
+    if (!w)
+        return PCORE_INVALID_INDEX;
+    for (int i = 0; i < PCORE_MAX_SHAPES; ++i)
+    {
+        if (!w->shapes[i].active)
+        {
+            memset(&w->shapes[i], 0, sizeof(PCoreShapeAsset));
+            w->shapes[i].active = true;
+            return i;
+        }
+    }
+    return PCORE_INVALID_INDEX;
+}
+
+int pcore_world_create_sphere_shape(PCoreWorld *w, double radius)
+{
+    int id = alloc_shape_slot(w);
+    if (id < 0)
+        return PCORE_INVALID_INDEX;
+    PCoreShapeAsset *s = &w->shapes[id];
+    s->type = PCORE_SHAPE_SPHERE;
+    s->radius = radius;
+    s->local_aabb.min = (Vec3){-radius, -radius, -radius};
+    s->local_aabb.max = (Vec3){radius, radius, radius};
+    return id;
+}
+
+int pcore_world_create_box_shape(PCoreWorld *w, Vec3 half_extents)
+{
+    int id = alloc_shape_slot(w);
+    if (id < 0)
+        return PCORE_INVALID_INDEX;
+    PCoreShapeAsset *s = &w->shapes[id];
+    s->type = PCORE_SHAPE_BOX;
+    s->half_extents = half_extents;
+    s->local_aabb.min = (Vec3){-half_extents.x, -half_extents.y, -half_extents.z};
+    s->local_aabb.max = half_extents;
+    return id;
+}
+
+int pcore_world_create_capsule_shape(PCoreWorld *w, double radius, double half_height)
+{
+    int id = alloc_shape_slot(w);
+    if (id < 0)
+        return PCORE_INVALID_INDEX;
+    PCoreShapeAsset *s = &w->shapes[id];
+    s->type = PCORE_SHAPE_CAPSULE;
+    s->radius = radius;
+    s->half_extents = (Vec3){radius, half_height, radius};
+    s->local_aabb.min = (Vec3){-radius, -(half_height + radius), -radius};
+    s->local_aabb.max = (Vec3){radius, half_height + radius, radius};
+    return id;
+}
+
+int pcore_world_create_mesh_shape(PCoreWorld *w, const Vec3 *vertices, int vertex_count, const int *indices, int index_count)
+{
+    if (!w || !vertices || !indices || vertex_count < PCORE_TRI_INDICES || index_count < PCORE_TRI_INDICES)
+        return PCORE_INVALID_INDEX;
+    int tri_count = index_count / PCORE_TRI_INDICES;
+    PCoreTriangle *tris = (PCoreTriangle *)malloc(sizeof(PCoreTriangle) * (size_t)tri_count);
+    if (!tris)
+        return PCORE_INVALID_INDEX;
+
+    int id = alloc_shape_slot(w);
+    if (id < 0)
+    {
+        free(tris);
+        return PCORE_INVALID_INDEX;
+    }
+
+    Vec3 min_p = {1e18, 1e18, 1e18};
+    Vec3 max_p = {-1e18, -1e18, -1e18};
+    int valid_tris = 0;
+
+    for (int t = 0; t < tri_count; ++t)
+    {
+        int i0 = indices[t * PCORE_TRI_INDICES + 0];
+        int i1 = indices[t * PCORE_TRI_INDICES + 1];
+        int i2 = indices[t * PCORE_TRI_INDICES + 2];
+        if (i0 < 0 || i0 >= vertex_count || i1 < 0 || i1 >= vertex_count || i2 < 0 || i2 >= vertex_count)
+            continue;
+
+        Vec3 v0 = vertices[i0];
+        Vec3 v1 = vertices[i1];
+        Vec3 v2 = vertices[i2];
+        Vec3 e1 = {v1.x - v0.x, v1.y - v0.y, v1.z - v0.z};
+        Vec3 e2 = {v2.x - v0.x, v2.y - v0.y, v2.z - v0.z};
+        Vec3 n = {e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x};
+        double nl = sqrt(n.x * n.x + n.y * n.y + n.z * n.z);
+        if (nl <= PCORE_EPSILON)
+            continue;
+        n.x /= nl;
+        n.y /= nl;
+        n.z /= nl;
+
+        PCoreTriangle *dst = &tris[valid_tris++];
+        dst->v0 = v0;
+        dst->v1 = v1;
+        dst->v2 = v2;
+        dst->normal = n;
+        dst->aabb.min = (Vec3){fmin(v0.x, fmin(v1.x, v2.x)), fmin(v0.y, fmin(v1.y, v2.y)), fmin(v0.z, fmin(v1.z, v2.z))};
+        dst->aabb.max = (Vec3){fmax(v0.x, fmax(v1.x, v2.x)), fmax(v0.y, fmax(v1.y, v2.y)), fmax(v0.z, fmax(v1.z, v2.z))};
+
+        if (dst->aabb.min.x < min_p.x)
+            min_p.x = dst->aabb.min.x;
+        if (dst->aabb.min.y < min_p.y)
+            min_p.y = dst->aabb.min.y;
+        if (dst->aabb.min.z < min_p.z)
+            min_p.z = dst->aabb.min.z;
+        if (dst->aabb.max.x > max_p.x)
+            max_p.x = dst->aabb.max.x;
+        if (dst->aabb.max.y > max_p.y)
+            max_p.y = dst->aabb.max.y;
+        if (dst->aabb.max.z > max_p.z)
+            max_p.z = dst->aabb.max.z;
+    }
+
+    if (valid_tris == 0)
+    {
+        free(tris);
+        w->shapes[id].active = false;
+        return PCORE_INVALID_INDEX;
+    }
+
+    PCoreShapeAsset *s = &w->shapes[id];
+    s->type = PCORE_SHAPE_MESH;
+    s->triangles = tris;
+    s->triangle_count = valid_tris;
+    s->local_aabb.min = min_p;
+    s->local_aabb.max = max_p;
+    s->half_extents = (Vec3){
+        fmax(fabs(min_p.x), fabs(max_p.x)),
+        fmax(fabs(min_p.y), fabs(max_p.y)),
+        fmax(fabs(min_p.z), fabs(max_p.z))};
+    return id;
+}
+
+bool pcore_world_destroy_shape(PCoreWorld *w, int shape_id)
+{
+    if (!w || shape_id < 0 || shape_id >= PCORE_MAX_SHAPES)
+        return false;
+    PCoreShapeAsset *s = &w->shapes[shape_id];
+    if (!s->active || s->ref_count > 0)
+        return false;
+    if (s->triangles)
+    {
+        free(s->triangles);
+        s->triangles = NULL;
+    }
+    s->active = false;
+    return true;
+}
+
+void pcore_world_clear_shapes(PCoreWorld *w)
+{
+    if (!w)
+        return;
+    for (int i = 0; i < PCORE_MAX_SHAPES; ++i)
+    {
+        if (w->shapes[i].active && w->shapes[i].triangles)
+        {
+            free(w->shapes[i].triangles);
+            w->shapes[i].triangles = NULL;
+        }
+        w->shapes[i].active = false;
+        w->shapes[i].ref_count = 0;
+    }
+}
+
 static void update_body_inertia(PCoreBody *b)
 {
-    if (b->mass <= 0.0)
+    if (b->mass <= 0.0 || b->shape == PCORE_SHAPE_MESH)
     {
         b->inv_inertia_b = (Vec3){0.0, 0.0, 0.0};
         return;
@@ -149,7 +322,6 @@ static void update_body_inertia(PCoreBody *b)
         const double cyl_trans_h_factor = 4.0;
         const double cyl_trans_denom = 12.0;
         const double hemi_com_offset_factor = 0.75;
-
         double r = b->radius;
         double h = b->half_extents.y;
         double r2 = r * r;
@@ -184,28 +356,76 @@ static void update_body_inertia(PCoreBody *b)
         b->inv_inertia_b.z = (iz > PCORE_EPSILON) ? (inv_box_inertia_factor / (b->mass * iz)) : 0.0;
     }
 }
-
 void pcore_world_init(PCoreWorld *w, double gravity, double medium_density)
 {
     if (!w)
         return;
+    for (int i = 0; i < w->body_count; ++i)
+    {
+        if (w->bodies[i].active && w->bodies[i].shape_id >= 0 && w->bodies[i].shape_id < PCORE_MAX_SHAPES)
+        {
+            if (w->shapes[w->bodies[i].shape_id].ref_count > 0)
+                w->shapes[w->bodies[i].shape_id].ref_count--;
+        }
+        w->bodies[i].active = false;
+    }
     w->body_count = 0;
+    w->free_body_count = 0;
     w->plane_count = 0;
     w->joint_count = 0;
+    w->free_joint_count = 0;
     w->manifold_count = 0;
     w->prev_manifold_count = 0;
     w->gravity = gravity;
     w->medium_density = medium_density;
 }
-
-int pcore_world_add_sphere(PCoreWorld *w, Vec3 pos, double radius, double mass, int mat_id)
+static int alloc_body_slot(PCoreWorld *w)
 {
-    if (!w || w->body_count >= PCORE_MAX_BODIES)
+    if (!w)
         return PCORE_INVALID_INDEX;
-    int id = w->body_count++;
+    if (w->free_body_count > 0)
+        return w->free_bodies[--w->free_body_count];
+    if (w->body_count < PCORE_MAX_BODIES)
+        return w->body_count++;
+    return PCORE_INVALID_INDEX;
+}
+int pcore_world_add_body_with_shape(PCoreWorld *w, int shape_id, Vec3 pos, double mass, int mat_id)
+{
+    if (!w || shape_id < 0 || shape_id >= PCORE_MAX_SHAPES || !w->shapes[shape_id].active)
+        return PCORE_INVALID_INDEX;
+    int id = alloc_body_slot(w);
+    if (id < 0)
+        return PCORE_INVALID_INDEX;
+    PCoreShapeAsset *s = &w->shapes[shape_id];
+    s->ref_count++;
     PCoreBody *b = &w->bodies[id];
     memset(b, 0, sizeof(PCoreBody));
     b->active = true;
+    b->shape_id = shape_id;
+    b->shape = s->type;
+    b->shape_asset = s;
+    b->mat_id = mat_id;
+    b->category_bits = PCORE_ALL_BITS_MASK;
+    b->mask_bits = PCORE_ALL_BITS_MASK;
+    b->pos = pos;
+    b->rot = (Quat){1.0, 0.0, 0.0, 0.0};
+    // 三角网格强制作为静态不可动表面（mass = 0）
+    b->mass = (s->type == PCORE_SHAPE_MESH) ? 0.0 : mass;
+    b->radius = s->radius;
+    b->half_extents = s->half_extents;
+    update_body_inertia(b);
+    compute_body_aabb(b);
+    return id;
+}
+int pcore_world_add_sphere(PCoreWorld *w, Vec3 pos, double radius, double mass, int mat_id)
+{
+    int id = alloc_body_slot(w);
+    if (id < 0)
+        return PCORE_INVALID_INDEX;
+    PCoreBody *b = &w->bodies[id];
+    memset(b, 0, sizeof(PCoreBody));
+    b->active = true;
+    b->shape_id = PCORE_INVALID_INDEX;
     b->shape = PCORE_SHAPE_SPHERE;
     b->mat_id = mat_id;
     b->category_bits = PCORE_ALL_BITS_MASK;
@@ -218,15 +438,15 @@ int pcore_world_add_sphere(PCoreWorld *w, Vec3 pos, double radius, double mass, 
     compute_body_aabb(b);
     return id;
 }
-
 int pcore_world_add_capsule(PCoreWorld *w, Vec3 pos, double radius, double half_height, double mass, int mat_id)
 {
-    if (!w || w->body_count >= PCORE_MAX_BODIES)
+    int id = alloc_body_slot(w);
+    if (id < 0)
         return PCORE_INVALID_INDEX;
-    int id = w->body_count++;
     PCoreBody *b = &w->bodies[id];
     memset(b, 0, sizeof(PCoreBody));
     b->active = true;
+    b->shape_id = PCORE_INVALID_INDEX;
     b->shape = PCORE_SHAPE_CAPSULE;
     b->mat_id = mat_id;
     b->category_bits = PCORE_ALL_BITS_MASK;
@@ -240,15 +460,15 @@ int pcore_world_add_capsule(PCoreWorld *w, Vec3 pos, double radius, double half_
     compute_body_aabb(b);
     return id;
 }
-
 int pcore_world_add_box(PCoreWorld *w, Vec3 pos, Vec3 h, double mass, int mat_id)
 {
-    if (!w || w->body_count >= PCORE_MAX_BODIES)
+    int id = alloc_body_slot(w);
+    if (id < 0)
         return PCORE_INVALID_INDEX;
-    int id = w->body_count++;
     PCoreBody *b = &w->bodies[id];
     memset(b, 0, sizeof(PCoreBody));
     b->active = true;
+    b->shape_id = PCORE_INVALID_INDEX;
     b->shape = PCORE_SHAPE_BOX;
     b->mat_id = mat_id;
     b->category_bits = PCORE_ALL_BITS_MASK;
@@ -261,7 +481,36 @@ int pcore_world_add_box(PCoreWorld *w, Vec3 pos, Vec3 h, double mass, int mat_id
     compute_body_aabb(b);
     return id;
 }
-
+bool pcore_world_remove_body(PCoreWorld *w, int body_id)
+{
+    if (!w || body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
+        return false;
+    PCoreBody *b = &w->bodies[body_id];
+    if (b->shape_id >= 0 && b->shape_id < PCORE_MAX_SHAPES && w->shapes[b->shape_id].ref_count > 0)
+    {
+        w->shapes[b->shape_id].ref_count--;
+    }
+    // 自动摘除所有连接在此刚体上的关节并回收关节槽位
+    for (int j = 0; j < w->joint_count; ++j)
+    {
+        if (w->joints[j].active && (w->joints[j].body_a == body_id || w->joints[j].body_b == body_id))
+        {
+            pcore_world_remove_joint(w, j);
+        }
+    }
+    // 清除涉及该刚体的上一帧 Warm-Start 接触缓存，防止槽位复用时冲量串号
+    for (int pm = 0; pm < w->prev_manifold_count; ++pm)
+    {
+        if (w->prev_manifolds[pm].body_a == body_id || w->prev_manifolds[pm].body_b == body_id)
+        {
+            w->prev_manifolds[pm].point_count = 0;
+        }
+    }
+    b->active = false;
+    b->shape_asset = NULL;
+    w->free_bodies[w->free_body_count++] = body_id;
+    return true;
+}
 int pcore_world_add_plane(PCoreWorld *w, Vec3 point, Vec3 normal, int mat_id)
 {
     if (!w || w->plane_count >= PCORE_MAX_PLANES)
@@ -273,23 +522,33 @@ int pcore_world_add_plane(PCoreWorld *w, Vec3 point, Vec3 normal, int mat_id)
     w->planes[id].mat_id = mat_id;
     return id;
 }
-
 static bool validate_joint_bodies(const PCoreWorld *w, int body_a, int body_b)
 {
-    if (!w || w->joint_count >= PCORE_MAX_JOINTS)
+    if (!w)
         return false;
-    if (body_a < 0 || body_a >= w->body_count)
+    if (body_a < 0 || body_a >= w->body_count || !w->bodies[body_a].active)
         return false;
-    if (body_b >= w->body_count)
+    if (body_b >= w->body_count || (body_b >= 0 && !w->bodies[body_b].active))
         return false;
     return true;
 }
-
+static int alloc_joint_slot(PCoreWorld *w)
+{
+    if (!w)
+        return PCORE_INVALID_INDEX;
+    if (w->free_joint_count > 0)
+        return w->free_joints[--w->free_joint_count];
+    if (w->joint_count < PCORE_MAX_JOINTS)
+        return w->joint_count++;
+    return PCORE_INVALID_INDEX;
+}
 int pcore_world_add_ball_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anchor_a, Vec3 anchor_b)
 {
     if (!validate_joint_bodies(w, body_a, body_b))
         return PCORE_INVALID_INDEX;
-    int id = w->joint_count++;
+    int id = alloc_joint_slot(w);
+    if (id < 0)
+        return PCORE_INVALID_INDEX;
     PCoreJoint *j = &w->joints[id];
     memset(j, 0, sizeof(PCoreJoint));
     j->active = true;
@@ -300,12 +559,13 @@ int pcore_world_add_ball_joint(PCoreWorld *w, int body_a, int body_b, Vec3 ancho
     j->local_anchor_b = anchor_b;
     return id;
 }
-
 int pcore_world_add_distance_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anchor_a, Vec3 anchor_b, double rest_length)
 {
     if (!validate_joint_bodies(w, body_a, body_b))
         return PCORE_INVALID_INDEX;
-    int id = w->joint_count++;
+    int id = alloc_joint_slot(w);
+    if (id < 0)
+        return PCORE_INVALID_INDEX;
     PCoreJoint *j = &w->joints[id];
     memset(j, 0, sizeof(PCoreJoint));
     j->active = true;
@@ -321,7 +581,9 @@ int pcore_world_add_hinge_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anch
 {
     if (!validate_joint_bodies(w, body_a, body_b))
         return PCORE_INVALID_INDEX;
-    int id = w->joint_count++;
+    int id = alloc_joint_slot(w);
+    if (id < 0)
+        return PCORE_INVALID_INDEX;
     PCoreJoint *j = &w->joints[id];
     memset(j, 0, sizeof(PCoreJoint));
     j->active = true;
@@ -379,7 +641,9 @@ int pcore_world_add_slider_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anc
 {
     if (!validate_joint_bodies(w, body_a, body_b))
         return PCORE_INVALID_INDEX;
-    int id = w->joint_count++;
+    int id = alloc_joint_slot(w);
+    if (id < 0)
+        return PCORE_INVALID_INDEX;
     PCoreJoint *j = &w->joints[id];
     memset(j, 0, sizeof(PCoreJoint));
     j->active = true;
@@ -393,9 +657,17 @@ int pcore_world_add_slider_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anc
     j->data.slider.rest_offset = rest_offset;
     return id;
 }
+bool pcore_world_remove_joint(PCoreWorld *w, int joint_id)
+{
+    if (!w || joint_id < 0 || joint_id >= w->joint_count || !w->joints[joint_id].active)
+        return false;
+    w->joints[joint_id].active = false;
+    w->free_joints[w->free_joint_count++] = joint_id;
+    return true;
+}
 void pcore_world_set_joint_softness(PCoreWorld *w, int joint_id, double frequency_hz, double damping, bool tension_only)
 {
-    if (!w || joint_id < 0 || joint_id >= w->joint_count)
+    if (!w || joint_id < 0 || joint_id >= w->joint_count || !w->joints[joint_id].active)
         return;
     PCoreJoint *j = &w->joints[joint_id];
     j->frequency_hz = frequency_hz;
@@ -404,7 +676,7 @@ void pcore_world_set_joint_softness(PCoreWorld *w, int joint_id, double frequenc
 }
 void pcore_world_set_joint_limit(PCoreWorld *w, int joint_id, bool enable, double lower_limit, double upper_limit)
 {
-    if (!w || joint_id < 0 || joint_id >= w->joint_count)
+    if (!w || joint_id < 0 || joint_id >= w->joint_count || !w->joints[joint_id].active)
         return;
     PCoreJoint *j = &w->joints[joint_id];
     j->enable_limit = enable;
@@ -413,7 +685,7 @@ void pcore_world_set_joint_limit(PCoreWorld *w, int joint_id, bool enable, doubl
 }
 void pcore_world_set_joint_motor(PCoreWorld *w, int joint_id, bool enable, double motor_speed, double max_motor_force)
 {
-    if (!w || joint_id < 0 || joint_id >= w->joint_count)
+    if (!w || joint_id < 0 || joint_id >= w->joint_count || !w->joints[joint_id].active)
         return;
     PCoreJoint *j = &w->joints[joint_id];
     j->enable_motor = enable;
@@ -422,47 +694,49 @@ void pcore_world_set_joint_motor(PCoreWorld *w, int joint_id, bool enable, doubl
 }
 void pcore_world_set_mass(PCoreWorld *w, int body_id, double mass)
 {
-    if (!w || body_id < 0 || body_id >= w->body_count)
+    if (!w || body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
         return;
     PCoreBody *b = &w->bodies[body_id];
+    if (b->shape == PCORE_SHAPE_MESH)
+        return;
     b->mass = mass;
     update_body_inertia(b);
 }
 void pcore_world_set_collision_filter(PCoreWorld *w, int body_id, uint32_t category_bits, uint32_t mask_bits)
 {
-    if (!w || body_id < 0 || body_id >= w->body_count)
+    if (!w || body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
         return;
     w->bodies[body_id].category_bits = category_bits;
     w->bodies[body_id].mask_bits = mask_bits;
 }
 void pcore_world_set_ccd(PCoreWorld *w, int body_id, double motion_threshold)
 {
-    if (!w || body_id < 0 || body_id >= w->body_count)
+    if (!w || body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
         return;
     w->bodies[body_id].ccd_motion_threshold = (motion_threshold > 0.0) ? motion_threshold : 0.0;
 }
 bool pcore_world_get_body_aabb(const PCoreWorld *w, int body_id, PCoreAABB *out_aabb)
 {
-    if (!w || !out_aabb || body_id < 0 || body_id >= w->body_count)
+    if (!w || !out_aabb || body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
         return false;
     *out_aabb = w->bodies[body_id].aabb;
     return true;
 }
 void pcore_world_apply_impulse(PCoreWorld *w, int body_id, Vec3 impulse, Vec3 contact_r)
 {
-    if (!w || body_id < 0 || body_id >= w->body_count)
+    if (!w || body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
         return;
     pcore_single_apply_impulse(&w->bodies[body_id], impulse, contact_r);
 }
 void pcore_world_apply_force(PCoreWorld *w, int body_id, Vec3 force, Vec3 contact_r)
 {
-    if (!w || body_id < 0 || body_id >= w->body_count)
+    if (!w || body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
         return;
     pcore_single_apply_force(&w->bodies[body_id], force, contact_r);
 }
 void pcore_world_apply_torque(PCoreWorld *w, int body_id, Vec3 torque)
 {
-    if (!w || body_id < 0 || body_id >= w->body_count)
+    if (!w || body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
         return;
     PCoreBody *b = &w->bodies[body_id];
     if (b->mass <= 0.0)
@@ -482,6 +756,8 @@ void pcore_world_clear_forces(PCoreWorld *w)
         return;
     for (int i = 0; i < w->body_count; ++i)
     {
+        if (!w->bodies[i].active)
+            continue;
         w->bodies[i].force = (Vec3){0.0, 0.0, 0.0};
         w->bodies[i].torque = (Vec3){0.0, 0.0, 0.0};
     }
@@ -508,6 +784,8 @@ static void carry_over_warm_impulses(PCoreWorld *w)
         for (int pm = 0; pm < w->prev_manifold_count; ++pm)
         {
             const PCoreManifold *prev = &w->prev_manifolds[pm];
+            if (prev->point_count <= 0)
+                continue;
             if (cur->body_a != prev->body_a || cur->body_b != prev->body_b || cur->plane_idx != prev->plane_idx)
                 continue;
             for (int i = 0; i < cur->point_count; ++i)
@@ -666,6 +944,8 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
                 break;
             if (ba->sleeping && bb->sleeping)
                 continue;
+            if (ba->mass <= 0.0 && bb->mass <= 0.0)
+                continue;
             if (!aabb_overlap(&ba->aabb, &bb->aabb))
                 continue;
             int lo = (idx_a < idx_b) ? idx_a : idx_b;
@@ -685,7 +965,8 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
     }
     for (int j = 0; j < w->joint_count; ++j)
     {
-        reset_joint_accumulators(&w->joints[j]);
+        if (w->joints[j].active)
+            reset_joint_accumulators(&w->joints[j]);
     }
     carry_over_warm_impulses(w);
     for (int m = 0; m < w->manifold_count; ++m)
