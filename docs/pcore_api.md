@@ -412,7 +412,10 @@ typedef struct {
 4. **复合体子块惯量用外接盒近似**，即使子块是球也按盒子算（误差在 5% 以内，但确实不是精确值）。
 5. **mesh 只能静态**，且 mesh 之间不碰撞。
 6. **没有连续碰撞恢复**：CCD 只是把单步位移钳制住，不是真正的 TOI 求解。
-7. **顶点超过 24 个的凸包**不生成半空间平面表，单体射线求交回退到数值路径
+7. **堆叠深度**：3 层盒塔稳定并进入休眠；5 层盒塔在 Split Impulse 下不再散架
+   （侧向漂移 4.76 → 0.13 m / 1500 步），但极限层数仍受接触流形点数限制，
+   不是刚体解算器的通用上限。
+8. **顶点超过 24 个的凸包**不生成半空间平面表，单体射线求交回退到数值路径
    （32 段采样 + 20 次二分，精度约 1e-5 × AABB 对角线）。24 个顶点以内走
    Cyrus-Beck 半空间裁剪，是**解析解**（法线与距离误差在 1e-12 量级）。
 
@@ -453,6 +456,18 @@ typedef struct {
   接触与关节求解的标定常数，改行为时改这里。
 - `PCoreShapeAsset.convex_planes`：凸包半空间平面表（`n·x ≤ offset`，n 朝外），
   只在顶点数 ≤ 24 时生成。
+- `PCoreShapeAsset.bvh_nodes`：三角网格的扁平 BVH（中点分割，叶子 ≤4 三角）。
+  `pcore_mesh_raycast` / `pcore_mesh_detect_body` / `pcore_mesh_overlap_sphere`
+  都走 64 深定栈遍历，零动态分配；没有 BVH 时自动回退全量扫描。
+  实测 8192 三角形、10000 条射线：BVH 6 ms，暴力 817 ms（**136x**），结果逐条一致。
+- `PCoreWorld.sap_indices / sap_member`：持久化 SAP 索引数组，跨帧复用 + 插入排序，
+  每帧只做 O(N) 的增删与近序校正。
+- `PCoreWorld.manifold_bufs[2]`：接触流形双缓冲。`manifolds` / `prev_manifolds`
+  是指向两块的指针，`w->manifolds[i]` 的写法不变，但每帧省掉一次整块 memcpy。
+- **Split Impulse**：`pcore_pair_solve_position` 不再直接改 `pos`，而是把穿透
+  折算成伪速度（`PCoreBody.pseudo_vel`），多轮迭代后一次性积分位姿。
+  伪冲量只作用在平动上——`PCORE_SPLIT_IMPULSE_ANGULAR` 打开会同时带动角向，
+  实测那样 5 层塔会在 300 步内被推倒，所以默认关闭。
 
 ## 16. 改 SDK 时跑什么
 

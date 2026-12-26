@@ -109,6 +109,12 @@ void pcore_world_init(PCoreWorld *w, double gravity, double medium_density)
     w->gravity = gravity;
     w->medium_density = medium_density;
     pcore_gravity_reset(w);
+    /* 流形双缓冲与持久 SAP 的初始状态 */
+    w->manifolds = w->manifold_bufs[0];
+    w->prev_manifolds = w->manifold_bufs[1];
+    w->cur_manifold_buf = 0;
+    memset(w->sap_member, 0, sizeof(w->sap_member));
+    w->sap_count = 0;
     /* 重置世界时把共享形状也放掉，否则反复切场景会把 128 个形状槽位漏光 */
     pcore_world_clear_shapes(w);
 }
@@ -634,8 +640,14 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
     /* 阶段 A：光滑保守引力场单独用四阶辛格式推进（算子分裂） */
     pcore_gravity_yoshida_step(w, dt);
     /* 阶段 B：匀强重力 / 外力 / 阻尼 / 旋转 / CCD / 碰撞与约束 */
-    int sap_indices[PCORE_MAX_BODIES];
-    int sap_count = 0;
+
+    /* 流形双缓冲：本帧结果写进 manifolds，上一帧的结果变成 prev_manifolds。
+       交换放在步首，这样 get_contact 在两步之间读到的仍是刚算完的那一份。 */
+    w->prev_manifolds = w->manifolds;
+    w->prev_manifold_count = w->manifold_count;
+    w->cur_manifold_buf ^= 1;
+    w->manifolds = w->manifold_bufs[w->cur_manifold_buf];
+
     for (int i = 0; i < w->body_count; ++i)
     {
         PCoreBody *b = &w->bodies[i];
@@ -655,8 +667,33 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
             }
             pcore_shape_update_aabb(b);
         }
-        sap_indices[sap_count++] = i;
     }
+
+    /* 持久化 SAP 集合：先剔除失效项，再把新激活的追加到尾部。
+       上一帧的数组基本有序，所以接下来的插入排序接近 O(N)。 */
+    {
+        int n = 0;
+        for (int k = 0; k < w->sap_count; ++k)
+        {
+            int idx = w->sap_indices[k];
+            if (idx >= 0 && idx < w->body_count && w->bodies[idx].active)
+                w->sap_indices[n++] = idx;
+            else if (idx >= 0 && idx < PCORE_MAX_BODIES)
+                w->sap_member[idx] = false;
+        }
+        w->sap_count = n;
+        for (int i = 0; i < w->body_count; ++i)
+        {
+            if (!w->bodies[i].active || w->sap_member[i])
+                continue;
+            if (w->sap_count >= PCORE_MAX_BODIES)
+                break;
+            w->sap_indices[w->sap_count++] = i;
+            w->sap_member[i] = true;
+        }
+    }
+    int *sap_indices = w->sap_indices;
+    int sap_count = w->sap_count;
     for (int i = 1; i < sap_count; ++i)
     {
         int key_idx = sap_indices[i];
@@ -743,9 +780,14 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
             pcore_joint_solve_velocity(w->bodies, &w->joints[j], dt);
         }
     }
-    for (int m = 0; m < w->manifold_count; ++m)
+    /* 位置求解：Split Impulse。多轮累加伪速度，最后统一积分一次位姿，
+       不再像以前那样每个流形直接改 pos（那会把位置能量直接注入系统）。 */
+    for (int it = 0; it < PCORE_POSITION_ITERATIONS; ++it)
     {
-        pcore_pair_solve_position(w->bodies, &w->manifolds[m]);
+        for (int m = 0; m < w->manifold_count; ++m)
+        {
+            pcore_pair_solve_position(w->bodies, &w->manifolds[m], dt);
+        }
     }
     for (int j = 0; j < w->joint_count; ++j)
     {
@@ -754,14 +796,17 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
     for (int i = 0; i < w->body_count; ++i)
     {
         PCoreBody *b = &w->bodies[i];
+        if (!b->active || b->sleeping || b->mass <= 0.0)
+            continue;
+        pcore_pair_apply_pseudo(b, dt);
+    }
+    for (int i = 0; i < w->body_count; ++i)
+    {
+        PCoreBody *b = &w->bodies[i];
         if (b->active && !b->sleeping && b->mass > 0.0)
             pcore_shape_update_aabb(b);
     }
-    w->prev_manifold_count = w->manifold_count;
-    if (w->manifold_count > 0)
-    {
-        memcpy(w->prev_manifolds, w->manifolds, sizeof(PCoreManifold) * (size_t)w->manifold_count);
-    }
+    /* prev_manifolds 已经在步首指向本帧这块缓冲，不需要再整块 memcpy */
     bool has_support[PCORE_MAX_BODIES] = {false};
     for (int m = 0; m < w->manifold_count; ++m)
     {

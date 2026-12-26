@@ -35,6 +35,15 @@
 
 #define PCORE_CONTACT_POS_SLOP 0.002      /* 位置纠偏死区，避免抖动 m */
 #define PCORE_CONTACT_BAUMGARTE_BETA 0.45 /* 位置纠偏比例 (无量纲) */
+#ifndef PCORE_POSITION_ITERATIONS
+#define PCORE_POSITION_ITERATIONS 8       /* Split Impulse 的伪速度迭代轮数 */
+#endif
+#ifndef PCORE_POSITION_MAX_CORRECTION
+#define PCORE_POSITION_MAX_CORRECTION 0.02 /* 单步最多推开的穿透量，防一次弹飞 m */
+#endif
+#ifndef PCORE_POSITION_BETA
+#define PCORE_POSITION_BETA 0.25          /* 伪速度法的纠偏比例 */
+#endif
 #define PCORE_WARM_START_FACTOR 0.85      /* 跨帧热启动冲量保留比例 (无量纲) */
 #define PCORE_WARM_MATCH_DIST 0.04        /* 热启动接触点匹配距离 m */
 #define PCORE_RESTITUTION_SLOP_G_MULT 2.0 /* 弹性阈值 = 该系数 * g * dt m/s */
@@ -100,6 +109,13 @@
 /* ---------- 三角网格 ---------- */
 
 #define PCORE_MESH_TRI_PAD 0.01 /* 网格包围盒/三角形 AABB 外扩 m */
+
+/* ---------- 三角网格 BVH ---------- */
+
+#define PCORE_BVH_LEAF_SIZE 4      /* 叶子最多容纳的三角形数 */
+#define PCORE_BVH_MAX_DEPTH 32     /* 建树深度上限，防病态输入退化成链表 */
+#define PCORE_BVH_MIN_EXTENT 1e-9  /* 质心跨度低于此值不再切分 m */
+#define PCORE_BVH_STACK_SIZE 64    /* 遍历用的固定栈深度，零动态分配 */
 
 /* ---------- 显式外力 ---------- */
 

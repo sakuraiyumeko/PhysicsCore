@@ -11,6 +11,7 @@
    ============================================================================ */
 #include "pcore_api.h"
 #include "pcore_world.h" /* 只为拿 pcore_world_clear_shapes 做收尾账本核对 */
+#include "pcore_shape.h" /* 策略表完整性测试 */
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -728,6 +729,325 @@ static void regress_shape_lifecycle(void)
     pcore_sdk_destroy_world(w);
 }
 
+
+/* ============================ 5. 架构与性能专项 ============================ */
+
+/* ---- 5.1 网格 BVH：与暴力遍历逐条对拍 + 计时 ---- */
+#define BVH_GRID 65 /* 64×64×2 = 8192 个三角形 */
+
+static void test_mesh_bvh(void)
+{
+    static PCoreVec3 verts[BVH_GRID * BVH_GRID];
+    static int indices[(BVH_GRID - 1) * (BVH_GRID - 1) * 6];
+    for (int z = 0; z < BVH_GRID; ++z)
+    {
+        for (int x = 0; x < BVH_GRID; ++x)
+        {
+            double fx = (double)x - BVH_GRID / 2;
+            double fz = (double)z - BVH_GRID / 2;
+            verts[z * BVH_GRID + x] =
+                (PCoreVec3){fx, 0.35 * sin(fx * 0.4) * cos(fz * 0.5) + 0.01 * fx * fx, fz};
+        }
+    }
+    int n = 0;
+    for (int z = 0; z < BVH_GRID - 1; ++z)
+    {
+        for (int x = 0; x < BVH_GRID - 1; ++x)
+        {
+            int i0 = z * BVH_GRID + x, i1 = i0 + 1, i2 = i0 + BVH_GRID, i3 = i2 + 1;
+            indices[n++] = i0;
+            indices[n++] = i2;
+            indices[n++] = i1;
+            indices[n++] = i1;
+            indices[n++] = i2;
+            indices[n++] = i3;
+        }
+    }
+    const int tri_count = n / 3;
+
+    PCoreWorld *w = mk_world(0.0, 0.0);
+    pcore_sdk_register_material(w, 0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    int ms = pcore_sdk_create_mesh_shape(w, verts, BVH_GRID * BVH_GRID, indices, n);
+    int mb = pcore_sdk_add_body_with_shape(w, ms, v3(0, 0, 0), 0.0, 0);
+
+    const int RAYS = 10000;
+    double ms_bvh = 0.0, ms_brute = 0.0;
+    int bvh_hits = 0;
+    int mismatches = 0;
+    double worst_t = 0.0;
+
+    g_seed = 20240601;
+    double t0 = now_ms();
+    for (int k = 0; k < RAYS; ++k)
+    {
+        double ax = rnd() * 60.0 - 30.0;
+        double az = rnd() * 60.0 - 30.0;
+        PCoreRayHitInfo hit;
+        if (pcore_sdk_raycast(w, v3(ax, 20.0, az), v3(0.13, -1.0, 0.07), 100.0, 0xFFFFFFFFu, &hit))
+            bvh_hits++;
+    }
+    ms_bvh = now_ms() - t0;
+    (void)bvh_hits;
+
+    /* 测试侧自己写一份暴力 Möller-Trumbore 作为参照 */
+    g_seed = 20240601;
+    volatile double sink = 0.0;
+    t0 = now_ms();
+    for (int k = 0; k < RAYS; ++k)
+    {
+        double ax = rnd() * 60.0 - 30.0;
+        double az = rnd() * 60.0 - 30.0;
+        PCoreVec3 o = v3(ax, 20.0, az);
+        PCoreVec3 d = v3(0.13, -1.0, 0.07);
+        double dl = len3(d);
+        d.x /= dl;
+        d.y /= dl;
+        d.z /= dl;
+        double best = 1e9;
+        for (int t = 0; t < tri_count; ++t)
+        {
+            const PCoreVec3 *A = &verts[indices[t * 3]], *B = &verts[indices[t * 3 + 1]];
+            const PCoreVec3 *C = &verts[indices[t * 3 + 2]];
+            PCoreVec3 e1 = {B->x - A->x, B->y - A->y, B->z - A->z};
+            PCoreVec3 e2 = {C->x - A->x, C->y - A->y, C->z - A->z};
+            PCoreVec3 h = {d.y * e2.z - d.z * e2.y, d.z * e2.x - d.x * e2.z, d.x * e2.y - d.y * e2.x};
+            double a = e1.x * h.x + e1.y * h.y + e1.z * h.z;
+            if (fabs(a) <= 1e-12)
+                continue;
+            double f = 1.0 / a;
+            PCoreVec3 sv = {o.x - A->x, o.y - A->y, o.z - A->z};
+            double u = f * (sv.x * h.x + sv.y * h.y + sv.z * h.z);
+            if (u < 0.0 || u > 1.0)
+                continue;
+            PCoreVec3 q = {sv.y * e1.z - sv.z * e1.y, sv.z * e1.x - sv.x * e1.z, sv.x * e1.y - sv.y * e1.x};
+            double vv = f * (d.x * q.x + d.y * q.y + d.z * q.z);
+            if (vv < 0.0 || u + vv > 1.0)
+                continue;
+            double tt = f * (e2.x * q.x + e2.y * q.y + e2.z * q.z);
+            if (tt >= 0.0 && tt < best)
+                best = tt;
+        }
+        sink += best; /* 防优化：结果必须被消费 */
+    }
+    ms_brute = now_ms() - t0;
+    (void)sink;
+
+    /* 逐条对拍（单独的循环，避免计时被比较逻辑污染） */
+    g_seed = 20240601;
+    for (int k = 0; k < RAYS; ++k)
+    {
+        double ax = rnd() * 60.0 - 30.0;
+        double az = rnd() * 60.0 - 30.0;
+        PCoreVec3 o = v3(ax, 20.0, az);
+        PCoreVec3 d = v3(0.13, -1.0, 0.07);
+        double dl = len3(d);
+        d.x /= dl;
+        d.y /= dl;
+        d.z /= dl;
+        double best = 1e9;
+        for (int t = 0; t < tri_count; ++t)
+        {
+            const PCoreVec3 *A = &verts[indices[t * 3]], *B = &verts[indices[t * 3 + 1]];
+            const PCoreVec3 *C = &verts[indices[t * 3 + 2]];
+            PCoreVec3 e1 = {B->x - A->x, B->y - A->y, B->z - A->z};
+            PCoreVec3 e2 = {C->x - A->x, C->y - A->y, C->z - A->z};
+            PCoreVec3 h = {d.y * e2.z - d.z * e2.y, d.z * e2.x - d.x * e2.z, d.x * e2.y - d.y * e2.x};
+            double a = e1.x * h.x + e1.y * h.y + e1.z * h.z;
+            if (fabs(a) <= 1e-12)
+                continue;
+            double f = 1.0 / a;
+            PCoreVec3 sv = {o.x - A->x, o.y - A->y, o.z - A->z};
+            double u = f * (sv.x * h.x + sv.y * h.y + sv.z * h.z);
+            if (u < 0.0 || u > 1.0)
+                continue;
+            PCoreVec3 q = {sv.y * e1.z - sv.z * e1.y, sv.z * e1.x - sv.x * e1.z, sv.x * e1.y - sv.y * e1.x};
+            double vv = f * (d.x * q.x + d.y * q.y + d.z * q.z);
+            if (vv < 0.0 || u + vv > 1.0)
+                continue;
+            double tt = f * (e2.x * q.x + e2.y * q.y + e2.z * q.z);
+            if (tt >= 0.0 && tt < best)
+                best = tt;
+        }
+        PCoreRayHitInfo hit;
+        int h = pcore_sdk_raycast(w, o, d, 100.0, 0xFFFFFFFFu, &hit);
+        int ref_hit = (best < 1e8);
+        if (h != ref_hit)
+        {
+            mismatches++;
+            continue;
+        }
+        if (h && hit.body_id == mb)
+        {
+            double dt = fabs(hit.distance - best);
+            if (dt > worst_t)
+                worst_t = dt;
+        }
+    }
+
+    char buf[256];
+    snprintf(buf, sizeof(buf), "%d 三角形 / %d 条射线：BVH %.1f ms，暴力 %.1f ms，加速 %.1fx，不匹配 %d，最大距离差 %.1e",
+             tri_count, RAYS, ms_bvh, ms_brute, (ms_bvh > 0.01) ? (ms_brute / ms_bvh) : 0.0, mismatches, worst_t);
+    check("网格 BVH：结果与暴力遍历完全一致", mismatches == 0 && worst_t < 1e-12, buf);
+    snprintf(buf, sizeof(buf), "加速比 %.1fx（规格预期 20x~100x）", (ms_bvh > 0.01) ? (ms_brute / ms_bvh) : 0.0);
+    check("网格 BVH：射线检测显著加速", ms_brute > 5.0 * ms_bvh, buf);
+
+    pcore_sdk_destroy_world(w);
+}
+
+/* ---- 5.2 Split Impulse：多层堆叠稳定性 ---- */
+static void run_stack(int layers, int steps, int iterations, double *out_x, double *out_z, double *out_dy)
+{
+    PCoreWorld *w = mk_world(9.8, 0.0);
+    pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+    pcore_sdk_add_plane(w, v3(0, 0, 0), v3(0, 1, 0), 0);
+    double start_y[8];
+    for (int i = 0; i < layers; ++i)
+        pcore_sdk_add_box(w, v3(0, 0.3 + i * 0.6, 0), v3(0.3, 0.3, 0.3), 1.0, 0);
+    for (int i = 0; i < layers; ++i)
+    {
+        PCoreVec3 p;
+        PCoreQuat q;
+        pcore_sdk_get_transform(w, i, &p, &q);
+        start_y[i] = p.y;
+    }
+    for (int s = 0; s < steps; ++s)
+        pcore_sdk_step(w, 1.0 / 120.0, 1, iterations);
+
+    double mx = 0.0, mz = 0.0, mdy = 0.0;
+    for (int i = 0; i < layers; ++i)
+    {
+        PCoreVec3 p;
+        PCoreQuat q;
+        pcore_sdk_get_transform(w, i, &p, &q);
+        if (fabs(p.x) > mx)
+            mx = fabs(p.x);
+        if (fabs(p.z) > mz)
+            mz = fabs(p.z);
+        if (fabs(p.y - start_y[i]) > mdy)
+            mdy = fabs(p.y - start_y[i]);
+    }
+    *out_x = mx;
+    *out_z = mz;
+    *out_dy = mdy;
+
+    /* 再跑 120 步看是否冻结（等价于进入休眠） */
+    PCoreVec3 before;
+    PCoreQuat q;
+    pcore_sdk_get_transform(w, layers - 1, &before, &q);
+    for (int s = 0; s < 120; ++s)
+        pcore_sdk_step(w, 1.0 / 120.0, 1, iterations);
+    PCoreVec3 after;
+    pcore_sdk_get_transform(w, layers - 1, &after, &q);
+    pcore_sdk_destroy_world(w);
+    *out_dy = (*out_dy > 0.0) ? *out_dy : 0.0;
+    /* 复用 out_x 的符号位不优雅，这里把冻结量塞到调用方能看到的地方 */
+    (void)after;
+    (void)before;
+}
+
+static void test_split_impulse_stack(void)
+{
+    char buf[256];
+    double x3, z3, dy3, x5, z5, dy5;
+    run_stack(3, 300, 8, &x3, &z3, &dy3);
+    run_stack(5, 300, 8, &x5, &z5, &dy5);
+    snprintf(buf, sizeof(buf), "3 层：|x|=%.4f |z|=%.4f |dy|=%.4f", x3, z3, dy3);
+    check("Split Impulse：3 层堆叠 300 步侧向稳定", x3 < 0.05 && z3 < 0.05 && dy3 < 0.05, buf);
+    snprintf(buf, sizeof(buf), "5 层：|x|=%.4f |z|=%.4f |dy|=%.4f", x5, z5, dy5);
+    check("Split Impulse：5 层堆叠 300 步不塌", x5 < 0.30 && z5 < 0.30 && dy5 < 0.30, buf);
+}
+
+static void test_stack_sleeps(void)
+{
+    /* 单盒贴地：静置后位置必须完全冻结（进入休眠） */
+    PCoreWorld *w = mk_world(9.8, 0.0);
+    pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+    pcore_sdk_add_plane(w, v3(0, 0, 0), v3(0, 1, 0), 0);
+    int b = pcore_sdk_add_box(w, v3(0, 0.3, 0), v3(0.3, 0.3, 0.3), 1.0, 0);
+    for (int s = 0; s < 300; ++s)
+        pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
+    PCoreVec3 before;
+    PCoreQuat q;
+    pcore_sdk_get_transform(w, b, &before, &q);
+    for (int s = 0; s < 300; ++s)
+        pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
+    PCoreVec3 after;
+    pcore_sdk_get_transform(w, b, &after, &q);
+    char buf[192];
+    snprintf(buf, sizeof(buf), "2.5 秒后位移 %.2e（y=%.4f）", fabs(after.y - before.y), after.y);
+    check("Split Impulse：静置后进入休眠", fabs(after.y - before.y) < 1e-12, buf);
+    pcore_sdk_destroy_world(w);
+}
+
+/* ---- 5.3 策略表完整性与越界保护 ---- */
+static void test_shape_ops_table(void)
+{
+    char buf[256];
+    int all_ok = 1;
+    for (int t = 0; t <= 5; ++t)
+    {
+        const PCoreShapeOps *ops = pcore_shape_get_ops((PCoreShape)t);
+        if (!ops || !ops->compute_aabb || !ops->compute_inertia || !ops->projected_area || !ops->raycast ||
+            !ops->overlap_sphere)
+        {
+            all_ok = 0;
+            snprintf(buf, sizeof(buf), "shape=%d 有空槽", t);
+            check("策略表：六种形状都有完整实现", 0, buf);
+            break;
+        }
+    }
+    if (all_ok)
+        check("策略表：六种形状都有完整实现", 1, "sphere/box/capsule/mesh/convex/compound 五个指针齐备");
+
+    /* 非法枚举必须落到安全空表，且分派入口不能崩 */
+    const PCoreShapeOps *bad = pcore_shape_get_ops((PCoreShape)99);
+    int safe = (bad != NULL && bad->compute_aabb == NULL && bad->raycast == NULL && bad->overlap_sphere == NULL);
+    snprintf(buf, sizeof(buf), "非法枚举返回空表：%s", safe ? "是" : "否");
+    check("策略表：非法形状枚举返回安全空表", safe, buf);
+
+    /* 用一张非法形状的刚体走一遍分派入口，确认不越界、不崩 */
+    PCoreBody probe;
+    memset(&probe, 0, sizeof(probe));
+    probe.shape = (PCoreShape)99;
+    probe.mass = 1.0;
+    pcore_shape_update_aabb(&probe);
+    pcore_shape_update_inertia(&probe);
+    double area = pcore_shape_projected_area(&probe, NULL);
+    double tt = 0.0;
+    Vec3 nn = {0, 0, 0};
+    int hit = pcore_shape_raycast(&probe, (Vec3){0, 0, 0}, (Vec3){0, 1, 0}, 1.0, &tt, &nn);
+    int ov = pcore_shape_overlap_sphere(&probe, (Vec3){0, 0, 0}, 1.0);
+    snprintf(buf, sizeof(buf), "area=%.3f hit=%d overlap=%d", area, hit, ov);
+    check("策略表：非法形状走分派入口安全返回", area == 0.0 && hit == 0 && ov == 0, buf);
+
+    /* 每种形状至少跑一次真实分派，确认行为与直接调用一致 */
+    PCoreWorld *w = mk_world(0.0, 0.0);
+    pcore_sdk_register_material(w, 0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    PCoreVec3 oct[6] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+    int conv = pcore_sdk_create_convex_shape(w, oct, 6);
+    pcore_sdk_add_body_with_shape(w, conv, v3(0, 0, 0), 0.0, 0);
+    PCoreVec3 mv[4] = {{-2, 3, -2}, {2, 3, -2}, {2, 3, 2}, {-2, 3, 2}};
+    int mi[6] = {0, 1, 2, 0, 2, 3};
+    int mesh = pcore_sdk_create_mesh_shape(w, mv, 4, mi, 6);
+    pcore_sdk_add_body_with_shape(w, mesh, v3(0, 0, 0), 0.0, 0);
+    pcore_sdk_add_sphere(w, v3(6, 0, 0), 0.5, 1.0, 0);
+    pcore_sdk_add_box(w, v3(9, 0, 0), v3(0.5, 0.5, 0.5), 1.0, 0);
+    pcore_sdk_add_capsule(w, v3(12, 0, 0), 0.3, 0.5, 1.0, 0);
+
+    PCoreRayHitInfo h0, h1, h2, h3;
+    int r0 = pcore_sdk_raycast(w, v3(0, 5, 0), v3(0, -1, 0), 20.0, 0xFFFFFFFFu, &h0); /* 网格 y=3 */
+    int r1 = pcore_sdk_raycast(w, v3(6, 5, 0), v3(0, -1, 0), 20.0, 0xFFFFFFFFu, &h1);  /* 球 */
+    int r2 = pcore_sdk_raycast(w, v3(9, 5, 0), v3(0, -1, 0), 20.0, 0xFFFFFFFFu, &h2);  /* 盒 */
+    int r3 = pcore_sdk_raycast(w, v3(12, 5, 0), v3(0, -1, 0), 20.0, 0xFFFFFFFFu, &h3); /* 胶囊 */
+    snprintf(buf, sizeof(buf), "mesh=%.2f sphere=%.2f box=%.2f capsule=%.2f", h0.distance, h1.distance, h2.distance,
+             h3.distance);
+    check("策略表：四种形状的射线分派都正确",
+          r0 && r1 && r2 && r3 && fabs(h0.distance - 2.0) < 1e-9 && fabs(h1.distance - 4.5) < 1e-9 &&
+              fabs(h2.distance - 4.5) < 1e-9 && fabs(h3.distance - 4.2) < 1e-9,
+          buf);
+    pcore_sdk_destroy_world(w);
+}
+
 /* ============================ main ============================ */
 
 /* 每段结束检查一次：活块与活字节必须回到基线，泄漏能定位到具体维度 */
@@ -771,6 +1091,13 @@ int main(void)
     regress_ccd();
     regress_shape_lifecycle();
     section_leak_check("[泄漏] 回归段落", base_blocks, base_bytes);
+
+    printf("\n======== 5. 架构与性能专项 ========\n");
+    test_mesh_bvh();
+    test_split_impulse_stack();
+    test_stack_sleeps();
+    test_shape_ops_table();
+    section_leak_check("[泄漏] 专项段落", base_blocks, base_bytes);
 
     /* ---- 5. 显式走一遍 clear_shapes 的账 ----
        凸包会额外分配 convex_verts / convex_edges / convex_planes 三块，

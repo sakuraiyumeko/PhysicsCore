@@ -7,5 +7,7 @@ bool pcore_pair_detect_bodies(const PCoreBody *a, int idx_a, const PCoreBody *b,
                               PCorePairProp prop, PCoreManifold *out_m);
 void pcore_pair_warm_start(PCoreBody *bodies, const PCoreManifold *m);
 void pcore_pair_solve_velocity(PCoreBody *bodies, PCoreManifold *m, double restitution_slop);
-void pcore_pair_solve_position(PCoreBody *bodies, const PCoreManifold *m);
+void pcore_pair_solve_position(PCoreBody *bodies, PCoreManifold *m, double dt);
+/* 把伪速度积分成位姿（位置 + 指数映射姿态）并把伪速度清零 */
+void pcore_pair_apply_pseudo(PCoreBody *b, double dt);
 #endif

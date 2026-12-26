@@ -16,6 +16,128 @@
    对调用方额外提供按策略表分派的 pcore_shape_* 入口。
    ============================================================================ */
 
+/* ---------- 三角网格扁平 BVH ---------- */
+
+/* 区间内所有三角形的 AABB 并集 */
+static void bvh_range_aabb(const PCoreTriangle *tris, const int *idx, int first, int count, PCoreAABB *out)
+{
+    PCoreAABB box = tris[idx[first]].aabb;
+    for (int i = 1; i < count; ++i)
+    {
+        const PCoreAABB *t = &tris[idx[first + i]].aabb;
+        if (t->min.x < box.min.x) box.min.x = t->min.x;
+        if (t->min.y < box.min.y) box.min.y = t->min.y;
+        if (t->min.z < box.min.z) box.min.z = t->min.z;
+        if (t->max.x > box.max.x) box.max.x = t->max.x;
+        if (t->max.y > box.max.y) box.max.y = t->max.y;
+        if (t->max.z > box.max.z) box.max.z = t->max.z;
+    }
+    *out = box;
+}
+
+/* 递归建树，返回本节点下标；节点按前序排列，idx 在本函数内被分区 */
+static int bvh_build(PCoreBVHNode *nodes, int *node_count,
+                     const PCoreTriangle *tris, int *idx, int first, int count, int depth)
+{
+    int node = (*node_count)++;
+    PCoreAABB box;
+    bvh_range_aabb(tris, idx, first, count, &box);
+    nodes[node].aabb = box;
+    nodes[node].left = -1;
+    nodes[node].right_or_first = first;
+    nodes[node].tri_count = count;
+
+    if (count <= PCORE_BVH_LEAF_SIZE || depth >= PCORE_BVH_MAX_DEPTH)
+        return node;
+
+    /* 质心包围盒，沿最长轴从中点切（中点分割，代价低且对地形这类均匀网格够好） */
+    Vec3 cmin = {1e300, 1e300, 1e300};
+    Vec3 cmax = {-1e300, -1e300, -1e300};
+    for (int i = 0; i < count; ++i)
+    {
+        const PCoreTriangle *t = &tris[idx[first + i]];
+        Vec3 c = {0.5 * (t->aabb.min.x + t->aabb.max.x), 0.5 * (t->aabb.min.y + t->aabb.max.y),
+                  0.5 * (t->aabb.min.z + t->aabb.max.z)};
+        if (c.x < cmin.x) cmin.x = c.x;
+        if (c.y < cmin.y) cmin.y = c.y;
+        if (c.z < cmin.z) cmin.z = c.z;
+        if (c.x > cmax.x) cmax.x = c.x;
+        if (c.y > cmax.y) cmax.y = c.y;
+        if (c.z > cmax.z) cmax.z = c.z;
+    }
+    double ex = cmax.x - cmin.x, ey = cmax.y - cmin.y, ez = cmax.z - cmin.z;
+    int axis = 0;
+    double ext = ex;
+    if (ey > ext) { axis = 1; ext = ey; }
+    if (ez > ext) { axis = 2; ext = ez; }
+    if (ext <= PCORE_BVH_MIN_EXTENT)
+        return node; /* 质心全重合，切不动，保持叶子 */
+
+    double mid_val = ((axis == 0) ? cmin.x : (axis == 1) ? cmin.y : cmin.z) + 0.5 * ext;
+    int i = first, j = first + count - 1;
+    while (i <= j)
+    {
+        const PCoreTriangle *t = &tris[idx[i]];
+        double c = (axis == 0) ? 0.5 * (t->aabb.min.x + t->aabb.max.x)
+                               : (axis == 1) ? 0.5 * (t->aabb.min.y + t->aabb.max.y)
+                                             : 0.5 * (t->aabb.min.z + t->aabb.max.z);
+        if (c < mid_val)
+        {
+            i++;
+        }
+        else
+        {
+            int tmp = idx[i];
+            idx[i] = idx[j];
+            idx[j] = tmp;
+            j--;
+        }
+    }
+    int split = i;
+    if (split <= first || split >= first + count)
+        split = first + count / 2; /* 退化兜底：对半分 */
+
+    int l = bvh_build(nodes, node_count, tris, idx, first, split - first, depth + 1);
+    int r = bvh_build(nodes, node_count, tris, idx, split, first + count - split, depth + 1);
+    nodes[node].left = l;
+    nodes[node].right_or_first = r;
+    nodes[node].tri_count = 0;
+    return node;
+}
+
+/* 为网格形状构建 BVH；失败就留 NULL，mesh 的三个查询会自动回退到全量扫描 */
+static void build_mesh_bvh(PCoreShapeAsset *s)
+{
+    int n = s->triangle_count;
+    if (n <= 0)
+        return;
+    PCoreBVHNode *nodes = (PCoreBVHNode *)malloc(sizeof(PCoreBVHNode) * (size_t)(2 * n));
+    int *idx = (int *)malloc(sizeof(int) * (size_t)n);
+    PCoreTriangle *scratch = (PCoreTriangle *)malloc(sizeof(PCoreTriangle) * (size_t)n);
+    if (!nodes || !idx || !scratch)
+    {
+        free(nodes);
+        free(idx);
+        free(scratch);
+        return;
+    }
+    for (int i = 0; i < n; ++i)
+        idx[i] = i;
+
+    int node_count = 0;
+    bvh_build(nodes, &node_count, s->triangles, idx, 0, n, 0);
+
+    /* 按 idx 重排三角形，让叶子节点对应一段连续的三角形 */
+    memcpy(scratch, s->triangles, sizeof(PCoreTriangle) * (size_t)n);
+    for (int i = 0; i < n; ++i)
+        s->triangles[i] = scratch[idx[i]];
+
+    free(scratch);
+    free(idx);
+    s->bvh_nodes = nodes;
+    s->bvh_node_count = node_count;
+}
+
 /* ---------- 包围盒：三种实现覆盖六种形状 ---------- */
 
 static void aabb_sphere(PCoreBody *b)
@@ -683,6 +805,7 @@ int pcore_world_create_mesh_shape(PCoreWorld *w, const Vec3 *vertices, int verte
         fmax(fabs(min_p.x), fabs(max_p.x)),
         fmax(fabs(min_p.y), fabs(max_p.y)),
         fmax(fabs(min_p.z), fabs(max_p.z))};
+    build_mesh_bvh(s);
     return id;
 }
 
@@ -918,6 +1041,7 @@ int pcore_world_create_convex_shape(PCoreWorld *w, const Vec3 *vertices, int ver
         fmax(fabs(min_p.x), fabs(max_p.x)),
         fmax(fabs(min_p.y), fabs(max_p.y)),
         fmax(fabs(min_p.z), fabs(max_p.z))};
+    build_mesh_bvh(s);
     return id;
 }
 
@@ -980,6 +1104,7 @@ int pcore_world_create_compound_shape(PCoreWorld *w, const int *child_shape_ids,
         fmax(fabs(min_p.x), fabs(max_p.x)),
         fmax(fabs(min_p.y), fabs(max_p.y)),
         fmax(fabs(min_p.z), fabs(max_p.z))};
+    build_mesh_bvh(s);
     return id;
 }
 
@@ -995,6 +1120,12 @@ bool pcore_world_destroy_shape(PCoreWorld *w, int shape_id)
         free(s->triangles);
         s->triangles = NULL;
     }
+    if (s->bvh_nodes)
+    {
+        free(s->bvh_nodes);
+        s->bvh_nodes = NULL;
+    }
+    s->bvh_node_count = 0;
     if (s->convex_verts)
     {
         free(s->convex_verts);
@@ -1038,6 +1169,12 @@ void pcore_world_clear_shapes(PCoreWorld *w)
             free(w->shapes[i].triangles);
             w->shapes[i].triangles = NULL;
         }
+        if (w->shapes[i].bvh_nodes)
+        {
+            free(w->shapes[i].bvh_nodes);
+            w->shapes[i].bvh_nodes = NULL;
+        }
+        w->shapes[i].bvh_node_count = 0;
         if (w->shapes[i].convex_verts)
         {
             free(w->shapes[i].convex_verts);

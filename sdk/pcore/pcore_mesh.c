@@ -98,6 +98,47 @@ static void add_contact_unique(PCoreManifold *m, Vec3 pt, double pen)
     }
 }
 
+/* ---------- BVH 遍历辅助：固定栈，零动态分配 ---------- */
+
+/* 射线与 AABB 的 slab 相交（dir 为单位向量），返回进入距离 */
+static bool ray_aabb_local(const Vec3 orig, const Vec3 dir, const PCoreAABB *box, double max_t, double *out_t)
+{
+    double t0 = 0.0;
+    double t1 = max_t;
+    const double o[3] = {orig.x, orig.y, orig.z};
+    const double d[3] = {dir.x, dir.y, dir.z};
+    const double bmin[3] = {box->min.x, box->min.y, box->min.z};
+    const double bmax[3] = {box->max.x, box->max.y, box->max.z};
+    for (int i = 0; i < 3; ++i)
+    {
+        if (fabs(d[i]) < PCORE_GEOM_EPS)
+        {
+            if (o[i] < bmin[i] || o[i] > bmax[i])
+                return false;
+        }
+        else
+        {
+            double inv = 1.0 / d[i];
+            double a = (bmin[i] - o[i]) * inv;
+            double b = (bmax[i] - o[i]) * inv;
+            if (a > b)
+            {
+                double tmp = a;
+                a = b;
+                b = tmp;
+            }
+            if (a > t0)
+                t0 = a;
+            if (b < t1)
+                t1 = b;
+            if (t0 > t1)
+                return false;
+        }
+    }
+    *out_t = t0;
+    return true;
+}
+
 bool pcore_mesh_detect_body(const PCoreBody *mesh_body, int mesh_idx,
                             const PCoreBody *other_body, int other_idx,
                             bool mesh_is_a, PCorePairProp prop, PCoreManifold *out_m)
@@ -144,48 +185,145 @@ bool pcore_mesh_detect_body(const PCoreBody *mesh_body, int mesh_idx,
     Vec3 avg_n_loc = {0.0, 0.0, 0.0};
     double max_pen = 0.0;
 
-    for (int t = 0; t < asset->triangle_count; ++t)
+    if (asset->bvh_nodes && asset->bvh_node_count > 0)
     {
-        const PCoreTriangle *tri = &asset->triangles[t];
-        if (!tri_aabb_overlap(&query_loc, &tri->aabb))
-            continue;
-
-        if (other_body->shape == PCORE_SHAPE_SPHERE)
+        int stack[PCORE_BVH_STACK_SIZE];
+        int sp = 0;
+        stack[sp++] = 0;
+        while (sp > 0)
         {
-            Vec3 cp = closest_pt_on_triangle(o_pos_loc, tri->v0, tri->v1, tri->v2);
-            Vec3 diff = v3_sub(o_pos_loc, cp);
-            double d2 = v3_len_sq(diff);
-            double r = other_body->radius;
-            if (d2 <= r * r)
+            const PCoreBVHNode *node = &asset->bvh_nodes[stack[--sp]];
+            if (!tri_aabb_overlap(&query_loc, &node->aabb))
+                continue;
+            if (node->tri_count > 0)
             {
-                double d = sqrt(d2);
-                Vec3 n_loc = (d > PCORE_GEOM_EPS) ? v3_scale(diff, 1.0 / d) : tri->normal;
-                if (v3_dot(n_loc, tri->normal) < 0.0)
-                    n_loc = tri->normal;
-                double pen = r - d;
-                Vec3 w_pt = local_to_world(mesh_body, m_axes, cp);
-                add_contact_unique(out_m, w_pt, pen);
-                avg_n_loc = v3_add(avg_n_loc, v3_scale(n_loc, pen));
-                if (pen > max_pen)
-                    max_pen = pen;
+                for (int ti = 0; ti < node->tri_count; ++ti)
+                {
+                    const PCoreTriangle *tri = &asset->triangles[node->right_or_first + ti];
+                    if (!tri_aabb_overlap(&query_loc, &tri->aabb))
+                        continue;
+
+                if (other_body->shape == PCORE_SHAPE_SPHERE)
+                {
+                    Vec3 cp = closest_pt_on_triangle(o_pos_loc, tri->v0, tri->v1, tri->v2);
+                    Vec3 diff = v3_sub(o_pos_loc, cp);
+                    double d2 = v3_len_sq(diff);
+                    double r = other_body->radius;
+                    if (d2 <= r * r)
+                    {
+                        double d = sqrt(d2);
+                        Vec3 n_loc = (d > PCORE_GEOM_EPS) ? v3_scale(diff, 1.0 / d) : tri->normal;
+                        if (v3_dot(n_loc, tri->normal) < 0.0)
+                            n_loc = tri->normal;
+                        double pen = r - d;
+                        Vec3 w_pt = local_to_world(mesh_body, m_axes, cp);
+                        add_contact_unique(out_m, w_pt, pen);
+                        avg_n_loc = v3_add(avg_n_loc, v3_scale(n_loc, pen));
+                        if (pen > max_pen)
+                            max_pen = pen;
+                    }
+                }
+                else if (other_body->shape == PCORE_SHAPE_CAPSULE)
+                {
+                    double h = other_body->half_extents.y;
+                    double r = other_body->radius;
+                    Vec3 seg_a = v3_sub(o_pos_loc, v3_scale(o_axes_loc[1], h));
+                    Vec3 seg_b = v3_add(o_pos_loc, v3_scale(o_axes_loc[1], h));
+
+                    // 沿胶囊体轴线采样 5 个球心与三角形求最近点，覆盖端盖与侧壁
+                    const int samples = 5;
+                    for (int s = 0; s < samples; ++s)
+                    {
+                        double frac = (double)s / (double)(samples - 1);
+                        Vec3 sc = v3_add(seg_a, v3_scale(v3_sub(seg_b, seg_a), frac));
+                        Vec3 cp = closest_pt_on_triangle(sc, tri->v0, tri->v1, tri->v2);
+                        Vec3 diff = v3_sub(sc, cp);
+                        double d2 = v3_len_sq(diff);
+                        if (d2 <= r * r)
+                        {
+                            double d = sqrt(d2);
+                            Vec3 n_loc = (d > PCORE_GEOM_EPS) ? v3_scale(diff, 1.0 / d) : tri->normal;
+                            if (v3_dot(n_loc, tri->normal) < 0.0)
+                                n_loc = tri->normal;
+                            double pen = r - d;
+                            Vec3 w_pt = local_to_world(mesh_body, m_axes, cp);
+                            add_contact_unique(out_m, w_pt, pen);
+                            avg_n_loc = v3_add(avg_n_loc, v3_scale(n_loc, pen));
+                            if (pen > max_pen)
+                                max_pen = pen;
+                        }
+                    }
+                }
+                else if (other_body->shape == PCORE_SHAPE_BOX)
+                {
+                    // 对 OBB 8 个角点及面中心/棱中点（共 14 个采样点）向三角形投影求穿透
+                    Vec3 he = other_body->half_extents;
+                    Vec3 pts[14];
+                    int idx = 0;
+                    for (int sx = -1; sx <= 1; sx += 2)
+                    {
+                        for (int sy = -1; sy <= 1; sy += 2)
+                        {
+                            for (int sz = -1; sz <= 1; sz += 2)
+                            {
+                                pts[idx++] = v3_add(o_pos_loc,
+                                                    v3_add(v3_scale(o_axes_loc[0], sx * he.x),
+                                                           v3_add(v3_scale(o_axes_loc[1], sy * he.y),
+                                                                  v3_scale(o_axes_loc[2], sz * he.z))));
+                            }
+                        }
+                    }
+                    for (int ax = 0; ax < 3; ++ax)
+                    {
+                        double ext = (ax == 0) ? he.x : ((ax == 1) ? he.y : he.z);
+                        pts[idx++] = v3_add(o_pos_loc, v3_scale(o_axes_loc[ax], ext));
+                        pts[idx++] = v3_sub(o_pos_loc, v3_scale(o_axes_loc[ax], ext));
+                    }
+
+                    for (int p = 0; p < 14; ++p)
+                    {
+                        Vec3 q = pts[p];
+                        double signed_dist = v3_dot(v3_sub(q, tri->v0), tri->normal);
+                        // 仅处理穿透在单侧表面厚度的点（防背面误吸）
+                        if (signed_dist <= 0.0 && signed_dist >= -0.35)
+                        {
+                            Vec3 proj = v3_sub(q, v3_scale(tri->normal, signed_dist));
+                            Vec3 cp = closest_pt_on_triangle(proj, tri->v0, tri->v1, tri->v2);
+                            if (v3_len_sq(v3_sub(proj, cp)) <= 0.02 * 0.02)
+                            {
+                                double pen = -signed_dist;
+                                Vec3 w_pt = local_to_world(mesh_body, m_axes, q);
+                                add_contact_unique(out_m, w_pt, pen);
+                                avg_n_loc = v3_add(avg_n_loc, v3_scale(tri->normal, pen));
+                                if (pen > max_pen)
+                                    max_pen = pen;
+                            }
+                        }
+                    }
+                }
+                }
+            }
+            else if (sp + 2 <= PCORE_BVH_STACK_SIZE)
+            {
+                stack[sp++] = node->left;
+                stack[sp++] = node->right_or_first;
             }
         }
-        else if (other_body->shape == PCORE_SHAPE_CAPSULE)
+    }
+    else
+    {
+        for (int t = 0; t < asset->triangle_count; ++t)
         {
-            double h = other_body->half_extents.y;
-            double r = other_body->radius;
-            Vec3 seg_a = v3_sub(o_pos_loc, v3_scale(o_axes_loc[1], h));
-            Vec3 seg_b = v3_add(o_pos_loc, v3_scale(o_axes_loc[1], h));
+            const PCoreTriangle *tri = &asset->triangles[t];
+            if (!tri_aabb_overlap(&query_loc, &tri->aabb))
+                continue;
 
-            // 沿胶囊体轴线采样 5 个球心与三角形求最近点，覆盖端盖与侧壁
-            const int samples = 5;
-            for (int s = 0; s < samples; ++s)
+            if (other_body->shape == PCORE_SHAPE_SPHERE)
             {
-                double frac = (double)s / (double)(samples - 1);
-                Vec3 sc = v3_add(seg_a, v3_scale(v3_sub(seg_b, seg_a), frac));
-                Vec3 cp = closest_pt_on_triangle(sc, tri->v0, tri->v1, tri->v2);
-                Vec3 diff = v3_sub(sc, cp);
+                Vec3 cp = closest_pt_on_triangle(o_pos_loc, tri->v0, tri->v1, tri->v2);
+                Vec3 diff = v3_sub(o_pos_loc, cp);
                 double d2 = v3_len_sq(diff);
+                double r = other_body->radius;
                 if (d2 <= r * r)
                 {
                     double d = sqrt(d2);
@@ -200,50 +338,81 @@ bool pcore_mesh_detect_body(const PCoreBody *mesh_body, int mesh_idx,
                         max_pen = pen;
                 }
             }
-        }
-        else if (other_body->shape == PCORE_SHAPE_BOX)
-        {
-            // 对 OBB 8 个角点及面中心/棱中点（共 14 个采样点）向三角形投影求穿透
-            Vec3 he = other_body->half_extents;
-            Vec3 pts[14];
-            int idx = 0;
-            for (int sx = -1; sx <= 1; sx += 2)
+            else if (other_body->shape == PCORE_SHAPE_CAPSULE)
             {
-                for (int sy = -1; sy <= 1; sy += 2)
+                double h = other_body->half_extents.y;
+                double r = other_body->radius;
+                Vec3 seg_a = v3_sub(o_pos_loc, v3_scale(o_axes_loc[1], h));
+                Vec3 seg_b = v3_add(o_pos_loc, v3_scale(o_axes_loc[1], h));
+
+                // 沿胶囊体轴线采样 5 个球心与三角形求最近点，覆盖端盖与侧壁
+                const int samples = 5;
+                for (int s = 0; s < samples; ++s)
                 {
-                    for (int sz = -1; sz <= 1; sz += 2)
+                    double frac = (double)s / (double)(samples - 1);
+                    Vec3 sc = v3_add(seg_a, v3_scale(v3_sub(seg_b, seg_a), frac));
+                    Vec3 cp = closest_pt_on_triangle(sc, tri->v0, tri->v1, tri->v2);
+                    Vec3 diff = v3_sub(sc, cp);
+                    double d2 = v3_len_sq(diff);
+                    if (d2 <= r * r)
                     {
-                        pts[idx++] = v3_add(o_pos_loc,
-                                            v3_add(v3_scale(o_axes_loc[0], sx * he.x),
-                                                   v3_add(v3_scale(o_axes_loc[1], sy * he.y),
-                                                          v3_scale(o_axes_loc[2], sz * he.z))));
+                        double d = sqrt(d2);
+                        Vec3 n_loc = (d > PCORE_GEOM_EPS) ? v3_scale(diff, 1.0 / d) : tri->normal;
+                        if (v3_dot(n_loc, tri->normal) < 0.0)
+                            n_loc = tri->normal;
+                        double pen = r - d;
+                        Vec3 w_pt = local_to_world(mesh_body, m_axes, cp);
+                        add_contact_unique(out_m, w_pt, pen);
+                        avg_n_loc = v3_add(avg_n_loc, v3_scale(n_loc, pen));
+                        if (pen > max_pen)
+                            max_pen = pen;
                     }
                 }
             }
-            for (int ax = 0; ax < 3; ++ax)
+            else if (other_body->shape == PCORE_SHAPE_BOX)
             {
-                double ext = (ax == 0) ? he.x : ((ax == 1) ? he.y : he.z);
-                pts[idx++] = v3_add(o_pos_loc, v3_scale(o_axes_loc[ax], ext));
-                pts[idx++] = v3_sub(o_pos_loc, v3_scale(o_axes_loc[ax], ext));
-            }
-
-            for (int p = 0; p < 14; ++p)
-            {
-                Vec3 q = pts[p];
-                double signed_dist = v3_dot(v3_sub(q, tri->v0), tri->normal);
-                // 仅处理穿透在单侧表面厚度的点（防背面误吸）
-                if (signed_dist <= 0.0 && signed_dist >= -0.35)
+                // 对 OBB 8 个角点及面中心/棱中点（共 14 个采样点）向三角形投影求穿透
+                Vec3 he = other_body->half_extents;
+                Vec3 pts[14];
+                int idx = 0;
+                for (int sx = -1; sx <= 1; sx += 2)
                 {
-                    Vec3 proj = v3_sub(q, v3_scale(tri->normal, signed_dist));
-                    Vec3 cp = closest_pt_on_triangle(proj, tri->v0, tri->v1, tri->v2);
-                    if (v3_len_sq(v3_sub(proj, cp)) <= 0.02 * 0.02)
+                    for (int sy = -1; sy <= 1; sy += 2)
                     {
-                        double pen = -signed_dist;
-                        Vec3 w_pt = local_to_world(mesh_body, m_axes, q);
-                        add_contact_unique(out_m, w_pt, pen);
-                        avg_n_loc = v3_add(avg_n_loc, v3_scale(tri->normal, pen));
-                        if (pen > max_pen)
-                            max_pen = pen;
+                        for (int sz = -1; sz <= 1; sz += 2)
+                        {
+                            pts[idx++] = v3_add(o_pos_loc,
+                                                v3_add(v3_scale(o_axes_loc[0], sx * he.x),
+                                                       v3_add(v3_scale(o_axes_loc[1], sy * he.y),
+                                                              v3_scale(o_axes_loc[2], sz * he.z))));
+                        }
+                    }
+                }
+                for (int ax = 0; ax < 3; ++ax)
+                {
+                    double ext = (ax == 0) ? he.x : ((ax == 1) ? he.y : he.z);
+                    pts[idx++] = v3_add(o_pos_loc, v3_scale(o_axes_loc[ax], ext));
+                    pts[idx++] = v3_sub(o_pos_loc, v3_scale(o_axes_loc[ax], ext));
+                }
+
+                for (int p = 0; p < 14; ++p)
+                {
+                    Vec3 q = pts[p];
+                    double signed_dist = v3_dot(v3_sub(q, tri->v0), tri->normal);
+                    // 仅处理穿透在单侧表面厚度的点（防背面误吸）
+                    if (signed_dist <= 0.0 && signed_dist >= -0.35)
+                    {
+                        Vec3 proj = v3_sub(q, v3_scale(tri->normal, signed_dist));
+                        Vec3 cp = closest_pt_on_triangle(proj, tri->v0, tri->v1, tri->v2);
+                        if (v3_len_sq(v3_sub(proj, cp)) <= 0.02 * 0.02)
+                        {
+                            double pen = -signed_dist;
+                            Vec3 w_pt = local_to_world(mesh_body, m_axes, q);
+                            add_contact_unique(out_m, w_pt, pen);
+                            avg_n_loc = v3_add(avg_n_loc, v3_scale(tri->normal, pen));
+                            if (pen > max_pen)
+                                max_pen = pen;
+                        }
                     }
                 }
             }
@@ -279,31 +448,82 @@ bool pcore_mesh_raycast(const PCoreBody *mesh_body, Vec3 orig, Vec3 dir, double 
     double best_t = max_dist;
     Vec3 best_n_loc = {0.0, 1.0, 0.0};
     bool hit = false;
-    // Moller-Trumbore 射线-三角形快速相交算法
-    for (int i = 0; i < asset->triangle_count; ++i)
+
+    if (asset->bvh_nodes && asset->bvh_node_count > 0)
     {
-        const PCoreTriangle *tri = &asset->triangles[i];
-        Vec3 e1 = v3_sub(tri->v1, tri->v0);
-        Vec3 e2 = v3_sub(tri->v2, tri->v0);
-        Vec3 h = v3_cross(d_loc, e2);
-        double a = v3_dot(e1, h);
-        if (fabs(a) <= PCORE_GEOM_EPS)
-            continue;
-        double f = 1.0 / a;
-        Vec3 s = v3_sub(o_loc, tri->v0);
-        double u = f * v3_dot(s, h);
-        if (u < 0.0 || u > 1.0)
-            continue;
-        Vec3 q = v3_cross(s, e1);
-        double v = f * v3_dot(d_loc, q);
-        if (v < 0.0 || u + v > 1.0)
-            continue;
-        double t = f * v3_dot(e2, q);
-        if (t >= 0.0 && t < best_t)
+        int stack[PCORE_BVH_STACK_SIZE];
+        int sp = 0;
+        stack[sp++] = 0;
+        while (sp > 0)
         {
-            best_t = t;
-            best_n_loc = (a < 0.0) ? tri->normal : v3_scale(tri->normal, -1.0);
-            hit = true;
+            const PCoreBVHNode *node = &asset->bvh_nodes[stack[--sp]];
+            double t_near;
+            if (!ray_aabb_local(o_loc, d_loc, &node->aabb, best_t, &t_near))
+                continue;
+            if (node->tri_count > 0)
+            {
+                for (int i = 0; i < node->tri_count; ++i)
+                {
+                    const PCoreTriangle *tri = &asset->triangles[node->right_or_first + i];
+                    Vec3 e1 = v3_sub(tri->v1, tri->v0);
+                    Vec3 e2 = v3_sub(tri->v2, tri->v0);
+                    Vec3 h = v3_cross(d_loc, e2);
+                    double a = v3_dot(e1, h);
+                    if (fabs(a) <= PCORE_GEOM_EPS)
+                        continue;
+                    double f = 1.0 / a;
+                    Vec3 sv = v3_sub(o_loc, tri->v0);
+                    double u = f * v3_dot(sv, h);
+                    if (u < 0.0 || u > 1.0)
+                        continue;
+                    Vec3 q = v3_cross(sv, e1);
+                    double v = f * v3_dot(d_loc, q);
+                    if (v < 0.0 || u + v > 1.0)
+                        continue;
+                    double t = f * v3_dot(e2, q);
+                    if (t >= 0.0 && t < best_t)
+                    {
+                        best_t = t;
+                        best_n_loc = (a < 0.0) ? tri->normal : v3_scale(tri->normal, -1.0);
+                        hit = true;
+                    }
+                }
+            }
+            else if (sp + 2 <= PCORE_BVH_STACK_SIZE)
+            {
+                stack[sp++] = node->left;
+                stack[sp++] = node->right_or_first;
+            }
+        }
+    }
+    else
+    {
+        /* 没有 BVH（构建失败或非网格）：回退全量扫描 */
+        for (int i = 0; i < asset->triangle_count; ++i)
+        {
+            const PCoreTriangle *tri = &asset->triangles[i];
+            Vec3 e1 = v3_sub(tri->v1, tri->v0);
+            Vec3 e2 = v3_sub(tri->v2, tri->v0);
+            Vec3 h = v3_cross(d_loc, e2);
+            double a = v3_dot(e1, h);
+            if (fabs(a) <= PCORE_GEOM_EPS)
+                continue;
+            double f = 1.0 / a;
+            Vec3 sv = v3_sub(o_loc, tri->v0);
+            double u = f * v3_dot(sv, h);
+            if (u < 0.0 || u > 1.0)
+                continue;
+            Vec3 q = v3_cross(sv, e1);
+            double v = f * v3_dot(d_loc, q);
+            if (v < 0.0 || u + v > 1.0)
+                continue;
+            double t = f * v3_dot(e2, q);
+            if (t >= 0.0 && t < best_t)
+            {
+                best_t = t;
+                best_n_loc = (a < 0.0) ? tri->normal : v3_scale(tri->normal, -1.0);
+                hit = true;
+            }
         }
     }
     if (hit)
@@ -325,6 +545,38 @@ bool pcore_mesh_overlap_sphere(const PCoreBody *mesh_body, Vec3 center, double r
         {c_loc.x - radius, c_loc.y - radius, c_loc.z - radius},
         {c_loc.x + radius, c_loc.y + radius, c_loc.z + radius}};
     double r2 = radius * radius;
+
+    if (asset->bvh_nodes && asset->bvh_node_count > 0)
+    {
+        int stack[PCORE_BVH_STACK_SIZE];
+        int sp = 0;
+        stack[sp++] = 0;
+        while (sp > 0)
+        {
+            const PCoreBVHNode *node = &asset->bvh_nodes[stack[--sp]];
+            if (!tri_aabb_overlap(&qbox, &node->aabb))
+                continue;
+            if (node->tri_count > 0)
+            {
+                for (int ti = 0; ti < node->tri_count; ++ti)
+                {
+                    const PCoreTriangle *tri = &asset->triangles[node->right_or_first + ti];
+                    if (!tri_aabb_overlap(&qbox, &tri->aabb))
+                        continue;
+                    Vec3 cp = closest_pt_on_triangle(c_loc, tri->v0, tri->v1, tri->v2);
+                    if (v3_len_sq(v3_sub(c_loc, cp)) <= r2)
+                        return true;
+                }
+            }
+            else if (sp + 2 <= PCORE_BVH_STACK_SIZE)
+            {
+                stack[sp++] = node->left;
+                stack[sp++] = node->right_or_first;
+            }
+        }
+        return false;
+    }
+
     for (int i = 0; i < asset->triangle_count; ++i)
     {
         const PCoreTriangle *tri = &asset->triangles[i];

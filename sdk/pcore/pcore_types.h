@@ -59,6 +59,16 @@ typedef struct
     const struct PCoreShapeAsset *child_asset;
 } PCoreCompoundChild;
 
+/* 三角网格的扁平 BVH 节点。内部节点：tri_count == 0，left / right_or_first 是子节点下标
+   叶子节点：tri_count  > 0，right_or_first 是 asset->triangles 里的起始下标 */
+typedef struct
+{
+    PCoreAABB aabb;
+    int left;
+    int right_or_first;
+    int tri_count;
+} PCoreBVHNode;
+
 /* 凸包面：局部空间半空间 n·x <= offset，n 指向凸包外部。
    命名有意避开已有的 PCorePlane（那是世界的无限大平面）。 */
 typedef struct
@@ -76,6 +86,8 @@ typedef struct PCoreShapeAsset
     Vec3 half_extents;
     PCoreTriangle *triangles;
     int triangle_count;
+    PCoreBVHNode *bvh_nodes; /* 扁平 BVH（仅三角网格） */
+    int bvh_node_count;
     Vec3 *convex_verts;
     int convex_vert_count;
     /* 凸包的棱（顶点索引对，2 * convex_edge_count 个）。
@@ -122,6 +134,9 @@ typedef struct
     Quat rot;
     Vec3 ang_mom;
     Vec3 torque;
+    /* Split Impulse 用的伪速度：只用来把穿透推开，步末清零，绝不污染 mom / ang_mom */
+    Vec3 pseudo_vel;
+    Vec3 pseudo_ang_vel;
     double mass;
     double radius;
     Vec3 half_extents;
@@ -219,6 +234,7 @@ typedef struct
     double acc_jn;
     double acc_jt1;
     double acc_jt2;
+    double acc_push; /* Split Impulse 的伪冲量累计（非负钳位，不参与真实动量） */
 } PCoreContactPoint;
 
 typedef struct

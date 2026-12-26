@@ -16,10 +16,18 @@ typedef struct PCoreWorld
     int joint_count;
     int free_joints[PCORE_MAX_JOINTS];
     int free_joint_count;
-    PCoreManifold manifolds[PCORE_MAX_BODIES * 4];
+    /* 接触流形双缓冲：manifolds / prev_manifolds 是指向下面两块的指针，
+       外部代码 w->manifolds[i] 的写法完全不变，但每帧不再需要 memcpy */
+    PCoreManifold manifold_bufs[2][PCORE_MAX_BODIES * PCORE_MANIFOLD_CAP_MULT];
+    int cur_manifold_buf;
+    PCoreManifold *manifolds;
+    PCoreManifold *prev_manifolds;
     int manifold_count;
-    PCoreManifold prev_manifolds[PCORE_MAX_BODIES * 4];
     int prev_manifold_count;
+    /* 持久化 SAP：索引数组跨帧复用，靠插入排序吃到帧间连贯性 */
+    int sap_indices[PCORE_MAX_BODIES];
+    int sap_count;
+    bool sap_member[PCORE_MAX_BODIES];
     /* 平方反比引力源（可选，与标量 gravity 叠加使用） */
     PCoreGravitySource gravity_sources[PCORE_MAX_GRAVITY_SOURCES];
     int gravity_source_count;

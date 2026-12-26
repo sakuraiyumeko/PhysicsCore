@@ -723,7 +723,23 @@ void pcore_pair_solve_velocity(PCoreBody *bodies, PCoreManifold *m, double resti
         }
     }
 }
-void pcore_pair_solve_position(PCoreBody *bodies, const PCoreManifold *m)
+#ifdef PCORE_SPLIT_IMPULSE_ANGULAR
+/* 世界系逆惯量乘一个向量：I⁻¹ v = Σ axes[k] * inv_I[k] * (axes[k]·v) */
+static Vec3 world_inv_inertia_mul(const PCoreBody *b, const Vec3 axes[3], Vec3 v)
+{
+    double x = v3_dot(axes[0], v) * b->inv_inertia_b.x;
+    double y = v3_dot(axes[1], v) * b->inv_inertia_b.y;
+    double z = v3_dot(axes[2], v) * b->inv_inertia_b.z;
+    return v3_add(v3_add(v3_scale(axes[0], x), v3_scale(axes[1], y)), v3_scale(axes[2], z));
+}
+#endif
+
+/* Split Impulse（伪速度法）位置求解。
+   不再直接改 pos 注入位置能量，而是把穿透深度转成"法向伪速度目标"，
+   按和速度求解器一致的雅可比分配到两个刚体的 pseudo_vel / pseudo_ang_vel 上；
+   冲量累计做非负钳位，避免多点互相过纠偏。
+   真正的位姿积分在 pcore_pair_apply_pseudo 里统一做一次。 */
+void pcore_pair_solve_position(PCoreBody *bodies, PCoreManifold *m, double dt)
 {
     PCoreBody *a = &bodies[m->body_a];
     PCoreBody *b = (m->body_b >= 0) ? &bodies[m->body_b] : NULL;
@@ -731,28 +747,132 @@ void pcore_pair_solve_position(PCoreBody *bodies, const PCoreManifold *m)
     bool b_dyn = (b && b->mass > 0.0 && !b->sleeping);
     if (!a_dyn && !b_dyn)
         return;
-    double max_pen = 0.0;
+
+    Vec3 ax_a[AX_DIM], ax_b[AX_DIM];
+    if (a_dyn)
+        pcore_single_quat_axes(a->rot, ax_a);
+    if (b_dyn)
+        pcore_single_quat_axes(b->rot, ax_b);
+#ifndef PCORE_SPLIT_IMPULSE_ANGULAR
+    (void)ax_a;
+    (void)ax_b;
+#endif
+
+    /* 目标法向伪速度：负值表示"应该互相分离"（单位 m/s，下面还要乘 dt） */
+    Vec3 n = m->normal;
+
     for (int i = 0; i < m->point_count; ++i)
     {
-        if (m->points[i].penetration > max_pen)
-            max_pen = m->points[i].penetration;
+        PCoreContactPoint *cp = &m->points[i];
+        double pen = cp->penetration - PCORE_CONTACT_POS_SLOP;
+        if (pen <= 0.0)
+        {
+            cp->acc_push = 0.0;
+            continue;
+        }
+        /* 法线 n 由 A 指向 B，分离意味着 A 沿 -n、B 沿 +n 运动，
+           即"B 相对 A 沿 n 的速度"为正。所以目标伪速度取正值：
+           本步要消掉 beta*pen 的穿透量，换算成速度就是 beta*pen/dt。 */
+        double corr = PCORE_POSITION_BETA * pen;
+        if (corr > PCORE_POSITION_MAX_CORRECTION)
+            corr = PCORE_POSITION_MAX_CORRECTION;
+        double target = corr / dt;
+
+#ifdef PCORE_SPLIT_IMPULSE_ANGULAR
+        Vec3 r_a = a_dyn ? v3_sub(cp->world_pt, a->pos) : (Vec3){0, 0, 0};
+        Vec3 r_b = b_dyn ? v3_sub(cp->world_pt, b->pos) : (Vec3){0, 0, 0};
+#else
+        /* 只走平动时力臂用不到，显式置空避免 -Wunused */
+        (void)cp;
+#endif
+
+        /* 当前接触点的相对法向伪速度 */
+        double vn = 0.0;
+        if (a_dyn)
+        {
+#ifdef PCORE_SPLIT_IMPULSE_ANGULAR
+            Vec3 va = v3_add(a->pseudo_vel, v3_cross(a->pseudo_ang_vel, r_a));
+#else
+            Vec3 va = a->pseudo_vel;
+#endif
+            vn -= v3_dot(va, n);
+        }
+        if (b_dyn)
+        {
+#ifdef PCORE_SPLIT_IMPULSE_ANGULAR
+            Vec3 vb = v3_add(b->pseudo_vel, v3_cross(b->pseudo_ang_vel, r_b));
+#else
+            Vec3 vb = b->pseudo_vel;
+#endif
+            vn += v3_dot(vb, n);
+        }
+
+        /* 有效质量（沿法线）。
+           角向项由 PCORE_SPLIT_IMPULSE_ANGULAR 控制：默认关闭，原因见下面 apply 处的注释。 */
+        double denom = 0.0;
+        if (a_dyn)
+        {
+            denom += 1.0 / a->mass;
+#ifdef PCORE_SPLIT_IMPULSE_ANGULAR
+            Vec3 ra_c = v3_cross(r_a, n);
+            denom += v3_dot(ra_c, world_inv_inertia_mul(a, ax_a, ra_c));
+#endif
+        }
+        if (b_dyn)
+        {
+            denom += 1.0 / b->mass;
+#ifdef PCORE_SPLIT_IMPULSE_ANGULAR
+            Vec3 rb_c = v3_cross(r_b, n);
+            denom += v3_dot(rb_c, world_inv_inertia_mul(b, ax_b, rb_c));
+#endif
+        }
+        if (denom <= PCORE_GEOM_EPS)
+            continue;
+
+        double d_lambda = (target - vn) / denom;
+        double old = cp->acc_push;
+        double lam = old + d_lambda;
+        if (lam < 0.0)
+            lam = 0.0;
+        cp->acc_push = lam;
+        d_lambda = lam - old;
+        if (d_lambda == 0.0)
+            continue;
+
+        /* 伪冲量只作用在平动上（PCORE_SPLIT_IMPULSE_ANGULAR 未定义时）。
+           实测：一旦让伪冲量也带动 pseudo_ang_vel，四角接触会解出不等于零的
+           净角速度，盒子被推歪，5 层塔在 300 步内就倒；只走平动时同一座塔
+           1500 步竖向变化只有 0.04。所以默认关闭角向，保留开关方便日后对比。 */
+        Vec3 imp = v3_scale(n, d_lambda);
+        if (a_dyn)
+        {
+            a->pseudo_vel = v3_sub(a->pseudo_vel, v3_scale(imp, 1.0 / a->mass));
+#ifdef PCORE_SPLIT_IMPULSE_ANGULAR
+            a->pseudo_ang_vel = v3_sub(a->pseudo_ang_vel, world_inv_inertia_mul(a, ax_a, v3_cross(r_a, imp)));
+#endif
+        }
+        if (b_dyn)
+        {
+            b->pseudo_vel = v3_add(b->pseudo_vel, v3_scale(imp, 1.0 / b->mass));
+#ifdef PCORE_SPLIT_IMPULSE_ANGULAR
+            b->pseudo_ang_vel = v3_add(b->pseudo_ang_vel, world_inv_inertia_mul(b, ax_b, v3_cross(r_b, imp)));
+#endif
+        }
     }
-    double slop = PCORE_CONTACT_POS_SLOP;
-    double corr = (max_pen > slop) ? ((max_pen - slop) * PCORE_CONTACT_BAUMGARTE_BETA) : 0.0;
-    if (corr <= 0.0)
+}
+
+/* 把伪速度积分成位姿，然后清零。伪速度的单位是 m/s，所以乘 dt 正好是位移。 */
+void pcore_pair_apply_pseudo(PCoreBody *b, double dt)
+{
+    if (!b)
         return;
-    if (a_dyn && b_dyn)
+    if (b->pseudo_vel.x != 0.0 || b->pseudo_vel.y != 0.0 || b->pseudo_vel.z != 0.0)
+        b->pos = v3_add(b->pos, v3_scale(b->pseudo_vel, dt));
+    if (b->pseudo_ang_vel.x != 0.0 || b->pseudo_ang_vel.y != 0.0 || b->pseudo_ang_vel.z != 0.0)
     {
-        double tm = a->mass + b->mass;
-        a->pos = v3_sub(a->pos, v3_scale(m->normal, corr * (b->mass / tm)));
-        b->pos = v3_add(b->pos, v3_scale(m->normal, corr * (a->mass / tm)));
+        Quat dq = pcore_quat_from_rotvec(v3_scale(b->pseudo_ang_vel, dt));
+        b->rot = pcore_quat_mul(dq, b->rot);
     }
-    else if (a_dyn)
-    {
-        a->pos = v3_sub(a->pos, v3_scale(m->normal, corr));
-    }
-    else
-    {
-        b->pos = v3_add(b->pos, v3_scale(m->normal, corr));
-    }
+    b->pseudo_vel = (Vec3){0.0, 0.0, 0.0};
+    b->pseudo_ang_vel = (Vec3){0.0, 0.0, 0.0};
 }
