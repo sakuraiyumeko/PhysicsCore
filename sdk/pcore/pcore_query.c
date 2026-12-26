@@ -4,14 +4,7 @@
 #include "pcore_convex.h"
 #include <math.h>
 #include <string.h>
-
-static inline Vec3 v3_sub(Vec3 a, Vec3 b) { return (Vec3){a.x - b.x, a.y - b.y, a.z - b.z}; }
-static inline Vec3 v3_add(Vec3 a, Vec3 b) { return (Vec3){a.x + b.x, a.y + b.y, a.z + b.z}; }
-static inline Vec3 v3_scale(Vec3 a, double s) { return (Vec3){a.x * s, a.y * s, a.z * s}; }
-static inline double v3_dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-static inline double v3_len_sq(Vec3 a) { return v3_dot(a, a); }
-static inline double v3_len(Vec3 a) { return sqrt(v3_len_sq(a)); }
-static inline double clamp_d(double v, double lo, double hi) { return (v < lo) ? lo : ((v > hi) ? hi : v); }
+#include "pcore_math.h"
 
 static bool ray_sphere(Vec3 orig, Vec3 dir, Vec3 center, double radius, double max_dist, double *out_t, Vec3 *out_n)
 {

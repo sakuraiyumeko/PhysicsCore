@@ -2,44 +2,44 @@
 #include "pcore_single.h"
 #include <math.h>
 #include <string.h>
+#include "pcore_math.h"
 
 #define GJK_MAX_ITERS 48
 #define EPA_MAX_ITERS 48
 #define EPA_MAX_FACES 128
-#define EPA_TOLERANCE 1e-5
+#define EPA_TOLERANCE_MIN 1e-9
+#define EPA_TOLERANCE_REL 1e-6
+#define EPA_PEN_FLOOR_REL 0.01
+#define EPA_PEN_FLOOR_MAX 1e-3
 #define CONVEX_EPS 1e-12
 
-static inline Vec3 v3_add(Vec3 a, Vec3 b) { return (Vec3){a.x + b.x, a.y + b.y, a.z + b.z}; }
-static inline Vec3 v3_sub(Vec3 a, Vec3 b) { return (Vec3){a.x - b.x, a.y - b.y, a.z - b.z}; }
-static inline Vec3 v3_scale(Vec3 a, double s) { return (Vec3){a.x * s, a.y * s, a.z * s}; }
-static inline double v3_dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-static inline double v3_len_sq(Vec3 a) { return v3_dot(a, a); }
-static inline double v3_len(Vec3 a) { return sqrt(v3_len_sq(a)); }
-static inline Vec3 v3_cross(Vec3 a, Vec3 b)
+/* 参与碰撞的两个物体的特征尺度：各自包围盒半尺寸最大分量之和。
+   极小几何体（毫米级）如果沿用 1e-5 的绝对容差，EPA 会立刻判定收敛并给出
+   粗得离谱的穿透量，所以容差和退化穿透量都按尺度缩放。 */
+static double body_char_scale(const PCoreBody *b)
 {
-    return (Vec3){a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+    double m = fmax(b->half_extents.x, fmax(b->half_extents.y, b->half_extents.z));
+    if (b->shape == PCORE_SHAPE_SPHERE && b->radius > m)
+        m = b->radius;
+    return m;
 }
 
-static void build_tangent_basis(Vec3 n, Vec3 *t1, Vec3 *t2)
+static double pair_char_scale(const PCoreBody *a, const PCoreBody *b)
 {
-    Vec3 up = (fabs(n.x) < 0.7) ? (Vec3){1.0, 0.0, 0.0} : (Vec3){0.0, 1.0, 0.0};
-    Vec3 a = v3_cross(n, up);
-    double l = v3_len(a);
-    *t1 = (l > CONVEX_EPS) ? v3_scale(a, 1.0 / l) : (Vec3){1.0, 0.0, 0.0};
-    *t2 = v3_cross(n, *t1);
+    double s = body_char_scale(a) + body_char_scale(b);
+    return (s < 1e-6) ? 1e-6 : s;
 }
 
-static inline Vec3 local_to_world(const PCoreBody *b, const Vec3 axes[3], Vec3 p)
+static inline double epa_tolerance_for(double char_scale)
 {
-    return (Vec3){
-        b->pos.x + axes[0].x * p.x + axes[1].x * p.y + axes[2].x * p.z,
-        b->pos.y + axes[0].y * p.x + axes[1].y * p.y + axes[2].y * p.z,
-        b->pos.z + axes[0].z * p.x + axes[1].z * p.y + axes[2].z * p.z};
+    double t = EPA_TOLERANCE_REL * char_scale;
+    return (t > EPA_TOLERANCE_MIN) ? t : EPA_TOLERANCE_MIN;
 }
 
-static inline Vec3 dir_world_to_local(const Vec3 axes[3], Vec3 d)
+static inline double epa_pen_floor_for(double char_scale)
 {
-    return (Vec3){v3_dot(d, axes[0]), v3_dot(d, axes[1]), v3_dot(d, axes[2])};
+    double f = EPA_PEN_FLOOR_REL * char_scale;
+    return (f < EPA_PEN_FLOOR_MAX) ? f : EPA_PEN_FLOOR_MAX;
 }
 
 static Vec3 convex_support(const PCoreBody *b, const Vec3 axes[3], Vec3 dir)
@@ -287,6 +287,8 @@ static bool epa_penetration(const PCoreBody *a, const Vec3 ax_a[3],
                             SupportPt simplex[4], int simplex_n,
                             Vec3 *out_normal, double *out_pen, Vec3 *out_contact)
 {
+    double char_scale = pair_char_scale(a, b);
+    double epa_tol = epa_tolerance_for(char_scale);
     if (simplex_n < 4)
     {
         Vec3 fallback_dirs[6] = {
@@ -327,7 +329,7 @@ static bool epa_penetration(const PCoreBody *a, const Vec3 ax_a[3],
         SupportPt p_new = minkowski_support(a, ax_a, b, ax_b, search_dir);
         double d_new = v3_dot(p_new.p, search_dir);
 
-        if (d_new - faces[best_f].dist <= EPA_TOLERANCE || face_count + 8 >= EPA_MAX_FACES)
+        if (d_new - faces[best_f].dist <= epa_tol || face_count + 8 >= EPA_MAX_FACES)
         {
             EpaFace *bf = &faces[best_f];
             Vec3 proj = v3_scale(bf->normal, bf->dist);
@@ -347,7 +349,7 @@ static bool epa_penetration(const PCoreBody *a, const Vec3 ax_a[3],
             Vec3 pt_a = v3_add(v3_scale(bf->v[0].a, u), v3_add(v3_scale(bf->v[1].a, v), v3_scale(bf->v[2].a, w)));
             Vec3 pt_b = v3_add(v3_scale(bf->v[0].b, u), v3_add(v3_scale(bf->v[1].b, v), v3_scale(bf->v[2].b, w)));
             *out_normal = bf->normal;
-            *out_pen = (bf->dist > 0.0) ? bf->dist : 0.001;
+            *out_pen = (bf->dist > 0.0) ? bf->dist : epa_pen_floor_for(char_scale);
             *out_contact = v3_scale(v3_add(pt_a, pt_b), 0.5);
             return true;
         }
@@ -419,7 +421,7 @@ bool pcore_convex_detect_bodies(const PCoreBody *a, int idx_a,
         Vec3 pa = convex_support(a, ax_a, normal);
         Vec3 pb = convex_support(b, ax_b, v3_scale(normal, -1.0));
         contact_pt = v3_scale(v3_add(pa, pb), 0.5);
-        pen = 1e-3;
+        pen = epa_pen_floor_for(pair_char_scale(a, b));
     }
     memset(out_m, 0, sizeof(PCoreManifold));
     out_m->body_a = idx_a;

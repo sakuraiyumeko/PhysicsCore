@@ -2,6 +2,11 @@
 #include "pcore_single.h"
 #include <math.h>
 #include <stddef.h>
+#include "pcore_math.h"
+
+/* 关节位置纠偏：平移 / 铰链轴 / 滑块单体的纠偏比例，以及滑块双体的旋转纠偏比例 */
+#define PCORE_JOINT_POS_BETA 0.35
+#define PCORE_JOINT_SLIDER_ROT_BETA 0.25
 
 #define PI_VAL 3.14159265358979323846
 
@@ -13,36 +18,11 @@ enum
     AX_DIM = 3
 };
 
-static inline Vec3 v3_add(Vec3 a, Vec3 b) { return (Vec3){a.x + b.x, a.y + b.y, a.z + b.z}; }
-static inline Vec3 v3_sub(Vec3 a, Vec3 b) { return (Vec3){a.x - b.x, a.y - b.y, a.z - b.z}; }
-static inline Vec3 v3_scale(Vec3 a, double s) { return (Vec3){a.x * s, a.y * s, a.z * s}; }
-static inline double v3_dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-static inline Vec3 v3_cross(Vec3 a, Vec3 b)
-{
-    return (Vec3){a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
-}
-static inline double v3_len(Vec3 a) { return sqrt(v3_dot(a, a)); }
-static inline Vec3 v3_norm(Vec3 a)
-{
-    double l = v3_len(a);
-    return (l > 1e-12) ? v3_scale(a, 1.0 / l) : (Vec3){0.0, 1.0, 0.0};
-}
-static inline double clamp_d(double v, double lo, double hi)
-{
-    return (v < lo) ? lo : ((v > hi) ? hi : v);
-}
-
 static void build_axis_tangents(Vec3 axis, Vec3 *t1, Vec3 *t2)
 {
     Vec3 ref = (fabs(axis.x) < 0.7) ? (Vec3){1.0, 0.0, 0.0} : (Vec3){0.0, 1.0, 0.0};
     *t1 = v3_norm(v3_cross(axis, ref));
     *t2 = v3_cross(axis, *t1);
-}
-
-static Vec3 local_to_world_vec(const Vec3 axes[AX_DIM], Vec3 local)
-{
-    return v3_add(v3_add(v3_scale(axes[AX_X], local.x), v3_scale(axes[AX_Y], local.y)),
-                  v3_scale(axes[AX_Z], local.z));
 }
 
 static double angular_inv_inertia_along_dir(const PCoreBody *b, const Vec3 axes[AX_DIM], Vec3 dir)
@@ -153,9 +133,9 @@ static double compute_1d_impulse_si(double vrel_ba, double inv_mass, double pos_
 
 static double compute_hinge_angle(const PCoreBody *b, const Vec3 ax_a[AX_DIM], const Vec3 ax_b[AX_DIM], const PCoreJoint *j)
 {
-    Vec3 ha = v3_norm(local_to_world_vec(ax_a, j->data.hinge.local_axis_a));
-    Vec3 ref_a = local_to_world_vec(ax_a, j->data.hinge.local_ref_a);
-    Vec3 ref_b = b ? local_to_world_vec(ax_b, j->data.hinge.local_ref_b) : j->data.hinge.local_ref_b;
+    Vec3 ha = v3_norm(dir_local_to_world(ax_a, j->data.hinge.local_axis_a));
+    Vec3 ref_a = dir_local_to_world(ax_a, j->data.hinge.local_ref_a);
+    Vec3 ref_b = b ? dir_local_to_world(ax_b, j->data.hinge.local_ref_b) : j->data.hinge.local_ref_b;
 
     // 投影到垂直于铰链轴 ha 的平面内计算有符号夹角
     ref_a = v3_sub(ref_a, v3_scale(ha, v3_dot(ref_a, ha)));
@@ -224,7 +204,7 @@ static void solve_hinge_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
     solve_ball_3d(a, b, a_dyn, b_dyn, ax_a, ax_b, r_a, r_b, diff,
                   j->frequency_hz, j->damping, j->data.hinge.acc_j, dt);
 
-    Vec3 ha = v3_norm(local_to_world_vec(ax_a, j->data.hinge.local_axis_a));
+    Vec3 ha = v3_norm(dir_local_to_world(ax_a, j->data.hinge.local_axis_a));
     Vec3 t1, t2;
     build_axis_tangents(ha, &t1, &t2);
     Vec3 tangents[2] = {t1, t2};
@@ -315,7 +295,7 @@ static void solve_slider_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
         }
     }
     // 2. 锁定垂直于导轨的 2 个平移自由度
-    Vec3 rail = b ? v3_norm(local_to_world_vec(ax_b, j->data.slider.local_axis_b))
+    Vec3 rail = b ? v3_norm(dir_local_to_world(ax_b, j->data.slider.local_axis_b))
                   : v3_norm(j->data.slider.local_axis_b);
     Vec3 t1, t2;
     build_axis_tangents(rail, &t1, &t2);
@@ -430,7 +410,7 @@ void pcore_joint_solve_velocity(PCoreBody *bodies, PCoreJoint *j, double dt)
     pcore_single_quat_axes(a->rot, ax_a);
     if (a_dyn)
     {
-        r_a = local_to_world_vec(ax_a, j->local_anchor_a);
+        r_a = dir_local_to_world(ax_a, j->local_anchor_a);
         world_a = v3_add(a->pos, r_a);
     }
     else
@@ -442,7 +422,7 @@ void pcore_joint_solve_velocity(PCoreBody *bodies, PCoreJoint *j, double dt)
         pcore_single_quat_axes(b->rot, ax_b);
         if (b_dyn)
         {
-            r_b = local_to_world_vec(ax_b, j->local_anchor_b);
+            r_b = dir_local_to_world(ax_b, j->local_anchor_b);
             world_b = v3_add(b->pos, r_b);
         }
         else
@@ -489,7 +469,7 @@ void pcore_joint_solve_position(PCoreBody *bodies, const PCoreJoint *j)
     pcore_single_quat_axes(a->rot, ax_a);
     if (a_dyn)
     {
-        r_a = local_to_world_vec(ax_a, j->local_anchor_a);
+        r_a = dir_local_to_world(ax_a, j->local_anchor_a);
         world_a = v3_add(a->pos, r_a);
     }
     else
@@ -501,7 +481,7 @@ void pcore_joint_solve_position(PCoreBody *bodies, const PCoreJoint *j)
         pcore_single_quat_axes(b->rot, ax_b);
         if (b_dyn)
         {
-            r_b = local_to_world_vec(ax_b, j->local_anchor_b);
+            r_b = dir_local_to_world(ax_b, j->local_anchor_b);
             world_b = v3_add(b->pos, r_b);
         }
         else
@@ -519,7 +499,7 @@ void pcore_joint_solve_position(PCoreBody *bodies, const PCoreJoint *j)
     {
         if (j->type == PCORE_JOINT_BALL || j->type == PCORE_JOINT_HINGE)
         {
-            corr = v3_scale(diff, 0.35);
+            corr = v3_scale(diff, PCORE_JOINT_POS_BETA);
         }
         else if (j->type == PCORE_JOINT_DISTANCE)
         {
@@ -529,16 +509,16 @@ void pcore_joint_solve_position(PCoreBody *bodies, const PCoreJoint *j)
             double err = cur_len - j->data.dist.rest_length;
             if (j->tension_only && err <= 0.0)
                 return;
-            corr = v3_scale(diff, (err / cur_len) * 0.35);
+            corr = v3_scale(diff, (err / cur_len) * PCORE_JOINT_POS_BETA);
         }
     }
     if (j->type == PCORE_JOINT_SLIDER)
     {
-        Vec3 rail = b ? v3_norm(local_to_world_vec(ax_b, j->data.slider.local_axis_b))
+        Vec3 rail = b ? v3_norm(dir_local_to_world(ax_b, j->data.slider.local_axis_b))
                       : v3_norm(j->data.slider.local_axis_b);
         double along = v3_dot(diff, rail);
         Vec3 perp_err = v3_sub(diff, v3_scale(rail, along));
-        corr = v3_scale(perp_err, 0.35);
+        corr = v3_scale(perp_err, PCORE_JOINT_POS_BETA);
         // 滑块行程限位位置纠偏
         if (j->enable_limit && j->lower_limit <= j->upper_limit)
         {
@@ -548,7 +528,7 @@ void pcore_joint_solve_position(PCoreBody *bodies, const PCoreJoint *j)
             else if (along > j->upper_limit)
                 limit_err = along - j->upper_limit;
             if (fabs(limit_err) > 1e-5)
-                corr = v3_add(corr, v3_scale(rail, limit_err * 0.35));
+                corr = v3_add(corr, v3_scale(rail, limit_err * PCORE_JOINT_POS_BETA));
         }
     }
     if (a_dyn && b_dyn)
@@ -567,8 +547,8 @@ void pcore_joint_solve_position(PCoreBody *bodies, const PCoreJoint *j)
     }
     if (j->type == PCORE_JOINT_HINGE)
     {
-        Vec3 ha = v3_norm(local_to_world_vec(ax_a, j->data.hinge.local_axis_a));
-        Vec3 hb = b ? v3_norm(local_to_world_vec(ax_b, j->data.hinge.local_axis_b)) : v3_norm(j->data.hinge.local_axis_b);
+        Vec3 ha = v3_norm(dir_local_to_world(ax_a, j->data.hinge.local_axis_a));
+        Vec3 hb = b ? v3_norm(dir_local_to_world(ax_b, j->data.hinge.local_axis_b)) : v3_norm(j->data.hinge.local_axis_b);
         Vec3 axis_err = v3_cross(ha, hb);
         // 铰链角度限位位置纠偏
         if (j->enable_limit && j->lower_limit <= j->upper_limit)
@@ -585,16 +565,16 @@ void pcore_joint_solve_position(PCoreBody *bodies, const PCoreJoint *j)
         if (a_dyn && b_dyn)
         {
             double tm = a->mass + b->mass;
-            quat_integrate_small_angle(&a->rot, v3_scale(axis_err, 0.35 * (b->mass / tm)));
-            quat_integrate_small_angle(&b->rot, v3_scale(axis_err, -0.35 * (a->mass / tm)));
+            quat_integrate_small_angle(&a->rot, v3_scale(axis_err, PCORE_JOINT_POS_BETA * (b->mass / tm)));
+            quat_integrate_small_angle(&b->rot, v3_scale(axis_err, -PCORE_JOINT_POS_BETA * (a->mass / tm)));
         }
         else if (a_dyn)
         {
-            quat_integrate_small_angle(&a->rot, v3_scale(axis_err, 0.35));
+            quat_integrate_small_angle(&a->rot, v3_scale(axis_err, PCORE_JOINT_POS_BETA));
         }
         else
         {
-            quat_integrate_small_angle(&b->rot, v3_scale(axis_err, -0.35));
+            quat_integrate_small_angle(&b->rot, v3_scale(axis_err, -PCORE_JOINT_POS_BETA));
         }
     }
     else if (j->type == PCORE_JOINT_SLIDER && b)
@@ -605,23 +585,23 @@ void pcore_joint_solve_position(PCoreBody *bodies, const PCoreJoint *j)
         if (a_dyn && b_dyn)
         {
             double tm = a->mass + b->mass;
-            quat_integrate_small_angle(&a->rot, v3_scale(rot_err, 0.25 * (b->mass / tm)));
-            quat_integrate_small_angle(&b->rot, v3_scale(rot_err, -0.25 * (a->mass / tm)));
+            quat_integrate_small_angle(&a->rot, v3_scale(rot_err, PCORE_JOINT_SLIDER_ROT_BETA * (b->mass / tm)));
+            quat_integrate_small_angle(&b->rot, v3_scale(rot_err, -PCORE_JOINT_SLIDER_ROT_BETA * (a->mass / tm)));
         }
         else if (a_dyn)
         {
-            quat_integrate_small_angle(&a->rot, v3_scale(rot_err, 0.25));
+            quat_integrate_small_angle(&a->rot, v3_scale(rot_err, PCORE_JOINT_SLIDER_ROT_BETA));
         }
         else
         {
-            quat_integrate_small_angle(&b->rot, v3_scale(rot_err, -0.25));
+            quat_integrate_small_angle(&b->rot, v3_scale(rot_err, -PCORE_JOINT_SLIDER_ROT_BETA));
         }
     }
     else if (j->type == PCORE_JOINT_SLIDER && !b && a_dyn)
     {
-        Vec3 ha = v3_norm(local_to_world_vec(ax_a, j->data.slider.local_axis_a));
+        Vec3 ha = v3_norm(dir_local_to_world(ax_a, j->data.slider.local_axis_a));
         Vec3 hw = v3_norm(j->data.slider.local_axis_b);
         Vec3 axis_err = v3_cross(ha, hw);
-        quat_integrate_small_angle(&a->rot, v3_scale(axis_err, 0.35));
+        quat_integrate_small_angle(&a->rot, v3_scale(axis_err, PCORE_JOINT_POS_BETA));
     }
 }

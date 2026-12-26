@@ -6,6 +6,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include "pcore_math.h"
 
 #define PCORE_PI 3.14159265358979323846
 #define PCORE_EPSILON 1e-12
@@ -39,16 +40,6 @@ enum
 };
 
 /* 引力源用到的最小向量运算 */
-static inline Vec3 v3_sub(Vec3 a, Vec3 b) { return (Vec3){a.x - b.x, a.y - b.y, a.z - b.z}; }
-static inline Vec3 v3_scale(Vec3 a, double s) { return (Vec3){a.x * s, a.y * s, a.z * s}; }
-static inline double v3_dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-static inline double v3_len_sq(Vec3 a) { return v3_dot(a, a); }
-static inline double v3_len(Vec3 a) { return sqrt(v3_len_sq(a)); }
-static inline Vec3 v3_cross(Vec3 a, Vec3 b)
-{
-    return (Vec3){a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
-}
-
 static inline int pair_idx(int a, int b)
 {
     if (a < b)

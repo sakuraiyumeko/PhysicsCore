@@ -2,56 +2,10 @@
 #include "pcore_single.h"
 #include <math.h>
 #include <string.h>
+#include "pcore_math.h"
 
 #define MESH_EPS 1e-12
 #define MESH_TRI_PAD 0.01
-
-static inline Vec3 v3_add(Vec3 a, Vec3 b) { return (Vec3){a.x + b.x, a.y + b.y, a.z + b.z}; }
-static inline Vec3 v3_sub(Vec3 a, Vec3 b) { return (Vec3){a.x - b.x, a.y - b.y, a.z - b.z}; }
-static inline Vec3 v3_scale(Vec3 a, double s) { return (Vec3){a.x * s, a.y * s, a.z * s}; }
-static inline double v3_dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-static inline double v3_len_sq(Vec3 a) { return v3_dot(a, a); }
-static inline double v3_len(Vec3 a) { return sqrt(v3_len_sq(a)); }
-static inline Vec3 v3_cross(Vec3 a, Vec3 b)
-{
-    return (Vec3){a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
-}
-
-static void build_tangent_basis(Vec3 n, Vec3 *t1, Vec3 *t2)
-{
-    Vec3 up = (fabs(n.x) < 0.7) ? (Vec3){1.0, 0.0, 0.0} : (Vec3){0.0, 1.0, 0.0};
-    Vec3 a = v3_cross(n, up);
-    double l = v3_len(a);
-    *t1 = (l > MESH_EPS) ? v3_scale(a, 1.0 / l) : (Vec3){1.0, 0.0, 0.0};
-    *t2 = v3_cross(n, *t1);
-}
-
-static inline Vec3 local_to_world(const PCoreBody *b, const Vec3 axes[3], Vec3 p)
-{
-    return (Vec3){
-        b->pos.x + axes[0].x * p.x + axes[1].x * p.y + axes[2].x * p.z,
-        b->pos.y + axes[0].y * p.x + axes[1].y * p.y + axes[2].y * p.z,
-        b->pos.z + axes[0].z * p.x + axes[1].z * p.y + axes[2].z * p.z};
-}
-
-static inline Vec3 world_to_local(const PCoreBody *b, const Vec3 axes[3], Vec3 p)
-{
-    Vec3 d = v3_sub(p, b->pos);
-    return (Vec3){v3_dot(d, axes[0]), v3_dot(d, axes[1]), v3_dot(d, axes[2])};
-}
-
-static inline Vec3 dir_local_to_world(const Vec3 axes[3], Vec3 d)
-{
-    return (Vec3){
-        axes[0].x * d.x + axes[1].x * d.y + axes[2].x * d.z,
-        axes[0].y * d.x + axes[1].y * d.y + axes[2].y * d.z,
-        axes[0].z * d.x + axes[1].z * d.y + axes[2].z * d.z};
-}
-
-static inline Vec3 dir_world_to_local(const Vec3 axes[3], Vec3 d)
-{
-    return (Vec3){v3_dot(d, axes[0]), v3_dot(d, axes[1]), v3_dot(d, axes[2])};
-}
 
 // 空间点到三角形最近点（Ericson Voronoi 区域法）
 static Vec3 closest_pt_on_triangle(Vec3 p, Vec3 a, Vec3 b, Vec3 c)

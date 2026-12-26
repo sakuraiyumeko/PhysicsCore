@@ -1,5 +1,6 @@
 #include "pcore_single.h"
 #include <math.h>
+#include "pcore_math.h"
 enum
 {
     AX_X = 0,
@@ -7,15 +8,6 @@ enum
     AX_Z = 2,
     AX_DIM = 3
 };
-static inline Vec3 v3_add(Vec3 a, Vec3 b) { return (Vec3){a.x + b.x, a.y + b.y, a.z + b.z}; }
-static inline Vec3 v3_scale(Vec3 a, double s) { return (Vec3){a.x * s, a.y * s, a.z * s}; }
-static inline Vec3 v3_sub(Vec3 a, Vec3 b) { return (Vec3){a.x - b.x, a.y - b.y, a.z - b.z}; }
-static inline double v3_dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-static inline Vec3 v3_cross(Vec3 a, Vec3 b)
-{
-    return (Vec3){a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
-}
-static inline double v3_len(Vec3 a) { return sqrt(v3_dot(a, a)); }
 void pcore_single_quat_axes(Quat q, Vec3 axes[AX_DIM])
 {
     double xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z;
@@ -88,9 +80,19 @@ static double compute_projected_area(const PCoreBody *b, const Vec3 axes[AX_DIM]
         double sin_theta = sqrt((1.0 - cos_theta * cos_theta > 0.0) ? (1.0 - cos_theta * cos_theta) : 0.0);
         return circle_area + side_area * sin_theta;
     }
-    double ax = 4.0 * b->half_extents.y * b->half_extents.z;
-    double ay = 4.0 * b->half_extents.x * b->half_extents.z;
-    double az = 4.0 * b->half_extents.x * b->half_extents.y;
+    /* 凸包 / 复合体：优先用形状资源自己的局部 AABB 推等效包围盒，
+       避免直接用刚体的 half_extents（对不对称凸包会偏大或不对称） */
+    Vec3 ext = b->half_extents;
+    if ((b->shape == PCORE_SHAPE_CONVEX || b->shape == PCORE_SHAPE_COMPOUND) && b->shape_asset)
+    {
+        const PCoreAABB *la = &b->shape_asset->local_aabb;
+        ext.x = 0.5 * (la->max.x - la->min.x);
+        ext.y = 0.5 * (la->max.y - la->min.y);
+        ext.z = 0.5 * (la->max.z - la->min.z);
+    }
+    double ax = 4.0 * ext.y * ext.z;
+    double ay = 4.0 * ext.x * ext.z;
+    double az = 4.0 * ext.x * ext.y;
     double p_len = v3_len(b->mom);
     if (p_len < 1e-9)
         return (ax + ay + az) / 3.0;
@@ -101,16 +103,6 @@ static double compute_projected_area(const PCoreBody *b, const Vec3 axes[AX_DIM]
 /* f(y) = y - 1 + e^(-y)。它就是 "dt - tau*(1-e)" 去掉 tau 因子后的部分。
    直接算 dt - k_impulse 会在 dt/tau 很小时把两个 dt 量级的数相减，只剩两三位有效数字；
    小 y 走泰勒展开（y²/2 - y³/6 + y⁴/24 - y⁵/120）就能保住全精度。 */
-static double exp_lag_factor(double y)
-{
-    if (y < 1e-3)
-    {
-        double y2 = y * y;
-        return y2 * (0.5 - y * (1.0 / 6.0) + y2 * (1.0 / 24.0 - y * (1.0 / 120.0)));
-    }
-    return y + expm1(-y);
-}
-
 void pcore_single_step(PCoreBody *b, const PCoreMaterial *mat, double dt, double g, double density,
                        bool advance_position)
 {

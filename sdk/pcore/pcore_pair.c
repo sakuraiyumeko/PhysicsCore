@@ -4,6 +4,14 @@
 #include "pcore_convex.h"
 #include <math.h>
 #include <string.h>
+#include "pcore_math.h"
+
+/* 接触求解与 SAT 里用到的标定常数（原来是散落的字面量） */
+#define PCORE_CONTACT_POS_SLOP 0.002      /* 位置纠偏的死区，避免抖动 */
+#define PCORE_CONTACT_BAUMGARTE_BETA 0.45 /* 位置纠偏的比例（Baumgarte） */
+#define PCORE_SAT_FACE_BIAS 0.995         /* 面轴优先：让面法线压过棱轴一点点 */
+#define PCORE_BOX_CLIP_DEPTH_SLOP 0.01    /* 盒盒裁剪时允许的面外深度容差 */
+#define PCORE_BOX_CLIP_EXTENT_SLOP 0.02   /* 盒盒裁剪时的面内范围容差 */
 
 enum
 {
@@ -12,41 +20,6 @@ enum
     AX_Z = 2,
     AX_DIM = 3
 };
-
-static inline Vec3 v3_add(Vec3 a, Vec3 b) { return (Vec3){a.x + b.x, a.y + b.y, a.z + b.z}; }
-static inline Vec3 v3_sub(Vec3 a, Vec3 b) { return (Vec3){a.x - b.x, a.y - b.y, a.z - b.z}; }
-static inline Vec3 v3_scale(Vec3 a, double s) { return (Vec3){a.x * s, a.y * s, a.z * s}; }
-static inline double v3_dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-static inline double v3_len_sq(Vec3 a) { return v3_dot(a, a); }
-static inline double v3_len(Vec3 a) { return sqrt(v3_len_sq(a)); }
-static inline Vec3 v3_cross(Vec3 a, Vec3 b)
-{
-    return (Vec3){a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
-}
-static inline double clamp_d(double v, double lo, double hi) { return (v < lo) ? lo : ((v > hi) ? hi : v); }
-
-static void build_tangent_basis(Vec3 n, Vec3 *t1, Vec3 *t2)
-{
-    Vec3 up = (fabs(n.x) < 0.7) ? (Vec3){1.0, 0.0, 0.0} : (Vec3){0.0, 1.0, 0.0};
-    Vec3 a = v3_cross(n, up);
-    double l = v3_len(a);
-    *t1 = (l > 1e-12) ? v3_scale(a, 1.0 / l) : (Vec3){1.0, 0.0, 0.0};
-    *t2 = v3_cross(n, *t1);
-}
-
-static inline Vec3 local_to_world(const PCoreBody *b, const Vec3 axes[3], Vec3 p)
-{
-    return (Vec3){
-        b->pos.x + axes[0].x * p.x + axes[1].x * p.y + axes[2].x * p.z,
-        b->pos.y + axes[0].y * p.x + axes[1].y * p.y + axes[2].y * p.z,
-        b->pos.z + axes[0].z * p.x + axes[1].z * p.y + axes[2].z * p.z};
-}
-
-static inline Vec3 world_to_local(const PCoreBody *b, const Vec3 axes[3], Vec3 p)
-{
-    Vec3 d = v3_sub(p, b->pos);
-    return (Vec3){v3_dot(d, axes[0]), v3_dot(d, axes[1]), v3_dot(d, axes[2])};
-}
 
 static void make_child_world_body(const PCoreBody *parent, const PCoreCompoundChild *ch,
                                   const PCoreShapeAsset *ch_asset, PCoreBody *out_child)
@@ -482,7 +455,7 @@ static bool detect_box_box(const PCoreBody *a, int idx_a, const PCoreBody *b, in
         double pen = (ra + rb) - dist;
         if (pen <= 0.0)
             return false;
-        double bias = (i < 6) ? 0.995 : 1.0;
+        double bias = (i < 6) ? PCORE_SAT_FACE_BIAS : 1.0;
         if (pen * bias < min_pen)
         {
             min_pen = pen;
@@ -516,10 +489,10 @@ static bool detect_box_box(const PCoreBody *a, int idx_a, const PCoreBody *b, in
                     Vec3 wp = local_to_world(inc, inc_ax, (Vec3){sx * hi.x, sy * hi.y, sz * hi.z});
                     Vec3 rel = world_to_local(ref, ref_ax, wp);
                     double depth = ref_h - v3_dot(v3_sub(wp, ref->pos), n_ref_to_inc);
-                    if (depth > -0.01 &&
-                        fabs(rel.x) <= ref->half_extents.x + 0.02 &&
-                        fabs(rel.y) <= ref->half_extents.y + 0.02 &&
-                        fabs(rel.z) <= ref->half_extents.z + 0.02)
+                    if (depth > -PCORE_BOX_CLIP_DEPTH_SLOP &&
+                        fabs(rel.x) <= ref->half_extents.x + PCORE_BOX_CLIP_EXTENT_SLOP &&
+                        fabs(rel.y) <= ref->half_extents.y + PCORE_BOX_CLIP_EXTENT_SLOP &&
+                        fabs(rel.z) <= ref->half_extents.z + PCORE_BOX_CLIP_EXTENT_SLOP)
                     {
                         add_pt(m, v3_add(wp, v3_scale(n_ref_to_inc, depth * 0.5)), (depth > 0.0) ? depth : 0.001);
                     }
@@ -775,8 +748,8 @@ void pcore_pair_solve_position(PCoreBody *bodies, const PCoreManifold *m)
         if (m->points[i].penetration > max_pen)
             max_pen = m->points[i].penetration;
     }
-    double slop = 0.002;
-    double corr = (max_pen > slop) ? ((max_pen - slop) * 0.45) : 0.0;
+    double slop = PCORE_CONTACT_POS_SLOP;
+    double corr = (max_pen > slop) ? ((max_pen - slop) * PCORE_CONTACT_BAUMGARTE_BETA) : 0.0;
     if (corr <= 0.0)
         return;
     if (a_dyn && b_dyn)
