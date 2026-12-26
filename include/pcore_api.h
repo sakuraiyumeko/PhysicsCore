@@ -101,6 +101,8 @@ PCORE_API int  pcore_sdk_create_sphere_shape(PCoreWorld* w, double radius);
 PCORE_API int  pcore_sdk_create_box_shape(PCoreWorld* w, PCoreVec3 half_extents);
 PCORE_API int  pcore_sdk_create_capsule_shape(PCoreWorld* w, double radius, double half_height);
 PCORE_API int  pcore_sdk_create_mesh_shape(PCoreWorld* w, const PCoreVec3* vertices, int vertex_count, const int* indices, int index_count);
+PCORE_API int  pcore_sdk_create_convex_shape(PCoreWorld* w, const PCoreVec3* vertices, int vertex_count);
+PCORE_API int  pcore_sdk_create_compound_shape(PCoreWorld* w, const int* child_shape_ids, const PCoreVec3* local_positions, const double* weights, int child_count);
 PCORE_API bool pcore_sdk_destroy_shape(PCoreWorld* w, int shape_id);
 
 // Instance creation & slot recycling

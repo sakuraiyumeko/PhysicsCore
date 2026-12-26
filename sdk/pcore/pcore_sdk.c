@@ -21,11 +21,6 @@ PCORE_API void pcore_sdk_world_init(PCoreWorld *w, double gravity, double medium
     pcore_world_init(w, gravity, medium_density);
 }
 
-PCORE_API void pcore_sdk_destroy_world(PCoreWorld *w)
-{
-    free(w);
-}
-
 PCORE_API void pcore_sdk_step(PCoreWorld *w, double dt, int sub_steps, int solver_iterations)
 {
     if (!w || dt <= 0.0)
@@ -320,4 +315,14 @@ PCORE_API bool pcore_sdk_remove_body(PCoreWorld *w, int body_id)
 PCORE_API bool pcore_sdk_remove_joint(PCoreWorld *w, int joint_id)
 {
     return pcore_world_remove_joint(w, joint_id);
+}
+
+PCORE_API int pcore_sdk_create_convex_shape(PCoreWorld *w, const PCoreVec3 *vertices, int vertex_count)
+{
+    return pcore_world_create_convex_shape(w, (const Vec3 *)vertices, vertex_count);
+}
+
+PCORE_API int pcore_sdk_create_compound_shape(PCoreWorld *w, const int *child_shape_ids, const PCoreVec3 *local_positions, const double *weights, int child_count)
+{
+    return pcore_world_create_compound_shape(w, child_shape_ids, (const Vec3 *)local_positions, weights, child_count);
 }

@@ -1,0 +1,18 @@
+# pcore 验证脚本
+
+这两个程序不参与 CMake 构建（CMake 只 glob `sdk/`、`base/`、`plugins/`），
+直接用 gcc 编译即可，编译时会把 sdk 源码一起编进去，不需要 DLL。
+
+在仓库根目录执行：
+
+```bash
+gcc -std=c11 -O2 tests/pcore_shape_probe.c sdk/pcore/*.c -Iinclude -Isdk/pcore -lm -o build/probe.exe && ./build/probe.exe
+gcc -std=c11 -O2 tests/pcore_gjk_sat_fuzz.c  sdk/pcore/*.c -Iinclude -Isdk/pcore -lm -o build/fuzz.exe  && ./build/fuzz.exe
+```
+
+- `pcore_shape_probe.c`：凸包 / 复合形状的端到端行为断言（静止高度、解析惯量、
+  射线命中点、球体重叠、形状引用计数与释放）。全绿时退出码 0。
+- `pcore_gjk_sat_fuzz.c`：拿 OBB-OBB SAT 当参照，4000 组随机姿态对拍 GJK/EPA，
+  统计漏报、误报、穿透深度与法线夹角。
+
+新增形状类型或改动碰撞分发时，两个都要跑。

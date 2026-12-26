@@ -7,6 +7,7 @@
 #define PCORE_MAX_MATERIALS 32
 #define PCORE_PAIR_TABLE_SIZE ((PCORE_MAX_MATERIALS * (PCORE_MAX_MATERIALS + 1)) / 2)
 #define PCORE_MAX_SHAPES 128
+#define PCORE_MAX_COMPOUND_CHILDREN 16
 #define PCORE_MAX_BODIES 1024
 #define PCORE_MAX_PLANES 32
 #define PCORE_MAX_JOINTS 256
@@ -33,7 +34,9 @@ typedef enum
     PCORE_SHAPE_SPHERE = 0,
     PCORE_SHAPE_BOX = 1,
     PCORE_SHAPE_CAPSULE = 2,
-    PCORE_SHAPE_MESH = 3
+    PCORE_SHAPE_MESH = 3,
+    PCORE_SHAPE_CONVEX = 4,
+    PCORE_SHAPE_COMPOUND = 5
 } PCoreShape;
 
 typedef struct
@@ -43,7 +46,17 @@ typedef struct
     PCoreAABB aabb;
 } PCoreTriangle;
 
+struct PCoreShapeAsset;
+
 typedef struct
+{
+    int child_shape_id;
+    Vec3 local_pos;
+    double mass_weight;
+    const struct PCoreShapeAsset *child_asset;
+} PCoreCompoundChild;
+
+typedef struct PCoreShapeAsset
 {
     bool active;
     int ref_count;
@@ -52,6 +65,10 @@ typedef struct
     Vec3 half_extents;
     PCoreTriangle *triangles;
     int triangle_count;
+    Vec3 *convex_verts;
+    int convex_vert_count;
+    PCoreCompoundChild children[PCORE_MAX_COMPOUND_CHILDREN];
+    int child_count;
     PCoreAABB local_aabb;
 } PCoreShapeAsset;
 

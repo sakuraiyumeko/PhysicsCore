@@ -267,6 +267,116 @@ int pcore_world_create_mesh_shape(PCoreWorld *w, const Vec3 *vertices, int verte
     return id;
 }
 
+int pcore_world_create_convex_shape(PCoreWorld *w, const Vec3 *vertices, int vertex_count)
+{
+    if (!w || !vertices || vertex_count < 4)
+        return PCORE_INVALID_INDEX;
+
+    Vec3 *vcopy = (Vec3 *)malloc(sizeof(Vec3) * (size_t)vertex_count);
+    if (!vcopy)
+        return PCORE_INVALID_INDEX;
+
+    int id = alloc_shape_slot(w);
+    if (id < 0)
+    {
+        free(vcopy);
+        return PCORE_INVALID_INDEX;
+    }
+
+    Vec3 min_p = {1e18, 1e18, 1e18};
+    Vec3 max_p = {-1e18, -1e18, -1e18};
+    for (int i = 0; i < vertex_count; ++i)
+    {
+        vcopy[i] = vertices[i];
+        if (vertices[i].x < min_p.x)
+            min_p.x = vertices[i].x;
+        if (vertices[i].y < min_p.y)
+            min_p.y = vertices[i].y;
+        if (vertices[i].z < min_p.z)
+            min_p.z = vertices[i].z;
+        if (vertices[i].x > max_p.x)
+            max_p.x = vertices[i].x;
+        if (vertices[i].y > max_p.y)
+            max_p.y = vertices[i].y;
+        if (vertices[i].z > max_p.z)
+            max_p.z = vertices[i].z;
+    }
+
+    PCoreShapeAsset *s = &w->shapes[id];
+    s->type = PCORE_SHAPE_CONVEX;
+    s->convex_verts = vcopy;
+    s->convex_vert_count = vertex_count;
+    s->local_aabb.min = min_p;
+    s->local_aabb.max = max_p;
+    s->half_extents = (Vec3){
+        fmax(fabs(min_p.x), fabs(max_p.x)),
+        fmax(fabs(min_p.y), fabs(max_p.y)),
+        fmax(fabs(min_p.z), fabs(max_p.z))};
+    return id;
+}
+
+int pcore_world_create_compound_shape(PCoreWorld *w, const int *child_shape_ids, const Vec3 *local_positions, const double *weights, int child_count)
+{
+    if (!w || !child_shape_ids || !local_positions || child_count <= 0 || child_count > PCORE_MAX_COMPOUND_CHILDREN)
+        return PCORE_INVALID_INDEX;
+
+    for (int i = 0; i < child_count; ++i)
+    {
+        int cid = child_shape_ids[i];
+        if (cid < 0 || cid >= PCORE_MAX_SHAPES || !w->shapes[cid].active ||
+            w->shapes[cid].type == PCORE_SHAPE_MESH || w->shapes[cid].type == PCORE_SHAPE_COMPOUND)
+            return PCORE_INVALID_INDEX;
+    }
+
+    int id = alloc_shape_slot(w);
+    if (id < 0)
+        return PCORE_INVALID_INDEX;
+
+    PCoreShapeAsset *s = &w->shapes[id];
+    s->type = PCORE_SHAPE_COMPOUND;
+    s->child_count = child_count;
+
+    Vec3 min_p = {1e18, 1e18, 1e18};
+    Vec3 max_p = {-1e18, -1e18, -1e18};
+    for (int i = 0; i < child_count; ++i)
+    {
+        int cid = child_shape_ids[i];
+        PCoreShapeAsset *ca = &w->shapes[cid];
+        ca->ref_count++;
+        s->children[i].child_shape_id = cid;
+        s->children[i].local_pos = local_positions[i];
+        s->children[i].mass_weight = (weights && weights[i] > 0.0) ? weights[i] : 1.0;
+        s->children[i].child_asset = ca;
+
+        Vec3 cmin = {local_positions[i].x + ca->local_aabb.min.x,
+                     local_positions[i].y + ca->local_aabb.min.y,
+                     local_positions[i].z + ca->local_aabb.min.z};
+        Vec3 cmax = {local_positions[i].x + ca->local_aabb.max.x,
+                     local_positions[i].y + ca->local_aabb.max.y,
+                     local_positions[i].z + ca->local_aabb.max.z};
+        if (cmin.x < min_p.x)
+            min_p.x = cmin.x;
+        if (cmin.y < min_p.y)
+            min_p.y = cmin.y;
+        if (cmin.z < min_p.z)
+            min_p.z = cmin.z;
+        if (cmax.x > max_p.x)
+            max_p.x = cmax.x;
+        if (cmax.y > max_p.y)
+            max_p.y = cmax.y;
+        if (cmax.z > max_p.z)
+            max_p.z = cmax.z;
+    }
+
+    s->local_aabb.min = min_p;
+    s->local_aabb.max = max_p;
+    s->half_extents = (Vec3){
+        fmax(fabs(min_p.x), fabs(max_p.x)),
+        fmax(fabs(min_p.y), fabs(max_p.y)),
+        fmax(fabs(min_p.z), fabs(max_p.z))};
+    return id;
+}
+
 bool pcore_world_destroy_shape(PCoreWorld *w, int shape_id)
 {
     if (!w || shape_id < 0 || shape_id >= PCORE_MAX_SHAPES)
@@ -279,6 +389,21 @@ bool pcore_world_destroy_shape(PCoreWorld *w, int shape_id)
         free(s->triangles);
         s->triangles = NULL;
     }
+    if (s->convex_verts)
+    {
+        free(s->convex_verts);
+        s->convex_verts = NULL;
+    }
+    if (s->type == PCORE_SHAPE_COMPOUND)
+    {
+        for (int c = 0; c < s->child_count && c < PCORE_MAX_COMPOUND_CHILDREN; ++c)
+        {
+            int cid = s->children[c].child_shape_id;
+            if (cid >= 0 && cid < PCORE_MAX_SHAPES && w->shapes[cid].ref_count > 0)
+                w->shapes[cid].ref_count--;
+        }
+    }
+    s->child_count = 0;
     s->active = false;
     return true;
 }
@@ -294,6 +419,14 @@ void pcore_world_clear_shapes(PCoreWorld *w)
             free(w->shapes[i].triangles);
             w->shapes[i].triangles = NULL;
         }
+        if (w->shapes[i].convex_verts)
+        {
+            free(w->shapes[i].convex_verts);
+            w->shapes[i].convex_verts = NULL;
+        }
+        w->shapes[i].convex_vert_count = 0;
+        w->shapes[i].child_count = 0;
+        memset(w->shapes[i].children, 0, sizeof(w->shapes[i].children));
         w->shapes[i].active = false;
         w->shapes[i].ref_count = 0;
     }
@@ -343,6 +476,45 @@ static void update_body_inertia(PCoreBody *b)
         {
             b->inv_inertia_b = (Vec3){0.0, 0.0, 0.0};
         }
+    }
+    else if (b->shape == PCORE_SHAPE_COMPOUND && b->shape_asset && b->shape_asset->child_count > 0)
+    {
+        const PCoreShapeAsset *comp = b->shape_asset;
+        double sum_w = 0.0;
+        for (int c = 0; c < comp->child_count; ++c)
+            sum_w += comp->children[c].mass_weight;
+        if (sum_w <= PCORE_EPSILON)
+        {
+            b->inv_inertia_b = (Vec3){0.0, 0.0, 0.0};
+            return;
+        }
+        double tot_ix = 0.0;
+        double tot_iy = 0.0;
+        double tot_iz = 0.0;
+        for (int c = 0; c < comp->child_count; ++c)
+        {
+            const PCoreCompoundChild *ch = &comp->children[c];
+            if (!ch->child_asset)
+                continue;
+            PCoreBody sub;
+            memset(&sub, 0, sizeof(sub));
+            sub.shape = ch->child_asset->type;
+            sub.shape_asset = ch->child_asset;
+            sub.radius = ch->child_asset->radius;
+            sub.half_extents = ch->child_asset->half_extents;
+            sub.mass = b->mass * (ch->mass_weight / sum_w);
+            update_body_inertia(&sub);
+            double ix = (sub.inv_inertia_b.x > PCORE_EPSILON) ? (1.0 / sub.inv_inertia_b.x) : 0.0;
+            double iy = (sub.inv_inertia_b.y > PCORE_EPSILON) ? (1.0 / sub.inv_inertia_b.y) : 0.0;
+            double iz = (sub.inv_inertia_b.z > PCORE_EPSILON) ? (1.0 / sub.inv_inertia_b.z) : 0.0;
+            Vec3 lp = ch->local_pos;
+            tot_ix += ix + sub.mass * (lp.y * lp.y + lp.z * lp.z);
+            tot_iy += iy + sub.mass * (lp.x * lp.x + lp.z * lp.z);
+            tot_iz += iz + sub.mass * (lp.x * lp.x + lp.y * lp.y);
+        }
+        b->inv_inertia_b.x = (tot_ix > PCORE_EPSILON) ? (1.0 / tot_ix) : 0.0;
+        b->inv_inertia_b.y = (tot_iy > PCORE_EPSILON) ? (1.0 / tot_iy) : 0.0;
+        b->inv_inertia_b.z = (tot_iz > PCORE_EPSILON) ? (1.0 / tot_iz) : 0.0;
     }
     else
     {
