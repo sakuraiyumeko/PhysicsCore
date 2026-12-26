@@ -545,6 +545,42 @@ static void test_raycast_edge_cases(void)
     pcore_sdk_destroy_world(w);
 }
 
+/* 非单位 dir：out_t 必须是世界距离（凸包与网格口径一致） */
+static void test_raycast_dir_normalisation(void)
+{
+    PCoreWorld *w = mk_world(0.0, 0.0);
+    pcore_sdk_register_material(w, 0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    /* 一张 y = 5 的四边形网格 */
+    PCoreVec3 mv[4] = {{-2, 5, -2}, {2, 5, -2}, {2, 5, 2}, {-2, 5, 2}};
+    int mi[6] = {0, 1, 2, 0, 2, 3};
+    int ms = pcore_sdk_create_mesh_shape(w, mv, 4, mi, 6);
+    pcore_sdk_add_body_with_shape(w, ms, v3(0, 0, 0), 0.0, 0);
+
+    PCoreRayHitInfo a, b;
+    char buf[256];
+    int h1 = pcore_sdk_raycast(w, v3(0.2, 10, 0.3), v3(0, -1, 0), 30.0, 0xFFFFFFFFu, &a);
+    int h2 = pcore_sdk_raycast(w, v3(0.2, 10, 0.3), v3(0, -3, 0), 30.0, 0xFFFFFFFFu, &b);
+    snprintf(buf, sizeof(buf), "mesh：单位 dir t=%.6f，3 倍 dir t=%.6f", a.distance, b.distance);
+    check("网格射线：非单位 dir 仍返回世界距离", h1 && h2 && fabs(a.distance - 5.0) < 1e-12 &&
+                                                    fabs(b.distance - 5.0) < 1e-12,
+          buf);
+    pcore_sdk_destroy_world(w);
+
+    w = mk_world(0.0, 0.0);
+    pcore_sdk_register_material(w, 0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    PCoreVec3 cube[8] = {{-1, -1, -1}, {1, -1, -1}, {1, 1, -1}, {-1, 1, -1},
+                         {-1, -1, 1},  {1, -1, 1},  {1, 1, 1},  {-1, 1, 1}};
+    int cs = pcore_sdk_create_convex_shape(w, cube, 8);
+    pcore_sdk_add_body_with_shape(w, cs, v3(0, 0, 0), 0.0, 0);
+    h1 = pcore_sdk_raycast(w, v3(0.2, 10, 0.3), v3(0, -1, 0), 30.0, 0xFFFFFFFFu, &a);
+    h2 = pcore_sdk_raycast(w, v3(0.2, 10, 0.3), v3(0, -3, 0), 30.0, 0xFFFFFFFFu, &b);
+    snprintf(buf, sizeof(buf), "凸包：单位 dir t=%.6f，3 倍 dir t=%.6f", a.distance, b.distance);
+    check("凸包射线：非单位 dir 仍返回世界距离", h1 && h2 && fabs(a.distance - 9.0) < 1e-12 &&
+                                                     fabs(b.distance - 9.0) < 1e-12,
+          buf);
+    pcore_sdk_destroy_world(w);
+}
+
 /* ============================ 4. 回归 ============================ */
 
 static void regress_free_fall(void)
@@ -725,6 +761,7 @@ int main(void)
     printf("\n======== 3. 边界与正确性 ========\n");
     test_rotation_edge_cases();
     test_raycast_edge_cases();
+    test_raycast_dir_normalisation();
     section_leak_check("[泄漏] 边界段落", base_blocks, base_bytes);
 
     printf("\n======== 4. 回归 ========\n");

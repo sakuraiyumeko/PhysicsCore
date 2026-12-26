@@ -70,3 +70,52 @@ foreach(PLUGIN_NAME ${PLUGIN_SUBDIRS})
         endif()
     endif()
 endforeach()
+# ---------------------------------------------------------------------------
+# 4. 审计目标（只对 GNU 工具链开放：--wrap 是 ld 的特性，
+#    UBSan 这里用的是 GCC 的免运行时 trap 模式）
+# ---------------------------------------------------------------------------
+if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+
+    # 内存账本版验收套件：把 SDK 源码直接编进可执行文件，
+    # 这样才能用 --wrap 拦到 SDK 自己的 malloc/free（链接 DLL 就拦不到了）
+    add_executable(upgrade_test tests/test_analytical_upgrade.c ${PCORE_SDK_SOURCES})
+    target_include_directories(upgrade_test PRIVATE include sdk/pcore)
+    target_link_libraries(upgrade_test PRIVATE m)
+    target_link_options(upgrade_test PRIVATE
+        -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free)
+    set_target_properties(upgrade_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/build")
+
+    # UBSan trap 版全套：逐个编译 + 立刻运行，任何 UB 直接 ud2 退出
+    set(PCORE_AUDIT_SUITES
+        test_analytical_upgrade
+        pcore_shape_probe
+        pcore_gjk_sat_fuzz
+        pcore_scene_smoke
+        pcore_gravity
+        pcore_integrator)
+
+    add_custom_target(ubsan_check
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_SOURCE_DIR}/build/ubsan"
+        COMMENT "UBSan trap 模式：编译并运行全部审计套件"
+        VERBATIM)
+
+    foreach(suite ${PCORE_AUDIT_SUITES})
+        # 验收套件带内存账本，UBSan 版也必须一起带 --wrap，否则 __real_* 没有定义
+        set(SUITE_WRAP "")
+        if(suite STREQUAL "test_analytical_upgrade")
+            set(SUITE_WRAP -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free)
+        endif()
+        add_custom_command(TARGET ubsan_check POST_BUILD
+            COMMAND ${CMAKE_C_COMPILER}
+                    -O1 -g -std=c11 -fsanitize=undefined
+                    -fsanitize-undefined-trap-on-error -fno-omit-frame-pointer
+                    -I${CMAKE_SOURCE_DIR}/include -I${CMAKE_SOURCE_DIR}/sdk/pcore
+                    ${CMAKE_SOURCE_DIR}/tests/${suite}.c ${PCORE_SDK_SOURCES}
+                    -lm ${SUITE_WRAP} -o "${CMAKE_SOURCE_DIR}/build/ubsan/${suite}.exe"
+            COMMAND "${CMAKE_SOURCE_DIR}/build/ubsan/${suite}.exe"
+            COMMENT "UBSan: ${suite}"
+            VERBATIM)
+    endforeach()
+
+endif()

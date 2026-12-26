@@ -4,14 +4,6 @@
 #include <string.h>
 #include "pcore_math.h"
 
-#define GJK_MAX_ITERS 48
-#define EPA_MAX_ITERS 48
-#define EPA_MAX_FACES 128
-#define EPA_TOLERANCE_MIN 1e-9
-#define EPA_TOLERANCE_REL 1e-6
-#define EPA_PEN_FLOOR_REL 0.01
-#define EPA_PEN_FLOOR_MAX 1e-3
-#define CONVEX_EPS 1e-12
 
 /* 参与碰撞的两个物体的特征尺度：各自包围盒半尺寸最大分量之和。
    极小几何体（毫米级）如果沿用 1e-5 的绝对容差，EPA 会立刻判定收敛并给出
@@ -32,20 +24,20 @@ static double pair_char_scale(const PCoreBody *a, const PCoreBody *b)
 
 static inline double epa_tolerance_for(double char_scale)
 {
-    double t = EPA_TOLERANCE_REL * char_scale;
-    return (t > EPA_TOLERANCE_MIN) ? t : EPA_TOLERANCE_MIN;
+    double t = PCORE_EPA_TOLERANCE_REL * char_scale;
+    return (t > PCORE_EPA_TOLERANCE_MIN) ? t : PCORE_EPA_TOLERANCE_MIN;
 }
 
 static inline double epa_pen_floor_for(double char_scale)
 {
-    double f = EPA_PEN_FLOOR_REL * char_scale;
-    return (f < EPA_PEN_FLOOR_MAX) ? f : EPA_PEN_FLOOR_MAX;
+    double f = PCORE_EPA_PEN_FLOOR_REL * char_scale;
+    return (f < PCORE_EPA_PEN_FLOOR_MAX) ? f : PCORE_EPA_PEN_FLOOR_MAX;
 }
 
 static Vec3 convex_support(const PCoreBody *b, const Vec3 axes[3], Vec3 dir)
 {
     double dl = v3_len(dir);
-    Vec3 nd = (dl > CONVEX_EPS) ? v3_scale(dir, 1.0 / dl) : (Vec3){1.0, 0.0, 0.0};
+    Vec3 nd = (dl > PCORE_GEOM_EPS) ? v3_scale(dir, 1.0 / dl) : (Vec3){1.0, 0.0, 0.0};
 
     if (b->shape == PCORE_SHAPE_SPHERE)
     {
@@ -113,7 +105,7 @@ static bool handle_simplex_line(SupportPt s[4], int *n, Vec3 *dir)
     if (v3_dot(ab, ao) > 0.0)
     {
         *dir = v3_cross(v3_cross(ab, ao), ab);
-        if (v3_len_sq(*dir) <= CONVEX_EPS)
+        if (v3_len_sq(*dir) <= PCORE_GEOM_EPS)
             *dir = (Vec3){0.0, 1.0, 0.0};
     }
     else
@@ -218,16 +210,16 @@ static bool gjk_intersect(const PCoreBody *a, const Vec3 ax_a[3],
                           SupportPt simplex[4], int *simplex_n)
 {
     Vec3 dir = v3_sub(b->pos, a->pos);
-    if (v3_len_sq(dir) <= CONVEX_EPS)
+    if (v3_len_sq(dir) <= PCORE_GEOM_EPS)
         dir = (Vec3){1.0, 0.0, 0.0};
 
     simplex[0] = minkowski_support(a, ax_a, b, ax_b, dir);
     *simplex_n = 1;
     dir = v3_scale(simplex[0].p, -1.0);
 
-    for (int iter = 0; iter < GJK_MAX_ITERS; ++iter)
+    for (int iter = 0; iter < PCORE_GJK_MAX_ITERS; ++iter)
     {
-        if (v3_len_sq(dir) <= CONVEX_EPS)
+        if (v3_len_sq(dir) <= PCORE_GEOM_EPS)
             return true;
         SupportPt next = minkowski_support(a, ax_a, b, ax_b, dir);
         if (v3_dot(next.p, dir) < 0.0)
@@ -262,7 +254,7 @@ static void make_epa_face(EpaFace *f, SupportPt a, SupportPt b, SupportPt c)
     f->v[2] = c;
     Vec3 n = v3_cross(v3_sub(b.p, a.p), v3_sub(c.p, a.p));
     double l = v3_len(n);
-    if (l > CONVEX_EPS)
+    if (l > PCORE_GEOM_EPS)
     {
         f->normal = v3_scale(n, 1.0 / l);
         f->dist = v3_dot(f->normal, a.p);
@@ -309,14 +301,14 @@ static bool epa_penetration(const PCoreBody *a, const Vec3 ax_a[3],
             return false;
     }
 
-    EpaFace faces[EPA_MAX_FACES];
+    EpaFace faces[PCORE_EPA_MAX_FACES];
     int face_count = 0;
     make_epa_face(&faces[face_count++], simplex[0], simplex[1], simplex[2]);
     make_epa_face(&faces[face_count++], simplex[0], simplex[2], simplex[3]);
     make_epa_face(&faces[face_count++], simplex[0], simplex[3], simplex[1]);
     make_epa_face(&faces[face_count++], simplex[1], simplex[3], simplex[2]);
 
-    for (int iter = 0; iter < EPA_MAX_ITERS; ++iter)
+    for (int iter = 0; iter < PCORE_EPA_MAX_ITERS; ++iter)
     {
         int best_f = 0;
         for (int i = 1; i < face_count; ++i)
@@ -329,7 +321,7 @@ static bool epa_penetration(const PCoreBody *a, const Vec3 ax_a[3],
         SupportPt p_new = minkowski_support(a, ax_a, b, ax_b, search_dir);
         double d_new = v3_dot(p_new.p, search_dir);
 
-        if (d_new - faces[best_f].dist <= epa_tol || face_count + 8 >= EPA_MAX_FACES)
+        if (d_new - faces[best_f].dist <= epa_tol || face_count + 8 >= PCORE_EPA_MAX_FACES)
         {
             EpaFace *bf = &faces[best_f];
             Vec3 proj = v3_scale(bf->normal, bf->dist);
@@ -340,7 +332,7 @@ static bool epa_penetration(const PCoreBody *a, const Vec3 ax_a[3],
             double d20 = v3_dot(v2, v0), d21 = v3_dot(v2, v1);
             double denom = d00 * d11 - d01 * d01;
             double v = 0.333, w = 0.333, u = 0.334;
-            if (fabs(denom) > CONVEX_EPS)
+            if (fabs(denom) > PCORE_GEOM_EPS)
             {
                 v = (d11 * d20 - d01 * d21) / denom;
                 w = (d00 * d21 - d01 * d20) / denom;
@@ -353,7 +345,7 @@ static bool epa_penetration(const PCoreBody *a, const Vec3 ax_a[3],
             *out_contact = v3_scale(v3_add(pt_a, pt_b), 0.5);
             return true;
         }
-        SupportPt loose_edges[EPA_MAX_FACES][2];
+        SupportPt loose_edges[PCORE_EPA_MAX_FACES][2];
         int edge_count = 0;
         for (int i = 0; i < face_count;)
         {
@@ -376,7 +368,7 @@ static bool epa_penetration(const PCoreBody *a, const Vec3 ax_a[3],
                             break;
                         }
                     }
-                    if (!shared && edge_count < EPA_MAX_FACES)
+                    if (!shared && edge_count < PCORE_EPA_MAX_FACES)
                     {
                         loose_edges[edge_count][0] = ea;
                         loose_edges[edge_count][1] = eb;
@@ -390,7 +382,7 @@ static bool epa_penetration(const PCoreBody *a, const Vec3 ax_a[3],
                 i++;
             }
         }
-        for (int k = 0; k < edge_count && face_count < EPA_MAX_FACES; ++k)
+        for (int k = 0; k < edge_count && face_count < PCORE_EPA_MAX_FACES; ++k)
         {
             make_epa_face(&faces[face_count++], loose_edges[k][0], loose_edges[k][1], p_new);
         }
@@ -417,7 +409,7 @@ bool pcore_convex_detect_bodies(const PCoreBody *a, int idx_a,
            所以退回一个保守接触：法线取两质心连线（A -> B），穿透量取极小值。 */
         Vec3 sep = v3_sub(b->pos, a->pos);
         double sl = v3_len(sep);
-        normal = (sl > CONVEX_EPS) ? v3_scale(sep, 1.0 / sl) : (Vec3){0.0, 1.0, 0.0};
+        normal = (sl > PCORE_GEOM_EPS) ? v3_scale(sep, 1.0 / sl) : (Vec3){0.0, 1.0, 0.0};
         Vec3 pa = convex_support(a, ax_a, normal);
         Vec3 pb = convex_support(b, ax_b, v3_scale(normal, -1.0));
         contact_pt = v3_scale(v3_add(pa, pb), 0.5);
@@ -489,7 +481,7 @@ static bool convex_ray_slab(const PCoreAABB *box, Vec3 orig, Vec3 dir, double ma
     double bmax[3] = {box->max.x, box->max.y, box->max.z};
     for (int i = 0; i < 3; ++i)
     {
-        if (fabs(d[i]) < CONVEX_EPS)
+        if (fabs(d[i]) < PCORE_GEOM_EPS)
         {
             if (o[i] < bmin[i] || o[i] > bmax[i])
                 return false;
@@ -580,7 +572,7 @@ static bool convex_ray_cyrus_beck(const PCoreBody *b, const Vec3 axes[3], Vec3 o
         const PCoreConvexPlane *pl = &asset->convex_planes[i];
         double denom = v3_dot(pl->normal, d);
         double num = pl->offset - v3_dot(pl->normal, o);
-        if (fabs(denom) < CONVEX_EPS)
+        if (fabs(denom) < PCORE_GEOM_EPS)
         {
             /* 射线平行于这个面：只要起点在面外侧就永远进不去 */
             if (num < 0.0)
@@ -611,14 +603,14 @@ static bool convex_ray_cyrus_beck(const PCoreBody *b, const Vec3 axes[3], Vec3 o
     {
         nrm = dir_local_to_world(axes, asset->convex_planes[enter_plane].normal);
         double L = v3_len(nrm);
-        nrm = (L > CONVEX_EPS) ? v3_scale(nrm, 1.0 / L) : v3_scale(nd, -1.0);
+        nrm = (L > PCORE_GEOM_EPS) ? v3_scale(nrm, 1.0 / L) : v3_scale(nd, -1.0);
     }
     else
     {
         /* 起点已经在凸包内部（没有任何进入面被更新）：退回质心向外方向 */
         Vec3 outward = v3_sub(orig, b->pos);
         double L = v3_len(outward);
-        nrm = (L > CONVEX_EPS) ? v3_scale(outward, 1.0 / L) : v3_scale(nd, -1.0);
+        nrm = (L > PCORE_GEOM_EPS) ? v3_scale(outward, 1.0 / L) : v3_scale(nd, -1.0);
     }
     *out_t = t_enter;
     *out_n = nrm;
@@ -631,10 +623,10 @@ bool pcore_convex_raycast(const PCoreBody *b, Vec3 orig, Vec3 dir, double max_di
     if (!b->shape_asset || !b->shape_asset->convex_verts || b->shape_asset->convex_vert_count <= 0)
         return false;
     double dir_len = v3_len(dir);
-    if (dir_len <= CONVEX_EPS)
+    if (dir_len <= PCORE_GEOM_EPS)
         return false;
     Vec3 nd = v3_scale(dir, 1.0 / dir_len);
-    double t_limit = max_dist * dir_len;
+    double t_limit = max_dist; /* nd 是单位向量，所以参数即世界距离 */
 
     double t0 = 0.0;
     double t1 = 0.0;
@@ -664,7 +656,7 @@ bool pcore_convex_raycast(const PCoreBody *b, Vec3 orig, Vec3 dir, double max_di
     Vec3 t1v, t2v;
     build_tangent_basis(nd, &t1v, &t2v);
     double diag = v3_len(v3_sub(b->aabb.max, b->aabb.min));
-    double eps = (diag > CONVEX_EPS) ? (1e-3 * diag) : 1e-3;
+    double eps = (diag > PCORE_GEOM_EPS) ? (1e-3 * diag) : 1e-3;
 
     double slope[2] = {0.0, 0.0};
     Vec3 tangents[2] = {t1v, t2v};
@@ -699,7 +691,7 @@ bool pcore_convex_raycast(const PCoreBody *b, Vec3 orig, Vec3 dir, double max_di
         if (v3_dot(normal, nd) > 0.0)
             normal = v3_scale(normal, -1.0);
         double nl = v3_len(normal);
-        if (nl > CONVEX_EPS)
+        if (nl > PCORE_GEOM_EPS)
         {
             normal = v3_scale(normal, 1.0 / nl);
         }
@@ -712,10 +704,10 @@ bool pcore_convex_raycast(const PCoreBody *b, Vec3 orig, Vec3 dir, double max_di
     {
         Vec3 outward = v3_sub(hit_pt, b->pos);
         double ol = v3_len(outward);
-        normal = (ol > CONVEX_EPS) ? v3_scale(outward, 1.0 / ol) : v3_scale(nd, -1.0);
+        normal = (ol > PCORE_GEOM_EPS) ? v3_scale(outward, 1.0 / ol) : v3_scale(nd, -1.0);
     }
 
-    *out_t = t_hit / dir_len;
+    *out_t = t_hit; /* 世界距离 */
     *out_n = normal;
     return true;
 }

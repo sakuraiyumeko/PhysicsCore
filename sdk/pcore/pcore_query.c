@@ -176,10 +176,7 @@ static bool ray_body_single(const PCoreBody *b, Vec3 orig, Vec3 dir, double max_
             sub.shape_asset = ch->child_asset;
             sub.radius = ch->child_asset->radius;
             sub.half_extents = ch->child_asset->half_extents;
-            sub.pos = (Vec3){
-                b->pos.x + axes[0].x * ch->local_pos.x + axes[1].x * ch->local_pos.y + axes[2].x * ch->local_pos.z,
-                b->pos.y + axes[0].y * ch->local_pos.x + axes[1].y * ch->local_pos.y + axes[2].y * ch->local_pos.z,
-                b->pos.z + axes[0].z * ch->local_pos.x + axes[1].z * ch->local_pos.y + axes[2].z * ch->local_pos.z};
+            sub.pos = local_to_world(b, axes, ch->local_pos);
             double t;
             Vec3 n;
             if (ray_body_single(&sub, orig, dir, best_t, &t, &n) && t < best_t)
@@ -298,10 +295,7 @@ static bool sphere_overlap_body_single(const PCoreBody *b, Vec3 center, double r
             sub.shape_asset = ch->child_asset;
             sub.radius = ch->child_asset->radius;
             sub.half_extents = ch->child_asset->half_extents;
-            sub.pos = (Vec3){
-                b->pos.x + axes[0].x * ch->local_pos.x + axes[1].x * ch->local_pos.y + axes[2].x * ch->local_pos.z,
-                b->pos.y + axes[0].y * ch->local_pos.x + axes[1].y * ch->local_pos.y + axes[2].y * ch->local_pos.z,
-                b->pos.z + axes[0].z * ch->local_pos.x + axes[1].z * ch->local_pos.y + axes[2].z * ch->local_pos.z};
+            sub.pos = local_to_world(b, axes, ch->local_pos);
             if (sphere_overlap_body_single(&sub, center, radius))
                 return true;
         }

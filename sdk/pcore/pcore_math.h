@@ -9,8 +9,6 @@
 
 #include "pcore_types.h"
 
-#define PCORE_MATH_EPS 1e-12
-
 /* ---------- 向量 / 标量 ---------- */
 
 static inline Vec3 v3_add(Vec3 a, Vec3 b) { return (Vec3){a.x + b.x, a.y + b.y, a.z + b.z}; }

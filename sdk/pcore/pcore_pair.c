@@ -7,11 +7,6 @@
 #include "pcore_math.h"
 
 /* 接触求解与 SAT 里用到的标定常数（原来是散落的字面量） */
-#define PCORE_CONTACT_POS_SLOP 0.002      /* 位置纠偏的死区，避免抖动 */
-#define PCORE_CONTACT_BAUMGARTE_BETA 0.45 /* 位置纠偏的比例（Baumgarte） */
-#define PCORE_SAT_FACE_BIAS 0.995         /* 面轴优先：让面法线压过棱轴一点点 */
-#define PCORE_BOX_CLIP_DEPTH_SLOP 0.01    /* 盒盒裁剪时允许的面外深度容差 */
-#define PCORE_BOX_CLIP_EXTENT_SLOP 0.02   /* 盒盒裁剪时的面内范围容差 */
 
 enum
 {
@@ -272,10 +267,7 @@ static bool detect_sphere_box(const PCoreBody *s, int idx_s, const PCoreBody *bo
             pen = dz + s->radius;
         }
     }
-    Vec3 n_box_to_s = {
-        axes[0].x * n_local.x + axes[1].x * n_local.y + axes[2].x * n_local.z,
-        axes[0].y * n_local.x + axes[1].y * n_local.y + axes[2].y * n_local.z,
-        axes[0].z * n_local.x + axes[1].z * n_local.y + axes[2].z * n_local.z};
+    Vec3 n_box_to_s = dir_local_to_world(axes, n_local);
     memset(m, 0, sizeof(PCoreManifold));
     m->body_a = s_is_a ? idx_s : idx_box;
     m->body_b = s_is_a ? idx_box : idx_s;
@@ -402,10 +394,7 @@ static bool detect_capsule_box(const PCoreBody *cap, int idx_cap, const PCoreBod
             pen = dz + cap->radius;
         }
     }
-    Vec3 n_box_to_cap = {
-        axes[0].x * n_local.x + axes[1].x * n_local.y + axes[2].x * n_local.z,
-        axes[0].y * n_local.x + axes[1].y * n_local.y + axes[2].y * n_local.z,
-        axes[0].z * n_local.x + axes[1].z * n_local.y + axes[2].z * n_local.z};
+    Vec3 n_box_to_cap = dir_local_to_world(axes, n_local);
     memset(m, 0, sizeof(PCoreManifold));
     m->body_a = cap_is_a ? idx_cap : idx_box;
     m->body_b = cap_is_a ? idx_box : idx_cap;

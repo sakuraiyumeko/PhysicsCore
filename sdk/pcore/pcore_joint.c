@@ -8,7 +8,6 @@
 #define PCORE_JOINT_POS_BETA 0.35
 #define PCORE_JOINT_SLIDER_ROT_BETA 0.25
 
-#define PI_VAL 3.14159265358979323846
 
 enum
 {
@@ -107,7 +106,7 @@ static double compute_1d_impulse_si(double vrel_ba, double inv_mass, double pos_
     else
     {
         double m_eff = 1.0 / inv_mass;
-        double omega = 2.0 * PI_VAL * freq_hz;
+        double omega = 2.0 * PCORE_PI * freq_hz;
         double k = m_eff * omega * omega;
         double c = (damping > 0.0) ? damping : 0.0;
         double h = dt;

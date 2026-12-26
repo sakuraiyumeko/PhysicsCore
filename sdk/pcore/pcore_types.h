@@ -4,6 +4,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "pcore_config.h"
+
 #define PCORE_MAX_MATERIALS 32
 #define PCORE_PAIR_TABLE_SIZE ((PCORE_MAX_MATERIALS * (PCORE_MAX_MATERIALS + 1)) / 2)
 #define PCORE_MAX_SHAPES 128

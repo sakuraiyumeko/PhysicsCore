@@ -4,8 +4,6 @@
 #include <string.h>
 #include "pcore_math.h"
 
-#define MESH_EPS 1e-12
-#define MESH_TRI_PAD 0.01
 
 // 空间点到三角形最近点（Ericson Voronoi 区域法）
 static Vec3 closest_pt_on_triangle(Vec3 p, Vec3 a, Vec3 b, Vec3 c)
@@ -114,7 +112,7 @@ bool pcore_mesh_detect_body(const PCoreBody *mesh_body, int mesh_idx,
     // 将 other_body 变换到 mesh_body 局部坐标系下进行高效批量三角检测
     Vec3 o_pos_loc = world_to_local(mesh_body, m_axes, other_body->pos);
 
-    double bound_r = other_body->radius + MESH_TRI_PAD;
+    double bound_r = other_body->radius + PCORE_MESH_TRI_PAD;
     Vec3 o_axes_loc[3];
     if (other_body->shape == PCORE_SHAPE_CAPSULE)
     {
@@ -130,7 +128,7 @@ bool pcore_mesh_detect_body(const PCoreBody *mesh_body, int mesh_idx,
         pcore_single_quat_axes(other_body->rot, o_axes_w);
         for (int k = 0; k < 3; ++k)
             o_axes_loc[k] = dir_world_to_local(m_axes, o_axes_w[k]);
-        bound_r = v3_len(other_body->half_extents) + MESH_TRI_PAD;
+        bound_r = v3_len(other_body->half_extents) + PCORE_MESH_TRI_PAD;
     }
 
     PCoreAABB query_loc = {
@@ -161,7 +159,7 @@ bool pcore_mesh_detect_body(const PCoreBody *mesh_body, int mesh_idx,
             if (d2 <= r * r)
             {
                 double d = sqrt(d2);
-                Vec3 n_loc = (d > MESH_EPS) ? v3_scale(diff, 1.0 / d) : tri->normal;
+                Vec3 n_loc = (d > PCORE_GEOM_EPS) ? v3_scale(diff, 1.0 / d) : tri->normal;
                 if (v3_dot(n_loc, tri->normal) < 0.0)
                     n_loc = tri->normal;
                 double pen = r - d;
@@ -191,7 +189,7 @@ bool pcore_mesh_detect_body(const PCoreBody *mesh_body, int mesh_idx,
                 if (d2 <= r * r)
                 {
                     double d = sqrt(d2);
-                    Vec3 n_loc = (d > MESH_EPS) ? v3_scale(diff, 1.0 / d) : tri->normal;
+                    Vec3 n_loc = (d > PCORE_GEOM_EPS) ? v3_scale(diff, 1.0 / d) : tri->normal;
                     if (v3_dot(n_loc, tri->normal) < 0.0)
                         n_loc = tri->normal;
                     double pen = r - d;
@@ -254,7 +252,7 @@ bool pcore_mesh_detect_body(const PCoreBody *mesh_body, int mesh_idx,
     if (out_m->point_count == 0)
         return false;
     double nl = v3_len(avg_n_loc);
-    Vec3 n_from_mesh_to_other = (nl > MESH_EPS)
+    Vec3 n_from_mesh_to_other = (nl > PCORE_GEOM_EPS)
                                     ? dir_local_to_world(m_axes, v3_scale(avg_n_loc, 1.0 / nl))
                                     : (Vec3){0.0, 1.0, 0.0};
     // out_m->normal 约定严格从 body_a 指向 body_b
@@ -268,10 +266,16 @@ bool pcore_mesh_raycast(const PCoreBody *mesh_body, Vec3 orig, Vec3 dir, double 
     const PCoreShapeAsset *asset = mesh_body->shape_asset;
     if (!asset || !asset->triangles || asset->triangle_count <= 0)
         return false;
+    /* 与 pcore_convex_raycast 统一口径：dir 允许非单位长度，但 max_dist 与 out_t
+       一律是世界空间距离。原来直接把 dir 当单位向量用，非单位 dir 会让 t 缩放出错。 */
+    double dir_len = v3_len(dir);
+    if (dir_len <= PCORE_GEOM_EPS)
+        return false;
+    Vec3 nd = v3_scale(dir, 1.0 / dir_len);
     Vec3 m_axes[3];
     pcore_single_quat_axes(mesh_body->rot, m_axes);
     Vec3 o_loc = world_to_local(mesh_body, m_axes, orig);
-    Vec3 d_loc = dir_world_to_local(m_axes, dir);
+    Vec3 d_loc = dir_world_to_local(m_axes, nd);
     double best_t = max_dist;
     Vec3 best_n_loc = {0.0, 1.0, 0.0};
     bool hit = false;
@@ -283,7 +287,7 @@ bool pcore_mesh_raycast(const PCoreBody *mesh_body, Vec3 orig, Vec3 dir, double 
         Vec3 e2 = v3_sub(tri->v2, tri->v0);
         Vec3 h = v3_cross(d_loc, e2);
         double a = v3_dot(e1, h);
-        if (fabs(a) <= MESH_EPS)
+        if (fabs(a) <= PCORE_GEOM_EPS)
             continue;
         double f = 1.0 / a;
         Vec3 s = v3_sub(o_loc, tri->v0);
