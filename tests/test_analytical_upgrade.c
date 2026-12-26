@@ -1017,6 +1017,106 @@ static void test_eight_layer_tower(void)
     pcore_sdk_destroy_world(w);
 }
 
+/* ---- 5.2c 20 层方块塔：默认 14 次迭代下竖直 + 整岛入睡（阶段七下半程） ----
+   这是「模拟岛 + 按岛自适应冲击传播」的契约测试：
+   - 岛大小为 20（> PCORE_ISLAND_SMALL_BODIES），必须拿到完整的 14 次速度迭代；
+   - 岛最大拓扑层数 20，冲击遍数应取到 min(8, 20/2) = 8，高塔才不会侧倾。
+   旧行为（逐体各自入睡 + 邻居唤醒）在这里必然跑到 0/20：
+   成员跨阈值的帧次天然错开，先睡下的那个下一帧就被邻居清零。 */
+static void test_twenty_layer_tower(void)
+{
+    const int layers = 20;
+    const int iterations = 14; /* 默认迭代数，不再靠加迭代掩盖问题 */
+    PCoreWorld *w = mk_world(9.8, 0.0);
+    pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+    pcore_sdk_add_plane(w, v3(0, 0, 0), v3(0, 1, 0), 0);
+    for (int i = 0; i < layers; ++i)
+        pcore_sdk_add_box(w, v3(0, 0.3 + i * 0.6, 0), v3(0.3, 0.3, 0.3), 1.0, 0);
+    for (int s = 0; s < 1000; ++s)
+        pcore_sdk_step(w, 1.0 / 120.0, 1, iterations);
+
+    double mx = 0.0, mz = 0.0, mdy = 0.0;
+    int asleep = 0;
+    int island_size = w->isl_size[0];
+    int island_layer = w->isl_max_layer[0];
+    int shocks = w->isl_shock_limit[0];
+    for (int i = 0; i < layers; ++i)
+    {
+        PCoreVec3 p;
+        PCoreQuat q;
+        pcore_sdk_get_transform(w, i, &p, &q);
+        if (fabs(p.x) > mx)
+            mx = fabs(p.x);
+        if (fabs(p.z) > mz)
+            mz = fabs(p.z);
+        double expect = 0.3 + i * 0.6;
+        if (fabs(p.y - expect) > mdy)
+            mdy = fabs(p.y - expect);
+        if (w->bodies[i].sleeping)
+            asleep++;
+    }
+    char buf[256];
+    snprintf(buf, sizeof(buf), "|x|=%.4f |z|=%.4f |dy|=%.4f（岛 %d 体 / 顶层 %d / 冲击 %d 遍）", mx, mz, mdy,
+             island_size, island_layer, shocks);
+    /* dy 允许 5 cm：每层接触死区 2 mm，20 层累计下来就是这个量级，不是倒塌 */
+    check("20 层塔：1000 步 / 14 次迭代后竖直不塌", mx < 0.05 && mz < 0.05 && mdy < 0.05, buf);
+    snprintf(buf, sizeof(buf), "入睡 %d/%d（整岛同步）", asleep, layers);
+    check("20 层塔：全面进入休眠", asleep == layers, buf);
+    snprintf(buf, sizeof(buf), "岛 %d 体，最大层 %d，冲击 %d 遍（期望 8）", island_size, island_layer, shocks);
+    check("20 层塔：岛参数分派正确", island_size == layers && island_layer == layers && shocks == 8, buf);
+    pcore_sdk_destroy_world(w);
+}
+
+/* ---- 5.2d 模拟岛降迭代与整岛唤醒 ---- */
+static void test_island_adaptive(void)
+{
+    /* 一个孤立单盒贴地：岛大小 1，必须拿到降后的迭代数 */
+    PCoreWorld *w = mk_world(9.8, 0.0);
+    pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+    pcore_sdk_add_plane(w, v3(0, 0, 0), v3(0, 1, 0), 0);
+    int solo = pcore_sdk_add_box(w, v3(0, 0.3, 0), v3(0.3, 0.3, 0.3), 1.0, 0);
+    /* 远处一个 4 体小塔：岛大小 4 > 3，必须拿满 14 次 */
+    int stack[4];
+    for (int i = 0; i < 4; ++i)
+        stack[i] = pcore_sdk_add_box(w, v3(4.0, 0.3 + i * 0.6, 0), v3(0.3, 0.3, 0.3), 1.0, 0);
+    for (int s = 0; s < 60; ++s)
+        pcore_sdk_step(w, 1.0 / 120.0, 1, 14);
+    char buf[192];
+    snprintf(buf, sizeof(buf), "单体岛 %d 次（期望 %d），4 体岛 %d 次（期望 14）",
+             w->isl_iter_limit[w->isl_root[solo]], PCORE_ISLAND_SMALL_ITERS,
+             w->isl_iter_limit[w->isl_root[stack[0]]]);
+    check("模拟岛：小岛降迭代、大岛保默认",
+          w->isl_iter_limit[w->isl_root[solo]] == PCORE_ISLAND_SMALL_ITERS &&
+              w->isl_iter_limit[w->isl_root[stack[0]]] == 14,
+          buf);
+
+    /* 让它睡下去，再用一个刚体撞醒，检查整岛同时醒来 */
+    for (int s = 0; s < 900; ++s)
+        pcore_sdk_step(w, 1.0 / 120.0, 1, 14);
+    int slept = 0;
+    for (int i = 0; i < 4; ++i)
+        if (w->bodies[stack[i]].sleeping)
+            slept++;
+    int sleeper = (slept == 4);
+    /* 悬一个快速球体从侧面撞中间那层 */
+    int ball = pcore_sdk_add_sphere(w, v3(2.2, 1.0, 0), 0.25, 1.0, 0);
+    pcore_sdk_set_momentum(w, ball, v3(12.0, 0.0, 0.0));
+    int woken = 0;
+    for (int s = 0; s < 40; ++s)
+    {
+        pcore_sdk_step(w, 1.0 / 120.0, 1, 14);
+        int awake_now = 0;
+        for (int i = 0; i < 4; ++i)
+            if (!w->bodies[stack[i]].sleeping)
+                awake_now++;
+        if (awake_now > woken)
+            woken = awake_now;
+    }
+    snprintf(buf, sizeof(buf), "撞击前入睡 %d/4，撞击后最多唤醒 %d/4", slept, woken);
+    check("模拟岛：受力整岛唤醒", sleeper && woken == 4, buf);
+    pcore_sdk_destroy_world(w);
+}
+
 /* ---- 5.3 策略表完整性与越界保护 ---- */
 static void test_shape_ops_table(void)
 {
@@ -1134,6 +1234,8 @@ int main(void)
     test_mesh_bvh();
     test_split_impulse_stack();
     test_eight_layer_tower();
+    test_twenty_layer_tower();
+    test_island_adaptive();
     test_stack_sleeps();
     test_shape_ops_table();
     section_leak_check("[泄漏] 专项段落", base_blocks, base_bytes);

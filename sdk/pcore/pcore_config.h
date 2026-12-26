@@ -32,7 +32,29 @@
 #ifndef PCORE_POSITION_BETA
 #define PCORE_POSITION_BETA 0.25          /* 伪速度法的纠偏比例 */
 #endif
-#define PCORE_SHOCK_PASSES 8              /* 速度层冲击传播遍数：实测 20 层塔需要 8 遍才能压到入睡阈值以下 */
+/* 冲击传播遍数按岛的最大拓扑层数自适应：
+   max_layer <= PCORE_ISLAND_DEEP_LAYER 的浅岛只做 PCORE_SHOCK_PASSES_MIN 遍（保住吞吐），
+   高层堆叠岛提升到 min(PCORE_SHOCK_PASSES_MAX, max_layer / 2) 遍（保住 20 层塔）。 */
+#ifndef PCORE_SHOCK_PASSES_MAX
+#define PCORE_SHOCK_PASSES_MAX 8 /* 冲击传播遍数上限：实测 20 层塔需要 8 遍 */
+#endif
+#ifndef PCORE_SHOCK_PASSES_MIN
+#define PCORE_SHOCK_PASSES_MIN 2 /* 浅岛只做 2 遍（恢复极速吞吐） */
+#endif
+#ifndef PCORE_ISLAND_DEEP_LAYER
+#define PCORE_ISLAND_DEEP_LAYER 4 /* 超过这个拓扑层数才算高层堆叠岛 */
+#endif
+#ifndef PCORE_ISLAND_SMALL_BODIES
+#define PCORE_ISLAND_SMALL_BODIES 3 /* 刚体数 <= 该值的岛降低速度迭代次数 */
+#endif
+#ifndef PCORE_ISLAND_SMALL_ITERS
+/* 实测：5 次会让 7 号复合体场景（三个旋转哑铃互撞）把哑铃弹到 5.67 m（基线 2.5 m 以内），
+   6 次起与基线行为一致。小岛本来流形就少，6 次已能拿到 25% 的节省，不必担风险。 */
+#define PCORE_ISLAND_SMALL_ITERS 6 /* 小岛使用的速度迭代次数 */
+#endif
+/* 窄相分离轴缓存：独立开放寻址表，容量取 2 的幂，键是刚体对（升序） */
+#define PCORE_SEP_CACHE_BUCKETS (1u << 14)
+#define PCORE_SEP_CACHE_PROBE 8 /* 线性探测上限，满了就抢最老的槽位 */
 #define PCORE_WARM_START_FACTOR 0.85      /* 跨帧热启动冲量保留比例 (无量纲) */
 #define PCORE_WARM_MATCH_DIST 0.04        /* 热启动接触点匹配距离 m */
 #define PCORE_RESTITUTION_SLOP_G_MULT 2.0 /* 弹性阈值 = 该系数 * g * dt m/s */

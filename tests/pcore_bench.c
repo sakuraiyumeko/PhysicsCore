@@ -6,6 +6,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 #define TERRAIN_GRID 33 /* 32×32×2 = 2048 三角形地形 */
@@ -96,6 +97,8 @@ typedef struct
     double fps;
     PCoreStepStatsInfo st;
     int contact_bodies;
+    int manifolds;
+    int islands;
 } Row;
 
 static Row run_scale(int n_bodies, int frames)
@@ -158,24 +161,54 @@ static Row run_scale(int n_bodies, int frames)
         }
     }
     r.contact_bodies = cnt;
+    r.manifolds = w->manifold_count;
+    r.islands = w->island_count;
     pcore_sdk_destroy_world(w);
     return r;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
-    const int scales[] = {100, 200, 500, 1000, 1500, 2000, 3000, 4000};
-    const int n_scales = (int)(sizeof(scales) / sizeof(scales[0]));
-    const int FRAMES = 120;
+    int scales[16] = {100, 200, 500, 1000, 1500, 2000, 3000, 4000};
+    int n_scales = 8;
+    int FRAMES = 120;
+    /* 可选参数：--n <规模列表...> --frames <帧数>
+       大规模压测噪声很大（同源码 5 轮能差 20%），做 A/B 对比时
+       最好固定少数几个规模多跑几轮取最小值。 */
+    for (int a = 1; a < argc; ++a)
+    {
+        if (!strcmp(argv[a], "--frames") && a + 1 < argc)
+        {
+            FRAMES = atoi(argv[++a]);
+            if (FRAMES < 1)
+                FRAMES = 1;
+        }
+        else if (!strcmp(argv[a], "--n"))
+        {
+            n_scales = 0;
+            while (a + 1 < argc && argv[a + 1][0] != '-' && n_scales < 16)
+                scales[n_scales++] = atoi(argv[++a]);
+            if (n_scales == 0)
+            {
+                scales[0] = 1000;
+                n_scales = 1;
+            }
+        }
+        else
+        {
+            printf("用法：%s [--n 1000 1500 ...] [--frames 120]\n", argv[0]);
+            return 1;
+        }
+    }
 
-    printf("==== pcore 极限吞吐量剖面（-O2, 200 帧/规模, 2048 三角形 BVH 地形 + 混装堆叠）====\n\n");
-    printf("%6s %10s %9s %8s %12s\n", "N", "ms/frame", "FPS", "接触体", "活跃占比");
+    printf("==== pcore 极限吞吐量剖面（-O2, %d 帧/规模, 2048 三角形 BVH 地形 + 混装堆叠）====\n\n", FRAMES);
+    printf("%6s %10s %9s %8s %12s %8s %7s\n", "N", "ms/frame", "FPS", "接触体", "活跃占比", "流形", "岛");
     Row rows[16];
     for (int i = 0; i < n_scales; ++i)
     {
         rows[i] = run_scale(scales[i], FRAMES);
-        printf("%6d %10.3f %9.2f %8d %11.1f%%\n", rows[i].n, rows[i].avg_ms, rows[i].fps, rows[i].contact_bodies,
-               100.0 * rows[i].contact_bodies / rows[i].n);
+        printf("%6d %10.3f %9.2f %8d %11.1f%% %8d %7d\n", rows[i].n, rows[i].avg_ms, rows[i].fps,
+               rows[i].contact_bodies, 100.0 * rows[i].contact_bodies / rows[i].n, rows[i].manifolds, rows[i].islands);
     }
 
     printf("\n==== 7 个子阶段耗时分解（µs/帧）====\n\n");

@@ -41,7 +41,24 @@ typedef struct PCoreWorld
     int layer_head[PCORE_MAX_BODIES + 1];      /* BFS 邻接链表头（按刚体索引） */
     int layer_next[PCORE_MANIFOLD_POOL_CAP * 2]; /* 邻接链表：每条流形两端各一个节点 */
     int layer_queue[PCORE_MAX_BODIES];         /* BFS 队列 */
-    int solve_order[PCORE_MAX_BODIES * PCORE_MANIFOLD_POOL_MULT];
+    int solve_order[PCORE_MANIFOLD_POOL_CAP];  /* 只含“至少一侧清醒”的流形 */
+    int solve_count;                           /* solve_order 的有效长度 */
+    unsigned char solve_iter[PCORE_MANIFOLD_POOL_CAP];  /* 该流形参与的迭代轮数（按岛） */
+    unsigned char solve_shock[PCORE_MANIFOLD_POOL_CAP]; /* 该流形参与的冲击传播遍数（按岛） */
+    /* 并查集模拟岛：1~3 刚体的小岛降迭代，大岛保默认；整岛同睡同醒。
+       parent/rank 是并查集本体（按体索引），其余按压实后的根索引。 */
+    int isl_parent[PCORE_MAX_BODIES];
+    int isl_rank[PCORE_MAX_BODIES];
+    int isl_root[PCORE_MAX_BODIES];     /* 每个刚体所属岛的根 */
+    int isl_size[PCORE_MAX_BODIES];     /* 每个根的动态刚体数 */
+    int isl_max_layer[PCORE_MAX_BODIES];/* 每个根的最大拓扑层数 */
+    int isl_iter_limit[PCORE_MAX_BODIES];  /* 每个根的速度迭代轮数 */
+    int isl_shock_limit[PCORE_MAX_BODIES]; /* 每个根的冲击传播遍数 */
+    unsigned char isl_sleep_ok[PCORE_MAX_BODIES]; /* 每个根：成员是否都达到入睡条件 */
+    int island_count;
+    /* 窄相分离轴缓存（独立开放寻址表，不占用 manifold_pool 的计数） */
+    PCoreSepAxisEntry sep_cache[PCORE_SEP_CACHE_BUCKETS];
+    int sep_stamp;
     PCoreManifold *manifolds;
     /* 单步性能剖析（默认关闭，关闭时代价只有一个 if） */
     PCoreStepStats stats;

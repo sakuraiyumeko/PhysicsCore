@@ -259,4 +259,16 @@ typedef struct
     int point_count;
 } PCoreManifold;
 
+/* 窄相分离轴缓存条目（独立的开放寻址表，不占 manifold_pool 的计数）。
+   只缓存 BOX/BOX 与含 CONVEX 的刚体对上一次的最小穿透轴：
+   下一帧先沿这根轴做一次投影，确认已分离就直接跳过完整的 15 轴 SAT 或 GJK/EPA。
+   缓存过期只会多算一次，不会算错——判定仍然是精确的分离谓词。 */
+typedef struct
+{
+    int body_a;   /* 升序的键，-1 表示空槽 */
+    int body_b;
+    int stamp;    /* 写入时的帧序号，用于满了以后淘汰最老的槽位 */
+    Vec3 axis;    /* 单位向量，方向 A -> B */
+} PCoreSepAxisEntry;
+
 #endif
