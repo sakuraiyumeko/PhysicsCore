@@ -1,6 +1,7 @@
 #include "pcore_single.h"
 #include <math.h>
 #include "pcore_math.h"
+#include "pcore_shape.h"
 enum
 {
     AX_X = 0,
@@ -69,46 +70,6 @@ static inline Vec3 ang_vel_from_L(const PCoreBody *b, const Vec3 axes[AX_DIM], V
     return v3_add(v3_add(v3_scale(axes[AX_X], lx), v3_scale(axes[AX_Y], ly)), v3_scale(axes[AX_Z], lz));
 }
 
-static double compute_projected_area(const PCoreBody *b, const Vec3 axes[AX_DIM])
-{
-    if (b->shape == PCORE_SHAPE_SPHERE)
-    {
-        return 3.14159265358979323846 * b->radius * b->radius;
-    }
-    if (b->shape == PCORE_SHAPE_CAPSULE)
-    {
-        double r = b->radius;
-        double h = b->half_extents.y;
-        double circle_area = 3.14159265358979323846 * r * r;
-        double side_area = 4.0 * r * h;
-        double p_len = v3_len(b->mom);
-        if (p_len < 1e-9)
-            return circle_area + 0.5 * side_area;
-        Vec3 dir = v3_scale(b->mom, 1.0 / p_len);
-        double cos_theta = fabs(v3_dot(axes[AX_Y], dir));
-        double sin_theta = sqrt((1.0 - cos_theta * cos_theta > 0.0) ? (1.0 - cos_theta * cos_theta) : 0.0);
-        return circle_area + side_area * sin_theta;
-    }
-    /* 凸包 / 复合体：优先用形状资源自己的局部 AABB 推等效包围盒，
-       避免直接用刚体的 half_extents（对不对称凸包会偏大或不对称） */
-    Vec3 ext = b->half_extents;
-    if ((b->shape == PCORE_SHAPE_CONVEX || b->shape == PCORE_SHAPE_COMPOUND) && b->shape_asset)
-    {
-        const PCoreAABB *la = &b->shape_asset->local_aabb;
-        ext.x = 0.5 * (la->max.x - la->min.x);
-        ext.y = 0.5 * (la->max.y - la->min.y);
-        ext.z = 0.5 * (la->max.z - la->min.z);
-    }
-    double ax = 4.0 * ext.y * ext.z;
-    double ay = 4.0 * ext.x * ext.z;
-    double az = 4.0 * ext.x * ext.y;
-    double p_len = v3_len(b->mom);
-    if (p_len < 1e-9)
-        return (ax + ay + az) / 3.0;
-    Vec3 dir = v3_scale(b->mom, 1.0 / p_len);
-    return ax * fabs(v3_dot(axes[AX_X], dir)) + ay * fabs(v3_dot(axes[AX_Y], dir)) + az * fabs(v3_dot(axes[AX_Z], dir));
-}
-
 /* f(y) = y - 1 + e^(-y)。它就是 "dt - tau*(1-e)" 去掉 tau 因子后的部分。
    直接算 dt - k_impulse 会在 dt/tau 很小时把两个 dt 量级的数相减，只剩两三位有效数字；
    小 y 走泰勒展开（y²/2 - y³/6 + y⁴/24 - y⁵/120）就能保住全精度。 */
@@ -124,7 +85,7 @@ void pcore_single_step(PCoreBody *b, const PCoreMaterial *mat, double dt, double
     Vec3 f_total = b->force;
     f_total.y -= b->mass * g;
     // 2. 动态迎风面积与瞬时有效空气阻力 k_eff
-    double s_proj = compute_projected_area(b, axes);
+    double s_proj = pcore_shape_projected_area(b, axes);
     double p_mag = v3_len(b->mom);
     double k_eff = density * s_proj * (mat->drag_cd1 + mat->drag_cd2 * (p_mag / b->mass));
     /* 阻力小到可以忽略时走精确的匀加速极限，别让 1e-8 的夹底值

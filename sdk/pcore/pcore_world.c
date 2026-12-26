@@ -1,5 +1,6 @@
 #include "pcore_world.h"
 #include "pcore_single.h"
+#include "pcore_gravity.h"
 #include "pcore_pair.h"
 #include "pcore_joint.h"
 #include "pcore_query.h"
@@ -7,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "pcore_math.h"
+#include "pcore_shape.h"
 
 /* 凸包棱表生成的上限：超过这个顶点数就只画点不画线（枚举中子集代价 O(n^4)） */
 
@@ -28,39 +30,6 @@ static inline int pair_idx(int a, int b)
         b = t;
     }
     return (a * (a + 1)) / 2 + b;
-}
-
-static void compute_body_aabb(PCoreBody *b)
-{
-    if (b->shape == PCORE_SHAPE_SPHERE)
-    {
-        double r = b->radius + PCORE_AABB_MARGIN;
-        b->aabb.min = (Vec3){b->pos.x - r, b->pos.y - r, b->pos.z - r};
-        b->aabb.max = (Vec3){b->pos.x + r, b->pos.y + r, b->pos.z + r};
-    }
-    else if (b->shape == PCORE_SHAPE_CAPSULE)
-    {
-        Vec3 axes[AX_DIM];
-        pcore_single_quat_axes(b->rot, axes);
-        double h = b->half_extents.y;
-        double r = b->radius + PCORE_AABB_MARGIN;
-        double ex = fabs(axes[AX_Y].x) * h + r;
-        double ey = fabs(axes[AX_Y].y) * h + r;
-        double ez = fabs(axes[AX_Y].z) * h + r;
-        b->aabb.min = (Vec3){b->pos.x - ex, b->pos.y - ey, b->pos.z - ez};
-        b->aabb.max = (Vec3){b->pos.x + ex, b->pos.y + ey, b->pos.z + ez};
-    }
-    else
-    {
-        Vec3 axes[AX_DIM];
-        pcore_single_quat_axes(b->rot, axes);
-        Vec3 h = b->half_extents;
-        double ex = fabs(axes[AX_X].x) * h.x + fabs(axes[AX_Y].x) * h.y + fabs(axes[AX_Z].x) * h.z + PCORE_AABB_MARGIN;
-        double ey = fabs(axes[AX_X].y) * h.x + fabs(axes[AX_Y].y) * h.y + fabs(axes[AX_Z].y) * h.z + PCORE_AABB_MARGIN;
-        double ez = fabs(axes[AX_X].z) * h.x + fabs(axes[AX_Y].z) * h.y + fabs(axes[AX_Z].z) * h.z + PCORE_AABB_MARGIN;
-        b->aabb.min = (Vec3){b->pos.x - ex, b->pos.y - ey, b->pos.z - ez};
-        b->aabb.max = (Vec3){b->pos.x + ex, b->pos.y + ey, b->pos.z + ez};
-    }
 }
 
 static inline bool aabb_overlap(const PCoreAABB *a, const PCoreAABB *b)
@@ -112,623 +81,11 @@ static PCorePairProp query_pair(const PCoreWorld *w, int id_a, int id_b)
     return res;
 }
 
-static int alloc_shape_slot(PCoreWorld *w)
-{
-    if (!w)
-        return PCORE_INVALID_INDEX;
-    for (int i = 0; i < PCORE_MAX_SHAPES; ++i)
-    {
-        if (!w->shapes[i].active)
-        {
-            memset(&w->shapes[i], 0, sizeof(PCoreShapeAsset));
-            w->shapes[i].active = true;
-            return i;
-        }
-    }
-    return PCORE_INVALID_INDEX;
-}
-
-int pcore_world_create_sphere_shape(PCoreWorld *w, double radius)
-{
-    int id = alloc_shape_slot(w);
-    if (id < 0)
-        return PCORE_INVALID_INDEX;
-    PCoreShapeAsset *s = &w->shapes[id];
-    s->type = PCORE_SHAPE_SPHERE;
-    s->radius = radius;
-    s->local_aabb.min = (Vec3){-radius, -radius, -radius};
-    s->local_aabb.max = (Vec3){radius, radius, radius};
-    return id;
-}
-
-int pcore_world_create_box_shape(PCoreWorld *w, Vec3 half_extents)
-{
-    int id = alloc_shape_slot(w);
-    if (id < 0)
-        return PCORE_INVALID_INDEX;
-    PCoreShapeAsset *s = &w->shapes[id];
-    s->type = PCORE_SHAPE_BOX;
-    s->half_extents = half_extents;
-    s->local_aabb.min = (Vec3){-half_extents.x, -half_extents.y, -half_extents.z};
-    s->local_aabb.max = half_extents;
-    return id;
-}
-
-int pcore_world_create_capsule_shape(PCoreWorld *w, double radius, double half_height)
-{
-    int id = alloc_shape_slot(w);
-    if (id < 0)
-        return PCORE_INVALID_INDEX;
-    PCoreShapeAsset *s = &w->shapes[id];
-    s->type = PCORE_SHAPE_CAPSULE;
-    s->radius = radius;
-    s->half_extents = (Vec3){radius, half_height, radius};
-    s->local_aabb.min = (Vec3){-radius, -(half_height + radius), -radius};
-    s->local_aabb.max = (Vec3){radius, half_height + radius, radius};
-    return id;
-}
-
-int pcore_world_create_mesh_shape(PCoreWorld *w, const Vec3 *vertices, int vertex_count, const int *indices, int index_count)
-{
-    if (!w || !vertices || !indices || vertex_count < PCORE_TRI_INDICES || index_count < PCORE_TRI_INDICES)
-        return PCORE_INVALID_INDEX;
-    int tri_count = index_count / PCORE_TRI_INDICES;
-    PCoreTriangle *tris = (PCoreTriangle *)malloc(sizeof(PCoreTriangle) * (size_t)tri_count);
-    if (!tris)
-        return PCORE_INVALID_INDEX;
-
-    int id = alloc_shape_slot(w);
-    if (id < 0)
-    {
-        free(tris);
-        return PCORE_INVALID_INDEX;
-    }
-
-    Vec3 min_p = {1e18, 1e18, 1e18};
-    Vec3 max_p = {-1e18, -1e18, -1e18};
-    int valid_tris = 0;
-
-    for (int t = 0; t < tri_count; ++t)
-    {
-        int i0 = indices[t * PCORE_TRI_INDICES + 0];
-        int i1 = indices[t * PCORE_TRI_INDICES + 1];
-        int i2 = indices[t * PCORE_TRI_INDICES + 2];
-        if (i0 < 0 || i0 >= vertex_count || i1 < 0 || i1 >= vertex_count || i2 < 0 || i2 >= vertex_count)
-            continue;
-
-        Vec3 v0 = vertices[i0];
-        Vec3 v1 = vertices[i1];
-        Vec3 v2 = vertices[i2];
-        Vec3 e1 = {v1.x - v0.x, v1.y - v0.y, v1.z - v0.z};
-        Vec3 e2 = {v2.x - v0.x, v2.y - v0.y, v2.z - v0.z};
-        Vec3 n = {e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x};
-        double nl = sqrt(n.x * n.x + n.y * n.y + n.z * n.z);
-        if (nl <= PCORE_EPSILON)
-            continue;
-        n.x /= nl;
-        n.y /= nl;
-        n.z /= nl;
-
-        PCoreTriangle *dst = &tris[valid_tris++];
-        dst->v0 = v0;
-        dst->v1 = v1;
-        dst->v2 = v2;
-        dst->normal = n;
-        dst->aabb.min = (Vec3){fmin(v0.x, fmin(v1.x, v2.x)), fmin(v0.y, fmin(v1.y, v2.y)), fmin(v0.z, fmin(v1.z, v2.z))};
-        dst->aabb.max = (Vec3){fmax(v0.x, fmax(v1.x, v2.x)), fmax(v0.y, fmax(v1.y, v2.y)), fmax(v0.z, fmax(v1.z, v2.z))};
-
-        if (dst->aabb.min.x < min_p.x)
-            min_p.x = dst->aabb.min.x;
-        if (dst->aabb.min.y < min_p.y)
-            min_p.y = dst->aabb.min.y;
-        if (dst->aabb.min.z < min_p.z)
-            min_p.z = dst->aabb.min.z;
-        if (dst->aabb.max.x > max_p.x)
-            max_p.x = dst->aabb.max.x;
-        if (dst->aabb.max.y > max_p.y)
-            max_p.y = dst->aabb.max.y;
-        if (dst->aabb.max.z > max_p.z)
-            max_p.z = dst->aabb.max.z;
-    }
-
-    if (valid_tris == 0)
-    {
-        free(tris);
-        w->shapes[id].active = false;
-        return PCORE_INVALID_INDEX;
-    }
-
-    PCoreShapeAsset *s = &w->shapes[id];
-    s->type = PCORE_SHAPE_MESH;
-    s->triangles = tris;
-    s->triangle_count = valid_tris;
-    s->local_aabb.min = min_p;
-    s->local_aabb.max = max_p;
-    s->half_extents = (Vec3){
-        fmax(fabs(min_p.x), fabs(max_p.x)),
-        fmax(fabs(min_p.y), fabs(max_p.y)),
-        fmax(fabs(min_p.z), fabs(max_p.z))};
-    return id;
-}
-
 /* 用“三点定面 + 全点同侧”暴力枚举凸包面，再去重出棱表。
    顶点数超过 PCORE_CONVEX_FACET_MAX_VERTS 时直接放弃（碰撞完全不受影响）。 */
 /* 用"三点定面 + 全点同侧"暴力枚举凸包面，一次算出棱表和半空间平面表。
    顶点数超过 PCORE_CONVEX_FACET_MAX_VERTS 时直接放弃（碰撞不受影响，射线走 GJK 回退）。
    平面约定：n_local 指向凸包外部，n_local·x_local <= offset。 */
-static int *build_convex_topology(const Vec3 *verts, int n, int *out_edge_count,
-                                  PCoreConvexPlane **out_planes, int *out_plane_count)
-{
-    *out_edge_count = 0;
-    *out_planes = NULL;
-    *out_plane_count = 0;
-    if (n < 4 || n > PCORE_CONVEX_FACET_MAX_VERTS)
-        return NULL;
-
-    double scale = 1.0;
-    for (int i = 0; i < n; ++i)
-    {
-        double ax = fabs(verts[i].x);
-        double ay = fabs(verts[i].y);
-        double az = fabs(verts[i].z);
-        if (ax > scale)
-            scale = ax;
-        if (ay > scale)
-            scale = ay;
-        if (az > scale)
-            scale = az;
-    }
-    const double tol = 1e-9 * scale;
-
-    Vec3 facet_n[PCORE_CONVEX_FACET_MAX];
-    double facet_d[PCORE_CONVEX_FACET_MAX];
-    int facet_i[PCORE_CONVEX_FACET_MAX][PCORE_TRI_INDICES];
-    int facet_count = 0;
-
-    for (int i = 0; i < n && facet_count < PCORE_CONVEX_FACET_MAX; ++i)
-    {
-        for (int j = i + 1; j < n && facet_count < PCORE_CONVEX_FACET_MAX; ++j)
-        {
-            for (int k = j + 1; k < n && facet_count < PCORE_CONVEX_FACET_MAX; ++k)
-            {
-                Vec3 e1 = {verts[j].x - verts[i].x, verts[j].y - verts[i].y, verts[j].z - verts[i].z};
-                Vec3 e2 = {verts[k].x - verts[i].x, verts[k].y - verts[i].y, verts[k].z - verts[i].z};
-                Vec3 nr = {e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x};
-                double nl = sqrt(nr.x * nr.x + nr.y * nr.y + nr.z * nr.z);
-                if (nl <= tol) /* 共线退化三元组 */
-                    continue;
-                nr.x /= nl;
-                nr.y /= nl;
-                nr.z /= nl;
-                double d = nr.x * verts[i].x + nr.y * verts[i].y + nr.z * verts[i].z;
-
-                double mx = -1e300;
-                double mn = 1e300;
-                for (int m = 0; m < n; ++m)
-                {
-                    double t = nr.x * verts[m].x + nr.y * verts[m].y + nr.z * verts[m].z - d;
-                    if (t > mx)
-                        mx = t;
-                    if (t < mn)
-                        mn = t;
-                }
-                if (mx <= tol)
-                {
-                    facet_n[facet_count] = nr;
-                    facet_d[facet_count] = d;
-                }
-                else if (mn >= -tol)
-                {
-                    facet_n[facet_count] = (Vec3){-nr.x, -nr.y, -nr.z};
-                    facet_d[facet_count] = -d;
-                }
-                else
-                {
-                    continue;
-                }
-                facet_i[facet_count][0] = i;
-                facet_i[facet_count][1] = j;
-                facet_i[facet_count][2] = k;
-                facet_count++;
-            }
-        }
-    }
-    if (facet_count == 0)
-        return NULL;
-
-    /* ---- 半空间平面：按法线去重 ---- */
-    PCoreConvexPlane *planes = (PCoreConvexPlane *)malloc(sizeof(PCoreConvexPlane) * PCORE_CONVEX_FACET_MAX);
-    int plane_count = 0;
-    if (planes)
-    {
-        for (int f = 0; f < facet_count; ++f)
-        {
-            bool dup = false;
-            for (int q = 0; q < plane_count; ++q)
-            {
-                double dot = planes[q].normal.x * facet_n[f].x + planes[q].normal.y * facet_n[f].y +
-                             planes[q].normal.z * facet_n[f].z;
-                if (dot > 1.0 - 1e-6)
-                {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup)
-            {
-                planes[plane_count].normal = facet_n[f];
-                planes[plane_count].offset = facet_d[f];
-                plane_count++;
-            }
-        }
-        if (plane_count > 0)
-        {
-            *out_planes = planes;
-            *out_plane_count = plane_count;
-        }
-        else
-        {
-            free(planes);
-        }
-    }
-
-    /* ---- 棱表：剔除三角剖分留下的共面对角线 ---- */
-    enum { EDGE_MAX = PCORE_CONVEX_FACET_MAX * PCORE_TRI_INDICES };
-    int ea[EDGE_MAX];
-    int eb[EDGE_MAX];
-    Vec3 en1[EDGE_MAX];
-    Vec3 en2[EDGE_MAX];
-    int eu[EDGE_MAX];
-    int edge_total = 0;
-
-    for (int f = 0; f < facet_count; ++f)
-    {
-        for (int e = 0; e < PCORE_TRI_INDICES; ++e)
-        {
-            int va = facet_i[f][e];
-            int vb = facet_i[f][(e + 1) % PCORE_TRI_INDICES];
-            int lo = (va < vb) ? va : vb;
-            int hi = (va < vb) ? vb : va;
-            int found = -1;
-            for (int q = 0; q < edge_total; ++q)
-            {
-                if (ea[q] == lo && eb[q] == hi)
-                {
-                    found = q;
-                    break;
-                }
-            }
-            if (found < 0)
-            {
-                if (edge_total >= EDGE_MAX)
-                    continue;
-                ea[edge_total] = lo;
-                eb[edge_total] = hi;
-                en1[edge_total] = facet_n[f];
-                en2[edge_total] = facet_n[f];
-                eu[edge_total] = 1;
-                edge_total++;
-            }
-            else
-            {
-                en2[found] = facet_n[f];
-                if (eu[found] < 2)
-                    eu[found]++;
-            }
-        }
-    }
-
-    int *out = (int *)malloc(sizeof(int) * 2 * (size_t)edge_total);
-    if (!out)
-        return NULL;
-    int keep = 0;
-    for (int q = 0; q < edge_total; ++q)
-    {
-        bool coplanar = (eu[q] >= 2) &&
-                        (fabs(en1[q].x * en2[q].x + en1[q].y * en2[q].y + en1[q].z * en2[q].z) > 1.0 - 1e-6);
-        if (coplanar)
-            continue;
-        out[keep * 2 + 0] = ea[q];
-        out[keep * 2 + 1] = eb[q];
-        keep++;
-    }
-    if (keep == 0)
-    {
-        free(out);
-        return NULL;
-    }
-    *out_edge_count = keep;
-    return out;
-}
-
-int pcore_world_create_convex_shape(PCoreWorld *w, const Vec3 *vertices, int vertex_count)
-{
-    if (!w || !vertices || vertex_count < 4)
-        return PCORE_INVALID_INDEX;
-
-    Vec3 *vcopy = (Vec3 *)malloc(sizeof(Vec3) * (size_t)vertex_count);
-    if (!vcopy)
-        return PCORE_INVALID_INDEX;
-
-    int id = alloc_shape_slot(w);
-    if (id < 0)
-    {
-        free(vcopy);
-        return PCORE_INVALID_INDEX;
-    }
-
-    Vec3 min_p = {1e18, 1e18, 1e18};
-    Vec3 max_p = {-1e18, -1e18, -1e18};
-    for (int i = 0; i < vertex_count; ++i)
-    {
-        vcopy[i] = vertices[i];
-        if (vertices[i].x < min_p.x)
-            min_p.x = vertices[i].x;
-        if (vertices[i].y < min_p.y)
-            min_p.y = vertices[i].y;
-        if (vertices[i].z < min_p.z)
-            min_p.z = vertices[i].z;
-        if (vertices[i].x > max_p.x)
-            max_p.x = vertices[i].x;
-        if (vertices[i].y > max_p.y)
-            max_p.y = vertices[i].y;
-        if (vertices[i].z > max_p.z)
-            max_p.z = vertices[i].z;
-    }
-
-    PCoreShapeAsset *s = &w->shapes[id];
-    s->type = PCORE_SHAPE_CONVEX;
-    s->convex_verts = vcopy;
-    s->convex_vert_count = vertex_count;
-    s->convex_edges = build_convex_topology(vcopy, vertex_count, &s->convex_edge_count,
-                                            &s->convex_planes, &s->convex_plane_count);
-    s->local_aabb.min = min_p;
-    s->local_aabb.max = max_p;
-    s->half_extents = (Vec3){
-        fmax(fabs(min_p.x), fabs(max_p.x)),
-        fmax(fabs(min_p.y), fabs(max_p.y)),
-        fmax(fabs(min_p.z), fabs(max_p.z))};
-    return id;
-}
-
-int pcore_world_create_compound_shape(PCoreWorld *w, const int *child_shape_ids, const Vec3 *local_positions, const double *weights, int child_count)
-{
-    if (!w || !child_shape_ids || !local_positions || child_count <= 0 || child_count > PCORE_MAX_COMPOUND_CHILDREN)
-        return PCORE_INVALID_INDEX;
-
-    for (int i = 0; i < child_count; ++i)
-    {
-        int cid = child_shape_ids[i];
-        if (cid < 0 || cid >= PCORE_MAX_SHAPES || !w->shapes[cid].active ||
-            w->shapes[cid].type == PCORE_SHAPE_MESH || w->shapes[cid].type == PCORE_SHAPE_COMPOUND)
-            return PCORE_INVALID_INDEX;
-    }
-
-    int id = alloc_shape_slot(w);
-    if (id < 0)
-        return PCORE_INVALID_INDEX;
-
-    PCoreShapeAsset *s = &w->shapes[id];
-    s->type = PCORE_SHAPE_COMPOUND;
-    s->child_count = child_count;
-
-    Vec3 min_p = {1e18, 1e18, 1e18};
-    Vec3 max_p = {-1e18, -1e18, -1e18};
-    for (int i = 0; i < child_count; ++i)
-    {
-        int cid = child_shape_ids[i];
-        PCoreShapeAsset *ca = &w->shapes[cid];
-        ca->ref_count++;
-        s->children[i].child_shape_id = cid;
-        s->children[i].local_pos = local_positions[i];
-        s->children[i].mass_weight = (weights && weights[i] > 0.0) ? weights[i] : 1.0;
-        s->children[i].child_asset = ca;
-
-        Vec3 cmin = {local_positions[i].x + ca->local_aabb.min.x,
-                     local_positions[i].y + ca->local_aabb.min.y,
-                     local_positions[i].z + ca->local_aabb.min.z};
-        Vec3 cmax = {local_positions[i].x + ca->local_aabb.max.x,
-                     local_positions[i].y + ca->local_aabb.max.y,
-                     local_positions[i].z + ca->local_aabb.max.z};
-        if (cmin.x < min_p.x)
-            min_p.x = cmin.x;
-        if (cmin.y < min_p.y)
-            min_p.y = cmin.y;
-        if (cmin.z < min_p.z)
-            min_p.z = cmin.z;
-        if (cmax.x > max_p.x)
-            max_p.x = cmax.x;
-        if (cmax.y > max_p.y)
-            max_p.y = cmax.y;
-        if (cmax.z > max_p.z)
-            max_p.z = cmax.z;
-    }
-
-    s->local_aabb.min = min_p;
-    s->local_aabb.max = max_p;
-    s->half_extents = (Vec3){
-        fmax(fabs(min_p.x), fabs(max_p.x)),
-        fmax(fabs(min_p.y), fabs(max_p.y)),
-        fmax(fabs(min_p.z), fabs(max_p.z))};
-    return id;
-}
-
-bool pcore_world_destroy_shape(PCoreWorld *w, int shape_id)
-{
-    if (!w || shape_id < 0 || shape_id >= PCORE_MAX_SHAPES)
-        return false;
-    PCoreShapeAsset *s = &w->shapes[shape_id];
-    if (!s->active || s->ref_count > 0)
-        return false;
-    if (s->triangles)
-    {
-        free(s->triangles);
-        s->triangles = NULL;
-    }
-    if (s->convex_verts)
-    {
-        free(s->convex_verts);
-        s->convex_verts = NULL;
-    }
-    if (s->convex_edges)
-    {
-        free(s->convex_edges);
-        s->convex_edges = NULL;
-    }
-    if (s->convex_planes)
-    {
-        free(s->convex_planes);
-        s->convex_planes = NULL;
-    }
-    s->convex_vert_count = 0;
-    s->convex_edge_count = 0;
-    s->convex_plane_count = 0;
-    if (s->type == PCORE_SHAPE_COMPOUND)
-    {
-        for (int c = 0; c < s->child_count && c < PCORE_MAX_COMPOUND_CHILDREN; ++c)
-        {
-            int cid = s->children[c].child_shape_id;
-            if (cid >= 0 && cid < PCORE_MAX_SHAPES && w->shapes[cid].ref_count > 0)
-                w->shapes[cid].ref_count--;
-        }
-    }
-    s->child_count = 0;
-    s->active = false;
-    return true;
-}
-
-void pcore_world_clear_shapes(PCoreWorld *w)
-{
-    if (!w)
-        return;
-    for (int i = 0; i < PCORE_MAX_SHAPES; ++i)
-    {
-        if (w->shapes[i].active && w->shapes[i].triangles)
-        {
-            free(w->shapes[i].triangles);
-            w->shapes[i].triangles = NULL;
-        }
-        if (w->shapes[i].convex_verts)
-        {
-            free(w->shapes[i].convex_verts);
-            w->shapes[i].convex_verts = NULL;
-        }
-        if (w->shapes[i].convex_edges)
-        {
-            free(w->shapes[i].convex_edges);
-            w->shapes[i].convex_edges = NULL;
-        }
-        if (w->shapes[i].convex_planes)
-        {
-            free(w->shapes[i].convex_planes);
-            w->shapes[i].convex_planes = NULL;
-        }
-        w->shapes[i].convex_vert_count = 0;
-        w->shapes[i].convex_edge_count = 0;
-        w->shapes[i].convex_plane_count = 0;
-        w->shapes[i].child_count = 0;
-        memset(w->shapes[i].children, 0, sizeof(w->shapes[i].children));
-        w->shapes[i].active = false;
-        w->shapes[i].ref_count = 0;
-    }
-}
-
-static void update_body_inertia(PCoreBody *b)
-{
-    if (b->mass <= 0.0 || b->shape == PCORE_SHAPE_MESH)
-    {
-        b->inv_inertia_b = (Vec3){0.0, 0.0, 0.0};
-        return;
-    }
-    if (b->shape == PCORE_SHAPE_SPHERE)
-    {
-        const double inv_sphere_inertia_factor = 2.5;
-        double r2 = b->radius * b->radius;
-        double inv_i = (r2 > PCORE_EPSILON) ? (inv_sphere_inertia_factor / (b->mass * r2)) : 0.0;
-        b->inv_inertia_b = (Vec3){inv_i, inv_i, inv_i};
-    }
-    else if (b->shape == PCORE_SHAPE_CAPSULE)
-    {
-        const double hemi_vol_factor = 4.0 / 3.0;
-        const double cyl_axial_factor = 0.5;
-        const double sph_inertia_factor = 0.4;
-        const double cyl_trans_r_factor = 3.0;
-        const double cyl_trans_h_factor = 4.0;
-        const double cyl_trans_denom = 12.0;
-        const double hemi_com_offset_factor = 0.75;
-        double r = b->radius;
-        double h = b->half_extents.y;
-        double r2 = r * r;
-        double cyl_vol = PCORE_PI * r2 * (2.0 * h);
-        double sph_vol = hemi_vol_factor * PCORE_PI * r2 * r;
-        double tot_vol = cyl_vol + sph_vol;
-        if (tot_vol > PCORE_EPSILON)
-        {
-            double m_cyl = b->mass * (cyl_vol / tot_vol);
-            double m_sph = b->mass * (sph_vol / tot_vol);
-            double iy = cyl_axial_factor * m_cyl * r2 + sph_inertia_factor * m_sph * r2;
-            double ixz = m_cyl * (cyl_trans_r_factor * r2 + cyl_trans_h_factor * h * h) / cyl_trans_denom +
-                         m_sph * (sph_inertia_factor * r2 + h * h + hemi_com_offset_factor * r * h);
-            b->inv_inertia_b.x = (ixz > PCORE_EPSILON) ? (1.0 / ixz) : 0.0;
-            b->inv_inertia_b.y = (iy > PCORE_EPSILON) ? (1.0 / iy) : 0.0;
-            b->inv_inertia_b.z = (ixz > PCORE_EPSILON) ? (1.0 / ixz) : 0.0;
-        }
-        else
-        {
-            b->inv_inertia_b = (Vec3){0.0, 0.0, 0.0};
-        }
-    }
-    else if (b->shape == PCORE_SHAPE_COMPOUND && b->shape_asset && b->shape_asset->child_count > 0)
-    {
-        const PCoreShapeAsset *comp = b->shape_asset;
-        double sum_w = 0.0;
-        for (int c = 0; c < comp->child_count; ++c)
-            sum_w += comp->children[c].mass_weight;
-        if (sum_w <= PCORE_EPSILON)
-        {
-            b->inv_inertia_b = (Vec3){0.0, 0.0, 0.0};
-            return;
-        }
-        double tot_ix = 0.0;
-        double tot_iy = 0.0;
-        double tot_iz = 0.0;
-        for (int c = 0; c < comp->child_count; ++c)
-        {
-            const PCoreCompoundChild *ch = &comp->children[c];
-            if (!ch->child_asset)
-                continue;
-            PCoreBody sub;
-            memset(&sub, 0, sizeof(sub));
-            sub.shape = ch->child_asset->type;
-            sub.shape_asset = ch->child_asset;
-            sub.radius = ch->child_asset->radius;
-            sub.half_extents = ch->child_asset->half_extents;
-            sub.mass = b->mass * (ch->mass_weight / sum_w);
-            update_body_inertia(&sub);
-            double ix = (sub.inv_inertia_b.x > PCORE_EPSILON) ? (1.0 / sub.inv_inertia_b.x) : 0.0;
-            double iy = (sub.inv_inertia_b.y > PCORE_EPSILON) ? (1.0 / sub.inv_inertia_b.y) : 0.0;
-            double iz = (sub.inv_inertia_b.z > PCORE_EPSILON) ? (1.0 / sub.inv_inertia_b.z) : 0.0;
-            Vec3 lp = ch->local_pos;
-            tot_ix += ix + sub.mass * (lp.y * lp.y + lp.z * lp.z);
-            tot_iy += iy + sub.mass * (lp.x * lp.x + lp.z * lp.z);
-            tot_iz += iz + sub.mass * (lp.x * lp.x + lp.y * lp.y);
-        }
-        b->inv_inertia_b.x = (tot_ix > PCORE_EPSILON) ? (1.0 / tot_ix) : 0.0;
-        b->inv_inertia_b.y = (tot_iy > PCORE_EPSILON) ? (1.0 / tot_iy) : 0.0;
-        b->inv_inertia_b.z = (tot_iz > PCORE_EPSILON) ? (1.0 / tot_iz) : 0.0;
-    }
-    else
-    {
-        const double inv_box_inertia_factor = 3.0;
-        Vec3 h = b->half_extents;
-        double ix = h.y * h.y + h.z * h.z;
-        double iy = h.x * h.x + h.z * h.z;
-        double iz = h.x * h.x + h.y * h.y;
-        b->inv_inertia_b.x = (ix > PCORE_EPSILON) ? (inv_box_inertia_factor / (b->mass * ix)) : 0.0;
-        b->inv_inertia_b.y = (iy > PCORE_EPSILON) ? (inv_box_inertia_factor / (b->mass * iy)) : 0.0;
-        b->inv_inertia_b.z = (iz > PCORE_EPSILON) ? (inv_box_inertia_factor / (b->mass * iz)) : 0.0;
-    }
-}
 void pcore_world_init(PCoreWorld *w, double gravity, double medium_density)
 {
     if (!w)
@@ -751,9 +108,7 @@ void pcore_world_init(PCoreWorld *w, double gravity, double medium_density)
     w->prev_manifold_count = 0;
     w->gravity = gravity;
     w->medium_density = medium_density;
-    w->gravity_source_count = 0;
-    w->gravity_softening = 0.0;
-    memset(w->gravity_sources, 0, sizeof(w->gravity_sources));
+    pcore_gravity_reset(w);
     /* 重置世界时把共享形状也放掉，否则反复切场景会把 128 个形状槽位漏光 */
     pcore_world_clear_shapes(w);
 }
@@ -791,8 +146,8 @@ int pcore_world_add_body_with_shape(PCoreWorld *w, int shape_id, Vec3 pos, doubl
     b->mass = (s->type == PCORE_SHAPE_MESH) ? 0.0 : mass;
     b->radius = s->radius;
     b->half_extents = s->half_extents;
-    update_body_inertia(b);
-    compute_body_aabb(b);
+    pcore_shape_update_inertia(b);
+    pcore_shape_update_aabb(b);
     return id;
 }
 int pcore_world_add_sphere(PCoreWorld *w, Vec3 pos, double radius, double mass, int mat_id)
@@ -812,8 +167,8 @@ int pcore_world_add_sphere(PCoreWorld *w, Vec3 pos, double radius, double mass, 
     b->rot = (Quat){1.0, 0.0, 0.0, 0.0};
     b->mass = mass;
     b->radius = radius;
-    update_body_inertia(b);
-    compute_body_aabb(b);
+    pcore_shape_update_inertia(b);
+    pcore_shape_update_aabb(b);
     return id;
 }
 int pcore_world_add_capsule(PCoreWorld *w, Vec3 pos, double radius, double half_height, double mass, int mat_id)
@@ -834,8 +189,8 @@ int pcore_world_add_capsule(PCoreWorld *w, Vec3 pos, double radius, double half_
     b->mass = mass;
     b->radius = radius;
     b->half_extents = (Vec3){radius, half_height, radius};
-    update_body_inertia(b);
-    compute_body_aabb(b);
+    pcore_shape_update_inertia(b);
+    pcore_shape_update_aabb(b);
     return id;
 }
 int pcore_world_add_box(PCoreWorld *w, Vec3 pos, Vec3 h, double mass, int mat_id)
@@ -855,8 +210,8 @@ int pcore_world_add_box(PCoreWorld *w, Vec3 pos, Vec3 h, double mass, int mat_id
     b->rot = (Quat){1.0, 0.0, 0.0, 0.0};
     b->mass = mass;
     b->half_extents = h;
-    update_body_inertia(b);
-    compute_body_aabb(b);
+    pcore_shape_update_inertia(b);
+    pcore_shape_update_aabb(b);
     return id;
 }
 bool pcore_world_remove_body(PCoreWorld *w, int body_id)
@@ -1075,10 +430,11 @@ void pcore_world_set_mass(PCoreWorld *w, int body_id, double mass)
     if (!w || body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
         return;
     PCoreBody *b = &w->bodies[body_id];
+    /* 策略：三角网格永远是静态表面，拒绝改质量（不是形状分派，是语义约束） */
     if (b->shape == PCORE_SHAPE_MESH)
         return;
     b->mass = mass;
-    update_body_inertia(b);
+    pcore_shape_update_inertia(b);
 }
 void pcore_world_set_rotation(PCoreWorld *w, int body_id, Quat rot)
 {
@@ -1090,7 +446,7 @@ void pcore_world_set_rotation(PCoreWorld *w, int body_id, Quat rot)
     PCoreBody *b = &w->bodies[body_id];
     b->rot = (Quat){rot.w / n, rot.x / n, rot.y / n, rot.z / n};
     /* 惯量是在体坐标里算的，不随朝向变；只需要重算 AABB */
-    compute_body_aabb(b);
+    pcore_shape_update_aabb(b);
 }
 void pcore_world_set_collision_filter(PCoreWorld *w, int body_id, uint32_t category_bits, uint32_t mask_bits)
 {
@@ -1239,6 +595,8 @@ static void apply_swept_ccd_clamp(PCoreWorld *w, int body_idx, Vec3 start_pos)
     if (dist <= b->ccd_motion_threshold || dist <= PCORE_MIN_DIST_EPS)
         return;
     Vec3 dir = {delta.x / dist, delta.y / dist, delta.z / dist};
+    /* CCD 的等效核心半径：盒没有 radius，用最短半轴；其余形状用 radius。
+       这是一个派生量的取法，不属于形状行为分派。 */
     double core_r = (b->shape == PCORE_SHAPE_BOX)
                         ? fmin(b->half_extents.x, fmin(b->half_extents.y, b->half_extents.z))
                         : b->radius;
@@ -1266,206 +624,6 @@ static void apply_swept_ccd_clamp(PCoreWorld *w, int body_idx, Vec3 start_pos)
 }
 /* 平方反比引力：把每个源对刚体的吸引力累加到 force 上（每步清空）。
    质量为零的刚体不参与（静态体当锚点用）。 */
-/* ---- 阶段 A：平方反比引力场的 Yoshida 四阶辛积分 -------------------------
-   一阶版把引力当外力累加进 b->force，再由半隐式欧拉推进，积分器只有一阶，
-   长轨道会明显甩出去。这里改成算子分裂：先单独把光滑引力场用四阶辛格式推 dt，
-   再交给 pcore_single_step 处理匀强重力 / 外部持续力 / 阻尼 / 碰撞约束。
-
-   对称组合（Forest-Ruth / Yoshida）：
-       D(c1) K(d1) D(c2) K(d2) D(c3) K(d3) D(c4)
-   c = { w1/2, (w1+w0)/2, (w1+w0)/2, w1/2 }
-   d = { w1, w0, w1 }
-   w1 = 1/(2 - 2^(1/3)),  w0 = -2^(1/3) / (2 - 2^(1/3))
-   两组常数各自求和都是 1，整体时间步长守恒；d 中出现负系数是四阶格式的固有代价。 */
-
-/* 在当前位置重新评估所有激活引力源的平方反比加速度（不含自作用） */
-static void gravity_accel(const PCoreWorld *w, int body_idx, const PCoreBody *b, Vec3 *out_acc)
-{
-    out_acc->x = 0.0;
-    out_acc->y = 0.0;
-    out_acc->z = 0.0;
-    if (w->gravity_source_count <= 0)
-        return;
-    /* 匀强重力也一起进四阶辛格式：这样"中心天体 + 地面重力"的混合场里
-       自由落体不会有每步 ½gΔt² 的位置截断误差 */
-    double eps2 = w->gravity_softening * w->gravity_softening;
-    out_acc->y -= w->gravity;
-    for (int s = 0; s < w->gravity_source_count; ++s)
-    {
-        const PCoreGravitySource *g = &w->gravity_sources[s];
-        if (!g->active || g->mu == 0.0)
-            continue;
-        if (g->body_id == body_idx)
-            continue; /* 不自己吸自己 */
-        Vec3 src = g->pos;
-        if (g->body_id >= 0 && g->body_id < w->body_count && w->bodies[g->body_id].active)
-            src = w->bodies[g->body_id].pos; /* 跟随刚体的源 */
-        Vec3 d = v3_sub(src, b->pos);
-        double r2 = v3_dot(d, d) + eps2;
-        if (r2 < 1e-12)
-            continue;
-        double k = g->mu / (r2 * sqrt(r2)); /* mu / r^3 */
-        out_acc->x += d.x * k;
-        out_acc->y += d.y * k;
-        out_acc->z += d.z * k;
-    }
-}
-
-/* 位置漂移：x += p/m * h */
-static void gravity_drift(PCoreWorld *w, double h)
-{
-    for (int i = 0; i < w->body_count; ++i)
-    {
-        PCoreBody *b = &w->bodies[i];
-        if (!b->active || b->sleeping || b->mass <= 0.0)
-            continue;
-        double h_over_m = h / b->mass;
-        b->pos.x += b->mom.x * h_over_m;
-        b->pos.y += b->mom.y * h_over_m;
-        b->pos.z += b->mom.z * h_over_m;
-    }
-}
-
-/* 速度踢动：p += F(x) * h，先把所有加速度算完再统一更新，
-   这样 N 体模式下每个刚体看到的都是同一时刻的邻居位置（不是 Gauss-Seidel 顺序） */
-static void gravity_kick(PCoreWorld *w, double h)
-{
-    Vec3 acc[PCORE_MAX_BODIES];
-    for (int i = 0; i < w->body_count; ++i)
-    {
-        PCoreBody *b = &w->bodies[i];
-        if (!b->active || b->sleeping || b->mass <= 0.0)
-            continue;
-        gravity_accel(w, i, b, &acc[i]);
-    }
-    for (int i = 0; i < w->body_count; ++i)
-    {
-        PCoreBody *b = &w->bodies[i];
-        if (!b->active || b->sleeping || b->mass <= 0.0)
-            continue;
-        double hm = b->mass * h;
-        b->mom.x += acc[i].x * hm;
-        b->mom.y += acc[i].y * hm;
-        b->mom.z += acc[i].z * hm;
-    }
-}
-
-/* 对一个子步 dt 施加四阶辛引力推进（没有引力源时直接返回） */
-static void integrate_gravity_yoshida(PCoreWorld *w, double dt)
-{
-    if (!w || w->gravity_source_count <= 0 || dt <= 0.0)
-        return;
-    static const double c[4] = {0.6756035959798288, -0.1756035959798288,
-                                -0.1756035959798288, 0.6756035959798288};
-    static const double d[3] = {1.3512071919596578, -1.7024143839193154,
-                                1.3512071919596578};
-    for (int stage = 0; stage < 3; ++stage)
-    {
-        gravity_drift(w, c[stage] * dt);
-        gravity_kick(w, d[stage] * dt);
-    }
-    gravity_drift(w, c[3] * dt);
-}
-
-int pcore_world_add_gravity_source(PCoreWorld *w, Vec3 pos, double mu)
-{
-    if (!w || w->gravity_source_count >= PCORE_MAX_GRAVITY_SOURCES)
-        return PCORE_INVALID_INDEX;
-    int id = w->gravity_source_count++;
-    w->gravity_sources[id].active = true;
-    w->gravity_sources[id].pos = pos;
-    w->gravity_sources[id].mu = mu;
-    w->gravity_sources[id].body_id = -1;
-    /* 有引力源就不该让刚体“睡着”，否则轨道会突然冻住 */
-    for (int i = 0; i < w->body_count; ++i)
-    {
-        w->bodies[i].sleeping = false;
-        w->bodies[i].sleep_timer = 0.0;
-    }
-    return id;
-}
-
-int pcore_world_add_gravity_source_for_body(PCoreWorld *w, int body_id, double mu)
-{
-    if (!w || body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
-        return PCORE_INVALID_INDEX;
-    if (w->gravity_source_count >= PCORE_MAX_GRAVITY_SOURCES)
-        return PCORE_INVALID_INDEX;
-    int id = w->gravity_source_count++;
-    w->gravity_sources[id].active = true;
-    w->gravity_sources[id].pos = w->bodies[body_id].pos;
-    w->gravity_sources[id].mu = mu;
-    w->gravity_sources[id].body_id = body_id;
-    for (int i = 0; i < w->body_count; ++i)
-    {
-        w->bodies[i].sleeping = false;
-        w->bodies[i].sleep_timer = 0.0;
-    }
-    return id;
-}
-
-void pcore_world_clear_gravity_sources(PCoreWorld *w)
-{
-    if (!w)
-        return;
-    memset(w->gravity_sources, 0, sizeof(w->gravity_sources));
-    w->gravity_source_count = 0;
-}
-
-void pcore_world_set_gravity_source_pos(PCoreWorld *w, int idx, Vec3 pos)
-{
-    if (!w || idx < 0 || idx >= w->gravity_source_count)
-        return;
-    w->gravity_sources[idx].pos = pos;
-}
-
-void pcore_world_set_gravity_source_mu(PCoreWorld *w, int idx, double mu)
-{
-    if (!w || idx < 0 || idx >= w->gravity_source_count)
-        return;
-    w->gravity_sources[idx].mu = mu;
-}
-
-void pcore_world_set_gravity_softening(PCoreWorld *w, double softening)
-{
-    if (!w)
-        return;
-    w->gravity_softening = (softening > 0.0) ? softening : 0.0;
-}
-
-/* 把刚体摆成以某个源为中心的圆轨道：v = sqrt(mu / r)，方向沿切向 */
-void pcore_world_set_circular_orbit(PCoreWorld *w, int body_id, int source_idx)
-{
-    if (!w || body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
-        return;
-    if (source_idx < 0 || source_idx >= w->gravity_source_count)
-        return;
-    const PCoreGravitySource *g = &w->gravity_sources[source_idx];
-    Vec3 src = g->pos;
-    if (g->body_id >= 0 && g->body_id < w->body_count && w->bodies[g->body_id].active)
-        src = w->bodies[g->body_id].pos;
-    PCoreBody *b = &w->bodies[body_id];
-    Vec3 r = v3_sub(b->pos, src);
-    double dist = v3_len(r);
-    if (dist < 1e-9 || g->mu <= 0.0)
-        return;
-    Vec3 up = {0.0, 1.0, 0.0};
-    Vec3 tangent = v3_cross(r, up);
-    if (v3_len_sq(tangent) < 1e-12)
-    {
-        /* 半径和 Y 轴共线时换一个参考轴 */
-        Vec3 fallback = {1.0, 0.0, 0.0};
-        tangent = v3_cross(r, fallback);
-    }
-    double tl = v3_len(tangent);
-    if (tl < 1e-12)
-        return;
-    tangent = v3_scale(tangent, 1.0 / tl);
-    double speed = sqrt(g->mu / dist);
-    b->mom = v3_scale(tangent, speed * b->mass);
-    b->sleeping = false;
-    b->sleep_timer = 0.0;
-}
 
 void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
 {
@@ -1474,7 +632,7 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
     if (solver_iterations < PCORE_MIN_SOLVER_ITERS)
         solver_iterations = PCORE_MIN_SOLVER_ITERS;
     /* 阶段 A：光滑保守引力场单独用四阶辛格式推进（算子分裂） */
-    integrate_gravity_yoshida(w, dt);
+    pcore_gravity_yoshida_step(w, dt);
     /* 阶段 B：匀强重力 / 外力 / 阻尼 / 旋转 / CCD / 碰撞与约束 */
     int sap_indices[PCORE_MAX_BODIES];
     int sap_count = 0;
@@ -1495,7 +653,7 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
             {
                 apply_swept_ccd_clamp(w, i, old_pos);
             }
-            compute_body_aabb(b);
+            pcore_shape_update_aabb(b);
         }
         sap_indices[sap_count++] = i;
     }
@@ -1597,7 +755,7 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
     {
         PCoreBody *b = &w->bodies[i];
         if (b->active && !b->sleeping && b->mass > 0.0)
-            compute_body_aabb(b);
+            pcore_shape_update_aabb(b);
     }
     w->prev_manifold_count = w->manifold_count;
     if (w->manifold_count > 0)

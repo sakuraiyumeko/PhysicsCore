@@ -437,8 +437,18 @@ typedef struct {
 
 ## 15.5 内部结构
 
+- `pcore_config.h`：**所有**物理阈值、积分切换界限、求解器阻尼与容差常数，按量纲分组。
+  各 `.c` 里不再有裸魔法数字，调参只改这里。
 - `pcore_math.h`：所有 `static inline` 数学（向量、体/世界系变换、`exp_lag_factor`、
   `pcore_quat_from_rotvec` / `pcore_quat_mul`）。各 `.c` 不再重复定义。
+- `pcore_shape.h/.c`：形状子系统。形状工厂、凸包拓扑、销毁/清理，以及**静态策略表**
+  `PCoreShapeOps { compute_aabb, compute_inertia, projected_area, raycast, overlap_sphere }`。
+  `world / single / query` 不再按 `b->shape` 写 if-else，统一走
+  `pcore_shape_get_ops()` + `pcore_shape_*` 分派入口；非法枚举返回全 NULL 的安全空表。
+  MESH / CONVEX 的射线与球重叠直接绑 `pcore_mesh.c` / `pcore_convex.c` 的实现。
+- `pcore_gravity.h/.c`：平方反比引力源管理与 Yoshida 四阶辛积分。
+  对外仍是 `pcore_world_*` 签名（声明在 `pcore_world.h`），额外暴露
+  `pcore_gravity_yoshida_step()` 与 `pcore_gravity_reset()` 给步进/重置用。
 - `pcore_pair.c` / `pcore_joint.c` 顶部的 `PCORE_CONTACT_*` / `PCORE_SAT_*` / `PCORE_JOINT_*`：
   接触与关节求解的标定常数，改行为时改这里。
 - `PCoreShapeAsset.convex_planes`：凸包半空间平面表（`n·x ≤ offset`，n 朝外），
