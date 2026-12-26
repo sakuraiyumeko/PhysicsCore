@@ -110,6 +110,15 @@ PCORE_API bool pcore_sdk_raycast(const PCoreWorld* w, PCoreVec3 origin, PCoreVec
 PCORE_API int  pcore_sdk_overlap_sphere(const PCoreWorld* w, PCoreVec3 center, double radius, uint32_t layer_mask, int* out_body_ids, int max_results);
 PCORE_API int  pcore_sdk_overlap_aabb(const PCoreWorld* w, PCoreAABBInfo box, uint32_t layer_mask, int* out_body_ids, int max_results);
 
+// Inverse-square gravity sources (a = mu * rhat / r^2, mu = G*M)
+PCORE_API int  pcore_sdk_add_gravity_source(PCoreWorld* w, PCoreVec3 pos, double mu);
+PCORE_API int  pcore_sdk_add_gravity_source_for_body(PCoreWorld* w, int body_id, double mu);
+PCORE_API void pcore_sdk_clear_gravity_sources(PCoreWorld* w);
+PCORE_API void pcore_sdk_set_gravity_source_pos(PCoreWorld* w, int source_idx, PCoreVec3 pos);
+PCORE_API void pcore_sdk_set_gravity_source_mu(PCoreWorld* w, int source_idx, double mu);
+PCORE_API void pcore_sdk_set_gravity_softening(PCoreWorld* w, double softening);
+PCORE_API void pcore_sdk_set_circular_orbit(PCoreWorld* w, int body_id, int source_idx);
+
 // Shared Collision Shape & Mesh Assets
 PCORE_API int  pcore_sdk_create_sphere_shape(PCoreWorld* w, double radius);
 PCORE_API int  pcore_sdk_create_box_shape(PCoreWorld* w, PCoreVec3 half_extents);

@@ -582,6 +582,101 @@ static void scene_compound_shapes(void)
         g_host->log_info("COMPOUND", "[7] Compound bodies: dumbbell / T-block / hammer, each part gets its own colour.");
 }
 
+/* ---- [8] 平方反比引力轨道  /  [9] 八字三体 ---- */
+
+static int spawn_orbiter(PCoreWorld *w, double mu, double radius, double theta, double speed_ratio,
+                         int kind, int mat_id, int source_idx)
+{
+    PCoreVec3 pos = {radius * cos(theta), 0.0, radius * sin(theta)};
+    int b;
+    if (kind == 1)
+        b = pcore_sdk_add_box(w, pos, (PCoreVec3){0.14, 0.14, 0.14}, 1.0, mat_id);
+    else if (kind == 2)
+        b = pcore_sdk_add_capsule(w, pos, 0.10, 0.16, 1.0, mat_id);
+    else
+        b = pcore_sdk_add_sphere(w, pos, 0.13, 1.0, mat_id);
+    if (b < 0)
+        return -1;
+    /* 轨道场景里让天体互不碰撞，否则一次擦身就把轨道毁了 */
+    pcore_sdk_set_collision_filter(w, b, 0x2u, 0x0u);
+    if (speed_ratio == 1.0)
+    {
+        pcore_sdk_set_circular_orbit(w, b, source_idx);
+    }
+    else
+    {
+        double v = speed_ratio * sqrt(mu / radius);
+        pcore_sdk_set_momentum(w, b, (PCoreVec3){-sin(theta) * v, 0.0, cos(theta) * v});
+    }
+    return b;
+}
+
+static void scene_gravity_orbits(void)
+{
+    PCoreWorld *w = prepare_scene();
+    if (!w)
+        return;
+    int mat_steel = find_mat_id("steel");
+    int mat_rubber = find_mat_id("rubber");
+    int mat_oak = find_mat_id("oak_wood");
+
+    /* 只有平方反比引力，没有均匀重力也没有阻力 */
+    pcore_sdk_world_init(w, 0.0, 0.0);
+    const double mu = 40.0;
+    int src = pcore_sdk_add_gravity_source(w, (PCoreVec3){0.0, 0.0, 0.0}, mu);
+    pcore_sdk_set_gravity_softening(w, 0.02);
+    /* 中心天体：静态球，只负责好看（质量 0 就不参与动力学） */
+    pcore_sdk_add_sphere(w, (PCoreVec3){0.0, 0.0, 0.0}, 0.45, 0.0, mat_steel);
+
+    /* 圆轨道：半径越大越慢，T = 2π√(r³/μ) */
+    const double radii[5] = {2.0, 2.8, 3.7, 4.8, 6.2};
+    for (int i = 0; i < 5; ++i)
+        spawn_orbiter(w, mu, radii[i], 0.7 * (double)i, 1.0, 0, (i % 2) ? mat_oak : mat_rubber, src);
+
+    /* 椭圆：速度取 0.58 倍圆速度，出发点变成远地点，会掉到 r≈1 再荡回来 */
+    spawn_orbiter(w, mu, 6.6, 2.1, 0.58, 1, mat_steel, src);   /* 盒子：椭圆 */
+
+    /* 双曲线掠过：速度大于逃逸速度，只来一次 */
+    spawn_orbiter(w, mu, 9.0, 3.6, 1.35, 2, mat_oak, src);     /* 胶囊：掠飞 */
+
+    g_host->tracked_body_id = -1;
+    if (g_host->log_info)
+        g_host->log_info("GRAVITY", "[8] Inverse-square gravity: circular / elliptical / escape orbits around mu=40.");
+}
+
+static void scene_figure_eight(void)
+{
+    PCoreWorld *w = prepare_scene();
+    if (!w)
+        return;
+    int mat_steel = find_mat_id("steel");
+    int mat_rubber = find_mat_id("rubber");
+    int mat_oak = find_mat_id("oak_wood");
+    int mats[3] = {mat_steel, mat_rubber, mat_oak};
+
+    pcore_sdk_world_init(w, 0.0, 0.0);
+    pcore_sdk_set_gravity_softening(w, 0.01);
+
+    /* Chenciner-Montgomery 八字解：三个等质量天体互相吸引，走同一条 8 字轨道。
+       放大 s 倍时位置 ×s、速度 ×s、mu = G*m ×s³，周期保持不变（≈6.33 s）。 */
+    const double s = 4.0;
+    const double mu = s * s * s;
+    static const double base_p[3][2] = {{-0.97000436, 0.24308753}, {0.0, 0.0}, {0.97000436, -0.24308753}};
+    static const double base_v[3][2] = {{0.4662036850, 0.4323657300}, {-0.93240737, -0.86473146}, {0.4662036850, 0.4323657300}};
+
+    for (int i = 0; i < 3; ++i)
+    {
+        int b = pcore_sdk_add_sphere(w, (PCoreVec3){base_p[i][0] * s, base_p[i][1] * s, 0.0}, 0.16, 1.0, mats[i]);
+        pcore_sdk_set_collision_filter(w, b, 0x2u, 0x0u); /* 只看引力，不碰撞 */
+        pcore_sdk_set_momentum(w, b, (PCoreVec3){base_v[i][0] * s, base_v[i][1] * s, 0.0});
+        pcore_sdk_add_gravity_source_for_body(w, b, mu);
+    }
+
+    g_host->tracked_body_id = -1;
+    if (g_host->log_info)
+        g_host->log_info("THREEBODY", "[9] Figure-eight three-body choreography (Chenciner-Montgomery), period ~6.3 s.");
+}
+
 static void trigger_radial_blast(PCoreWorld *w)
 {
     PCoreVec3 blast_pos = {0.0, 1.0, 0.0};
@@ -743,10 +838,10 @@ static void on_update(BaseHost *host, double dt)
         }
     }
     g_b_was_down = b_down;
-    static bool num_was_down[8] = {false};
+    static bool num_was_down[10] = {false};
     static bool r_was_down = false;
     typedef void (*DemoSceneFn)(void);
-    DemoSceneFn scenes[8] = {
+    DemoSceneFn scenes[10] = {
         scene_ccd_bullets,
         scene_motor_rover,
         scene_sap_stress,
@@ -754,8 +849,10 @@ static void on_update(BaseHost *host, double dt)
         scene_rocket,
         scene_mesh_terrain,
         scene_convex_ramp,
-        scene_compound_shapes};
-    for (int i = 0; i < 8; ++i)
+        scene_compound_shapes,
+        scene_gravity_orbits,
+        scene_figure_eight};
+    for (int i = 0; i < 10; ++i)
     {
         bool down = host->renderer->is_key_pressed('0' + i);
         if (down && !num_was_down[i])

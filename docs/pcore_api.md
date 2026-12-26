@@ -177,7 +177,53 @@ void pcore_sdk_set_ccd(PCoreWorld* w, int body_id, double motion_threshold);
 
 ---
 
-## 8. 关节
+## 8. 平方反比引力
+
+```c
+int  pcore_sdk_add_gravity_source(PCoreWorld* w, PCoreVec3 pos, double mu);
+int  pcore_sdk_add_gravity_source_for_body(PCoreWorld* w, int body_id, double mu);
+void pcore_sdk_clear_gravity_sources(PCoreWorld* w);
+void pcore_sdk_set_gravity_source_pos(PCoreWorld* w, int source_idx, PCoreVec3 pos);
+void pcore_sdk_set_gravity_source_mu (PCoreWorld* w, int source_idx, double mu);
+void pcore_sdk_set_gravity_softening (PCoreWorld* w, double softening);
+void pcore_sdk_set_circular_orbit   (PCoreWorld* w, int body_id, int source_idx);
+```
+
+加速度是标准牛顿形式：
+
+```
+a = mu * (src - pos) / (|src - pos|^2 + softening^2)^(3/2)
+```
+
+**`mu` 是 `G*M`（引力参数），不是质量。** 记成 μ 是因为轨道速度只依赖它：
+圆轨道 `v = sqrt(μ/r)`，周期 `T = 2π√(r³/μ)`。想要某个半径上"看着舒服"的速度，
+直接反解 μ 就行。
+
+两种源：
+
+- **固定源**：`add_gravity_source(pos, mu)`，位置写死，适合中心恒星。
+- **跟随刚体的源**：`add_gravity_source_for_body(body_id, mu)`，源每步跟着那个刚体走，
+  于是刚体之间互相吸引 —— 这就是 N 体模式。刚体不会被自己的源吸引（自作用已排除）。
+
+要点：
+
+- 源和标量重力 `gravity` **叠加**，不是替换。做纯轨道场景就把 `world_init` 的重力给 0。
+- **有源时刚体不会进入睡眠**。否则椭圆轨道在远地点速度很小，一觉睡下去轨道就冻死了。
+- `softening` 防止正对撞时 `1/r²` 炸掉。**默认 0**，真的会让刚体穿过原点的话记得设一点
+  （0.01~0.05 量级，跟天体半径相当即可）。
+- 计算量是 `刚体数 × 源数`，每帧一次。几十个源以内无所谓。
+- 静态体（`mass == 0`）不参与，可以直接拿来当"看得见的恒星"。
+
+### N 体的一个可用解：八字
+
+```c
+/* 三个等质量天体互相吸引，走同一条 8 字轨道（Chenciner-Montgomery）。
+   位置 ×s、速度 ×s、mu = G*m ×s³ 时轨道形状不变，周期恒为 ~6.33 s。 */
+```
+
+demo 里 `[9]` 场景就是这个，参数在 `scene_figure_eight()` 里。
+
+## 9. 关节
 
 ```c
 int  pcore_sdk_add_ball_joint    (w, a, b, anchor_a, anchor_b);
@@ -213,7 +259,7 @@ void pcore_sdk_set_joint_motor   (w, int joint_id, bool enable, double motor_spe
 
 ---
 
-## 9. 力、冲量、质量、姿态
+## 10. 力、冲量、质量、姿态
 
 ```c
 void   pcore_sdk_apply_impulse(PCoreWorld* w, int body_id, PCoreVec3 impulse, PCoreVec3 world_offset);
@@ -240,7 +286,7 @@ bool   pcore_sdk_get_body_aabb(const PCoreWorld* w, int body_id, PCoreAABBInfo* 
 
 ---
 
-## 10. 查询
+## 11. 查询
 
 ```c
 bool pcore_sdk_raycast      (const PCoreWorld* w, PCoreVec3 origin, PCoreVec3 dir, double max_dist,
@@ -275,7 +321,7 @@ bool pcore_sdk_get_contact(const PCoreWorld* w, int index, PCoreContactInfo* out
 
 ---
 
-## 11. 渲染桥
+## 12. 渲染桥
 
 ```c
 bool pcore_sdk_get_body_render_data(const PCoreWorld* w, int body_id,
@@ -308,7 +354,7 @@ typedef struct {
 
 ---
 
-## 12. 上限（编译期常量，`pcore_types.h`）
+## 13. 上限（编译期常量，`pcore_types.h`）
 
 | 常量 | 值 | 说明 |
 |---|---|---|
@@ -317,6 +363,7 @@ typedef struct {
 | `PCORE_MAX_MATERIALS` | 32 | 材质 id 上界 |
 | `PCORE_MAX_PLANES` | 32 | 平面 |
 | `PCORE_MAX_JOINTS` | 256 | 关节 |
+| `PCORE_MAX_GRAVITY_SOURCES` | 64 | 平方反比引力源 |
 | `PCORE_MAX_COMPOUND_CHILDREN` | 16 | 复合体子形状数 |
 | `PCORE_MAX_MANIFOLD_POINTS` | 4 | 单个流形的接触点上限 |
 
@@ -324,7 +371,7 @@ typedef struct {
 
 ---
 
-## 13. 已知限制
+## 14. 已知限制
 
 1. **凸包没有面信息**。碰撞用 GJK/EPA，渲染线框靠创建时暴力枚举支撑面再抽棱，
    顶点数 > 24 时不生成棱（`edges = NULL`）。
@@ -338,7 +385,7 @@ typedef struct {
 
 ---
 
-## 14. 函数速查
+## 15. 函数速查
 
 | 分类 | 函数 |
 |---|---|
@@ -350,16 +397,18 @@ typedef struct {
 | 驱动 | `apply_{impulse,force,torque}` `set_momentum` `set_mass` `set_rotation` |
 | 读取 | `get_mass` `get_body_count` `get_transform` `get_body_aabb` `get_contact{_count}` |
 | 查询 | `raycast` `overlap_{sphere,aabb}` |
+| 引力 | `add_gravity_source{,_for_body}` `clear_gravity_sources` `set_gravity_source_{pos,mu}` `set_gravity_softening` `set_circular_orbit` |
 | 渲染 | `get_body_render_data` `get_body_render_parts` |
 
 ---
 
-## 15. 改 SDK 时跑什么
+## 16. 改 SDK 时跑什么
 
 ```bash
 gcc -std=c11 -O2 tests/pcore_shape_probe.c sdk/pcore/*.c -Iinclude -Isdk/pcore -lm -o build/probe.exe && ./build/probe.exe
 gcc -std=c11 -O2 tests/pcore_gjk_sat_fuzz.c sdk/pcore/*.c -Iinclude -Isdk/pcore -lm -o build/fuzz.exe && ./build/fuzz.exe
 gcc -std=c11 -O2 tests/pcore_scene_smoke.c  sdk/pcore/*.c -Iinclude -Isdk/pcore -lm -o build/smoke.exe && ./build/smoke.exe
+gcc -std=c11 -O2 tests/pcore_gravity.c      sdk/pcore/*.c -Iinclude -Isdk/pcore -lm -o build/grav.exe  && ./build/grav.exe
 ```
 
-三个全绿 = 现有行为没退化。第三个同时覆盖 demo 里 `[6]` 凸包斜坡和 `[7]` 复合体两个场景的物理。
+四个全绿 = 现有行为没退化。第三个同时覆盖 demo 里 `[6]` 凸包斜坡和 `[7]` 复合体两个场景的物理。

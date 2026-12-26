@@ -11,6 +11,7 @@
 #define PCORE_MAX_BODIES 1024
 #define PCORE_MAX_PLANES 32
 #define PCORE_MAX_JOINTS 256
+#define PCORE_MAX_GRAVITY_SOURCES 64
 #define PCORE_MAX_MANIFOLD_POINTS 4
 
 typedef struct
@@ -122,6 +123,17 @@ typedef struct
     Vec3 normal;
     int mat_id;
 } PCorePlane;
+
+/* 平方反比引力源：加速度 a = mu * (src - pos) / |src - pos|^3，mu = G*M。
+   body_id >= 0 时源会跟随那个刚体（互相吸引的 N 体模式），
+   否则用写死的 pos（中心星体模式）。 */
+typedef struct
+{
+    bool active;
+    Vec3 pos;
+    double mu;
+    int body_id;
+} PCoreGravitySource;
 
 typedef enum
 {

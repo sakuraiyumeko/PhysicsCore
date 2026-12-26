@@ -38,6 +38,17 @@ enum
     AX_DIM = 3
 };
 
+/* 引力源用到的最小向量运算 */
+static inline Vec3 v3_sub(Vec3 a, Vec3 b) { return (Vec3){a.x - b.x, a.y - b.y, a.z - b.z}; }
+static inline Vec3 v3_scale(Vec3 a, double s) { return (Vec3){a.x * s, a.y * s, a.z * s}; }
+static inline double v3_dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static inline double v3_len_sq(Vec3 a) { return v3_dot(a, a); }
+static inline double v3_len(Vec3 a) { return sqrt(v3_len_sq(a)); }
+static inline Vec3 v3_cross(Vec3 a, Vec3 b)
+{
+    return (Vec3){a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+
 static inline int pair_idx(int a, int b)
 {
     if (a < b)
@@ -712,6 +723,9 @@ void pcore_world_init(PCoreWorld *w, double gravity, double medium_density)
     w->prev_manifold_count = 0;
     w->gravity = gravity;
     w->medium_density = medium_density;
+    w->gravity_source_count = 0;
+    w->gravity_softening = 0.0;
+    memset(w->gravity_sources, 0, sizeof(w->gravity_sources));
     /* 重置世界时把共享形状也放掉，否则反复切场景会把 128 个形状槽位漏光 */
     pcore_world_clear_shapes(w);
 }
@@ -1222,6 +1236,139 @@ static void apply_swept_ccd_clamp(PCoreWorld *w, int body_idx, Vec3 start_pos)
     }
     b->category_bits = saved_cat;
 }
+/* 平方反比引力：把每个源对刚体的吸引力累加到 force 上（每步清空）。
+   质量为零的刚体不参与（静态体当锚点用）。 */
+static void apply_gravity_sources(const PCoreWorld *w, PCoreBody *b, int body_idx)
+{
+    if (w->gravity_source_count <= 0 || b->mass <= 0.0)
+        return;
+    double eps2 = w->gravity_softening * w->gravity_softening;
+    Vec3 acc = {0.0, 0.0, 0.0};
+    for (int s = 0; s < w->gravity_source_count; ++s)
+    {
+        const PCoreGravitySource *g = &w->gravity_sources[s];
+        if (!g->active || g->mu == 0.0)
+            continue;
+        if (g->body_id == body_idx)
+            continue; /* 不自己吸自己 */
+        Vec3 src = g->pos;
+        if (g->body_id >= 0 && g->body_id < w->body_count && w->bodies[g->body_id].active)
+            src = w->bodies[g->body_id].pos;
+        Vec3 d = v3_sub(src, b->pos);
+        double r2 = v3_dot(d, d) + eps2;
+        if (r2 < 1e-12)
+            continue;
+        double inv_r3 = 1.0 / (r2 * sqrt(r2));
+        double k = g->mu * inv_r3;
+        acc.x += d.x * k;
+        acc.y += d.y * k;
+        acc.z += d.z * k;
+    }
+    b->force.x += acc.x * b->mass;
+    b->force.y += acc.y * b->mass;
+    b->force.z += acc.z * b->mass;
+}
+
+int pcore_world_add_gravity_source(PCoreWorld *w, Vec3 pos, double mu)
+{
+    if (!w || w->gravity_source_count >= PCORE_MAX_GRAVITY_SOURCES)
+        return PCORE_INVALID_INDEX;
+    int id = w->gravity_source_count++;
+    w->gravity_sources[id].active = true;
+    w->gravity_sources[id].pos = pos;
+    w->gravity_sources[id].mu = mu;
+    w->gravity_sources[id].body_id = -1;
+    /* 有引力源就不该让刚体“睡着”，否则轨道会突然冻住 */
+    for (int i = 0; i < w->body_count; ++i)
+    {
+        w->bodies[i].sleeping = false;
+        w->bodies[i].sleep_timer = 0.0;
+    }
+    return id;
+}
+
+int pcore_world_add_gravity_source_for_body(PCoreWorld *w, int body_id, double mu)
+{
+    if (!w || body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
+        return PCORE_INVALID_INDEX;
+    if (w->gravity_source_count >= PCORE_MAX_GRAVITY_SOURCES)
+        return PCORE_INVALID_INDEX;
+    int id = w->gravity_source_count++;
+    w->gravity_sources[id].active = true;
+    w->gravity_sources[id].pos = w->bodies[body_id].pos;
+    w->gravity_sources[id].mu = mu;
+    w->gravity_sources[id].body_id = body_id;
+    for (int i = 0; i < w->body_count; ++i)
+    {
+        w->bodies[i].sleeping = false;
+        w->bodies[i].sleep_timer = 0.0;
+    }
+    return id;
+}
+
+void pcore_world_clear_gravity_sources(PCoreWorld *w)
+{
+    if (!w)
+        return;
+    memset(w->gravity_sources, 0, sizeof(w->gravity_sources));
+    w->gravity_source_count = 0;
+}
+
+void pcore_world_set_gravity_source_pos(PCoreWorld *w, int idx, Vec3 pos)
+{
+    if (!w || idx < 0 || idx >= w->gravity_source_count)
+        return;
+    w->gravity_sources[idx].pos = pos;
+}
+
+void pcore_world_set_gravity_source_mu(PCoreWorld *w, int idx, double mu)
+{
+    if (!w || idx < 0 || idx >= w->gravity_source_count)
+        return;
+    w->gravity_sources[idx].mu = mu;
+}
+
+void pcore_world_set_gravity_softening(PCoreWorld *w, double softening)
+{
+    if (!w)
+        return;
+    w->gravity_softening = (softening > 0.0) ? softening : 0.0;
+}
+
+/* 把刚体摆成以某个源为中心的圆轨道：v = sqrt(mu / r)，方向沿切向 */
+void pcore_world_set_circular_orbit(PCoreWorld *w, int body_id, int source_idx)
+{
+    if (!w || body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
+        return;
+    if (source_idx < 0 || source_idx >= w->gravity_source_count)
+        return;
+    const PCoreGravitySource *g = &w->gravity_sources[source_idx];
+    Vec3 src = g->pos;
+    if (g->body_id >= 0 && g->body_id < w->body_count && w->bodies[g->body_id].active)
+        src = w->bodies[g->body_id].pos;
+    PCoreBody *b = &w->bodies[body_id];
+    Vec3 r = v3_sub(b->pos, src);
+    double dist = v3_len(r);
+    if (dist < 1e-9 || g->mu <= 0.0)
+        return;
+    Vec3 up = {0.0, 1.0, 0.0};
+    Vec3 tangent = v3_cross(r, up);
+    if (v3_len_sq(tangent) < 1e-12)
+    {
+        /* 半径和 Y 轴共线时换一个参考轴 */
+        Vec3 fallback = {1.0, 0.0, 0.0};
+        tangent = v3_cross(r, fallback);
+    }
+    double tl = v3_len(tangent);
+    if (tl < 1e-12)
+        return;
+    tangent = v3_scale(tangent, 1.0 / tl);
+    double speed = sqrt(g->mu / dist);
+    b->mom = v3_scale(tangent, speed * b->mass);
+    b->sleeping = false;
+    b->sleep_timer = 0.0;
+}
+
 void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
 {
     if (!w || dt <= 0.0)
@@ -1238,6 +1385,7 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
         if (!b->sleeping && b->mass > 0.0)
         {
             Vec3 old_pos = b->pos;
+            apply_gravity_sources(w, b, i);
             pcore_single_step(b, &w->materials[b->mat_id], dt, w->gravity, w->medium_density);
             if (b->ccd_motion_threshold > 0.0)
             {
@@ -1397,7 +1545,10 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
         Vec3 w_vec = pcore_single_ang_vel(b, axes);
         double lin_v = sqrt(b->mom.x * b->mom.x + b->mom.y * b->mom.y + b->mom.z * b->mom.z) / b->mass;
         double ang_v = sqrt(w_vec.x * w_vec.x + w_vec.y * w_vec.y + w_vec.z * w_vec.z);
-        if (lin_v < PCORE_SLEEP_LIN_VEL_THRESH && ang_v < PCORE_SLEEP_ANG_VEL_THRESH)
+        /* 有平方反比引力源时不允许睡眠：远地点的速度可能很小，
+           一旦睡下去轨道就冻死了 */
+        if (w->gravity_source_count == 0 &&
+            lin_v < PCORE_SLEEP_LIN_VEL_THRESH && ang_v < PCORE_SLEEP_ANG_VEL_THRESH)
         {
             b->sleep_timer += dt;
             if (b->sleep_timer > PCORE_SLEEP_TIME_THRESH)

@@ -20,6 +20,10 @@ typedef struct PCoreWorld
     int manifold_count;
     PCoreManifold prev_manifolds[PCORE_MAX_BODIES * 4];
     int prev_manifold_count;
+    /* 平方反比引力源（可选，与标量 gravity 叠加使用） */
+    PCoreGravitySource gravity_sources[PCORE_MAX_GRAVITY_SOURCES];
+    int gravity_source_count;
+    double gravity_softening;
     double gravity;
     double medium_density;
 } PCoreWorld;
@@ -62,5 +66,14 @@ void pcore_world_apply_impulse(PCoreWorld *w, int body_id, Vec3 impulse, Vec3 co
 void pcore_world_apply_force(PCoreWorld *w, int body_id, Vec3 force, Vec3 contact_r);
 void pcore_world_apply_torque(PCoreWorld *w, int body_id, Vec3 torque);
 void pcore_world_clear_forces(PCoreWorld *w);
+
+// 平方反比引力
+int  pcore_world_add_gravity_source(PCoreWorld *w, Vec3 pos, double mu);
+int  pcore_world_add_gravity_source_for_body(PCoreWorld *w, int body_id, double mu);
+void pcore_world_clear_gravity_sources(PCoreWorld *w);
+void pcore_world_set_gravity_source_pos(PCoreWorld *w, int idx, Vec3 pos);
+void pcore_world_set_gravity_source_mu(PCoreWorld *w, int idx, double mu);
+void pcore_world_set_gravity_softening(PCoreWorld *w, double softening);
+void pcore_world_set_circular_orbit(PCoreWorld *w, int body_id, int source_idx);
 void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations);
 #endif
