@@ -28,6 +28,9 @@ static void make_child_world_body(const PCoreBody *parent, const PCoreCompoundCh
     out_child->radius = ch_asset->radius;
     out_child->half_extents = ch_asset->half_extents;
     out_child->pos = local_to_world(parent, axes, ch->local_pos);
+    /* 子形状的朝向也必须合成：R_child = R_parent * R_local（以前只有平移，
+       斜装的子形状会被当成轴对齐的，SAT/GJK 全错）。 */
+    out_child->rot = pcore_quat_mul(parent->rot, ch->local_rot);
 }
 
 static void add_pt(PCoreManifold *m, Vec3 pt, double pen)
@@ -231,7 +234,12 @@ bool pcore_pair_detect_plane(const PCoreBody *b, int body_idx, const PCorePlane 
         // 流形法线约定：从 body_a 指向 body_b（平面在 -1，所以朝下）
         out_m->normal = v3_scale(pl->normal, -1.0);
         build_tangent_basis(out_m->normal, &out_m->tangent1, &out_m->tangent2);
-        for (int c = 0; c < b->shape_asset->child_count; ++c)
+        /* 子形状的接触点先全部收进候选缓冲区，最后统一按支撑面积剪到 4 个。
+           以前是"凑够 4 个就停"，等于按子形状遍历顺序截断——重心偏在一侧时
+           留下的四点是歪的，位置求解会把物体往错误方向掰（倾覆偏斜）。 */
+        PCoreContactPoint cand[64];
+        int cand_n = 0;
+        for (int c = 0; c < b->shape_asset->child_count && cand_n < 64; ++c)
         {
             const PCoreCompoundChild *ch = &b->shape_asset->children[c];
             if (!ch->child_asset)
@@ -241,11 +249,18 @@ bool pcore_pair_detect_plane(const PCoreBody *b, int body_idx, const PCorePlane 
             PCoreManifold sub_m;
             if (pcore_pair_detect_plane(&sub_b, body_idx, pl, plane_idx, prop, &sub_m))
             {
-                for (int p = 0; p < sub_m.point_count && out_m->point_count < PCORE_MAX_MANIFOLD_POINTS; ++p)
-                {
-                    out_m->points[out_m->point_count++] = sub_m.points[p];
-                }
+                for (int p = 0; p < sub_m.point_count && cand_n < 64; ++p)
+                    cand[cand_n++] = sub_m.points[p];
             }
+        }
+        if (cand_n == 0)
+            return false;
+        {
+            int keep[64];
+            int keep_n = pcore_pair_select_points(cand, cand_n, keep);
+            out_m->point_count = keep_n;
+            for (int i = 0; i < keep_n; ++i)
+                out_m->points[i] = cand[keep[i]];
         }
         return out_m->point_count > 0;
     }

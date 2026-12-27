@@ -154,6 +154,9 @@ int pcore_world_create_capsule_shape(PCoreWorld *w, double radius, double half_h
 int pcore_world_create_mesh_shape(PCoreWorld *w, const Vec3 *vertices, int vertex_count, const int *indices, int index_count);
 int pcore_world_create_convex_shape(PCoreWorld *w, const Vec3 *vertices, int vertex_count);
 int pcore_world_create_compound_shape(PCoreWorld *w, const int *child_shape_ids, const Vec3 *local_positions, const double *weights, int child_count);
+/* 带子形状朝向的重载：local_rotations 为 NULL 时等价于上一个入口（单位四元数） */
+int pcore_world_create_compound_shape_ex(PCoreWorld *w, const int *child_shape_ids, const Vec3 *local_positions,
+                                         const Quat *local_rotations, const double *weights, int child_count);
 bool pcore_world_destroy_shape(PCoreWorld *w, int shape_id);
 // World init 是完全重置：会停用所有刚体并释放形共享形状（包括凸包与复合体）。
 // 第一次使用前必须先把 PCoreWorld 整体清零（pcore_sdk_create_world 已经做了），
@@ -173,6 +176,7 @@ int pcore_world_add_slider_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anc
 bool pcore_world_remove_joint(PCoreWorld *w, int joint_id);
 void pcore_world_set_joint_softness(PCoreWorld *w, int joint_id, double frequency_hz, double damping, bool tension_only);
 void pcore_world_set_joint_limit(PCoreWorld *w, int joint_id, bool enable, double lower_limit, double upper_limit);
+void pcore_world_set_joint_collide_connected(PCoreWorld *w, int joint_id, bool enable);
 void pcore_world_set_joint_motor(PCoreWorld *w, int joint_id, bool enable, double motor_speed, double max_motor_force);
 void pcore_world_set_mass(PCoreWorld *w, int body_id, double mass);
 void pcore_world_set_rotation(PCoreWorld *w, int body_id, Quat rot);

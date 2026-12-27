@@ -258,8 +258,10 @@ static double solve_hinge_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
 
         if (angle <= j->lower_limit)
         {
-
-            double d_imp = -rel_w / axial_inv_i;
+            /* 温和偏置：越界深度减掉死区后按比例回推，单向钳位（只推不拉） */
+            double exceed = (j->lower_limit - angle) - PCORE_JOINT_LIMIT_SLOP;
+            double bias = (exceed > 0.0) ? (PCORE_JOINT_LIMIT_BETA * exceed / dt) : 0.0;
+            double d_imp = (bias - rel_w) / axial_inv_i;
             double old_imp = j->data.hinge.acc_limit_j;
             double new_imp = (old_imp + d_imp > 0.0) ? (old_imp + d_imp) : 0.0;
             j->data.hinge.acc_limit_j = new_imp;
@@ -269,7 +271,9 @@ static double solve_hinge_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
         }
         else if (angle >= j->upper_limit)
         {
-            double d_imp = -rel_w / axial_inv_i;
+            double exceed = (angle - j->upper_limit) - PCORE_JOINT_LIMIT_SLOP;
+            double bias = (exceed > 0.0) ? (PCORE_JOINT_LIMIT_BETA * exceed / dt) : 0.0;
+            double d_imp = (-bias - rel_w) / axial_inv_i;
             double old_imp = j->data.hinge.acc_limit_j;
             double new_imp = (old_imp + d_imp < 0.0) ? (old_imp + d_imp) : 0.0;
             j->data.hinge.acc_limit_j = new_imp;
@@ -372,7 +376,9 @@ static double solve_slider_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn
         {
             if (cur_offset <= j->lower_limit)
             {
-                double d_imp = -vrel / inv_m;
+                double exceed = (j->lower_limit - cur_offset) - PCORE_JOINT_LIMIT_SLOP;
+                double bias = (exceed > 0.0) ? (PCORE_JOINT_LIMIT_BETA * exceed / dt) : 0.0;
+                double d_imp = (bias - vrel) / inv_m;
                 double old_imp = j->data.slider.acc_limit_j;
                 double new_imp = (old_imp + d_imp > 0.0) ? (old_imp + d_imp) : 0.0;
                 j->data.slider.acc_limit_j = new_imp;
@@ -382,7 +388,9 @@ static double solve_slider_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn
             }
             else if (cur_offset >= j->upper_limit)
             {
-                double d_imp = -vrel / inv_m;
+                double exceed = (cur_offset - j->upper_limit) - PCORE_JOINT_LIMIT_SLOP;
+                double bias = (exceed > 0.0) ? (PCORE_JOINT_LIMIT_BETA * exceed / dt) : 0.0;
+                double d_imp = (-bias - vrel) / inv_m;
                 double old_imp = j->data.slider.acc_limit_j;
                 double new_imp = (old_imp + d_imp < 0.0) ? (old_imp + d_imp) : 0.0;
                 j->data.slider.acc_limit_j = new_imp;
@@ -430,27 +438,21 @@ void pcore_joint_warm_start(PCoreBody *bodies, PCoreJoint *j, double dt)
     Vec3 r_a = {0, 0, 0}, r_b = {0, 0, 0};
     Vec3 world_a, world_b;
     pcore_single_quat_axes(a->rot, ax_a);
-    if (a_dyn)
     {
-        r_a = dir_local_to_world(ax_a, j->local_anchor_a);
-        world_a = v3_add(a->pos, r_a);
-    }
-    else
-    {
-        world_a = v3_add(a->pos, j->local_anchor_a);
+        /* 世界锚点**永远**过旋转：静态刚体也会被外部摆朝向，锚点必须跟着转。
+           力臂 r_a 只在动态侧填——静态侧我们本来就不施加冲量。 */
+        Vec3 arm_a = dir_local_to_world(ax_a, j->local_anchor_a);
+        world_a = v3_add(a->pos, arm_a);
+        if (a_dyn)
+            r_a = arm_a;
     }
     if (b)
     {
         pcore_single_quat_axes(b->rot, ax_b);
+        Vec3 arm_b = dir_local_to_world(ax_b, j->local_anchor_b);
+        world_b = v3_add(b->pos, arm_b);
         if (b_dyn)
-        {
-            r_b = dir_local_to_world(ax_b, j->local_anchor_b);
-            world_b = v3_add(b->pos, r_b);
-        }
-        else
-        {
-            world_b = v3_add(b->pos, j->local_anchor_b);
-        }
+            r_b = arm_b;
     }
     else
     {
@@ -548,27 +550,20 @@ double pcore_joint_solve_velocity(PCoreBody *bodies, PCoreJoint *j, double dt)
     Vec3 r_a = {0, 0, 0}, r_b = {0, 0, 0};
     Vec3 world_a, world_b;
     pcore_single_quat_axes(a->rot, ax_a);
-    if (a_dyn)
     {
-        r_a = dir_local_to_world(ax_a, j->local_anchor_a);
-        world_a = v3_add(a->pos, r_a);
-    }
-    else
-    {
-        world_a = v3_add(a->pos, j->local_anchor_a);
+        /* 静态侧同样过旋转（力臂保持 0）——见 warm_start 里的说明 */
+        Vec3 arm_a = dir_local_to_world(ax_a, j->local_anchor_a);
+        world_a = v3_add(a->pos, arm_a);
+        if (a_dyn)
+            r_a = arm_a;
     }
     if (b)
     {
         pcore_single_quat_axes(b->rot, ax_b);
+        Vec3 arm_b = dir_local_to_world(ax_b, j->local_anchor_b);
+        world_b = v3_add(b->pos, arm_b);
         if (b_dyn)
-        {
-            r_b = dir_local_to_world(ax_b, j->local_anchor_b);
-            world_b = v3_add(b->pos, r_b);
-        }
-        else
-        {
-            world_b = v3_add(b->pos, j->local_anchor_b);
-        }
+            r_b = arm_b;
     }
     else
     {
@@ -615,30 +610,14 @@ void pcore_joint_solve_position(PCoreBody *bodies, const PCoreJoint *j)
     if ((!a_dyn || a->sleeping) && (!b_dyn || b->sleeping))
         return;
     Vec3 ax_a[AX_DIM], ax_b[AX_DIM];
-    Vec3 r_a = {0, 0, 0}, r_b = {0, 0, 0};
     Vec3 world_a, world_b;
+    /* 位置层只用世界锚点算误差，不需要力矩臂；静态侧同样必须过旋转 */
     pcore_single_quat_axes(a->rot, ax_a);
-    if (a_dyn)
-    {
-        r_a = dir_local_to_world(ax_a, j->local_anchor_a);
-        world_a = v3_add(a->pos, r_a);
-    }
-    else
-    {
-        world_a = v3_add(a->pos, j->local_anchor_a);
-    }
+    world_a = v3_add(a->pos, dir_local_to_world(ax_a, j->local_anchor_a));
     if (b)
     {
         pcore_single_quat_axes(b->rot, ax_b);
-        if (b_dyn)
-        {
-            r_b = dir_local_to_world(ax_b, j->local_anchor_b);
-            world_b = v3_add(b->pos, r_b);
-        }
-        else
-        {
-            world_b = v3_add(b->pos, j->local_anchor_b);
-        }
+        world_b = v3_add(b->pos, dir_local_to_world(ax_b, j->local_anchor_b));
     }
     else
     {
@@ -750,9 +729,21 @@ void pcore_joint_solve_position(PCoreBody *bodies, const PCoreJoint *j)
     }
     else if (j->type == PCORE_JOINT_SLIDER && !b && a_dyn)
     {
-        Vec3 ha = v3_norm(dir_local_to_world(ax_a, j->data.slider.local_axis_a));
-        Vec3 hw = v3_norm(j->data.slider.local_axis_b);
-        Vec3 axis_err = v3_cross(ha, hw);
-        quat_integrate_small_angle(&a->rot, v3_scale(axis_err, PCORE_JOINT_POS_BETA));
+        /* 单端滑块：锁定**全部 3 个**旋转自由度。
+           只对 rail 一根轴做叉乘误差只能锁 1 个自由度，滑块还能绕 rail 自转、
+           以及绕两个横向轴摆——那正是"滑块装上去却是歪的"的来源。
+           这里用创建时记下的正交参考基，对三根轴各做一次叉乘误差，和双体分支同构。 */
+        Vec3 n_world = v3_norm(j->data.slider.local_axis_b);
+        Vec3 r_world = v3_norm(j->data.slider.local_ref_b);
+        Vec3 n_a = v3_norm(dir_local_to_world(ax_a, j->data.slider.local_axis_a));
+        Vec3 r_a = v3_norm(dir_local_to_world(ax_a, j->data.slider.local_ref_a));
+        Vec3 t_n = v3_cross(n_a, n_world);
+        Vec3 t_r = v3_cross(r_a, r_world);
+        /* 第三根轴由前两根叉乘得到（保证误差项总是三维正交基，不会漏自由度） */
+        Vec3 b_n = v3_cross(n_a, r_a);
+        Vec3 b_w = v3_cross(n_world, r_world);
+        Vec3 t_b = v3_cross(b_n, b_w);
+        Vec3 rot_err = v3_add(t_n, v3_add(t_r, t_b));
+        quat_integrate_small_angle(&a->rot, v3_scale(rot_err, PCORE_JOINT_SLIDER_ROT_BETA));
     }
 }

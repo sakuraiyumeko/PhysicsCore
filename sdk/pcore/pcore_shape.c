@@ -258,10 +258,27 @@ static void inertia_compound(PCoreBody *b)
         double ix = (sub.inv_inertia_b.x > PCORE_EPSILON) ? (1.0 / sub.inv_inertia_b.x) : 0.0;
         double iy = (sub.inv_inertia_b.y > PCORE_EPSILON) ? (1.0 / sub.inv_inertia_b.y) : 0.0;
         double iz = (sub.inv_inertia_b.z > PCORE_EPSILON) ? (1.0 / sub.inv_inertia_b.z) : 0.0;
+        /* 子形状相对父体旋转过的话，它的惯量主轴不再与父轴对齐：
+           I_parent = R * diag(ix,iy,iz) * Rᵀ，再只取对角分量（PCoreBody.inv_inertia_b
+           固定是三分量对角布局，没有非对角项可放）。
+           对角线 = Σ_k R[i][k]² * I_kk，正好是"每个父轴看到的主轴惯量投影"。 */
+        Vec3 rax[3];
+        pcore_single_quat_axes(ch->local_rot, rax);
+        double rx[3] = {rax[0].x, rax[1].x, rax[2].x};
+        double ry[3] = {rax[0].y, rax[1].y, rax[2].y};
+        double rz[3] = {rax[0].z, rax[1].z, rax[2].z};
+        double i_diag[3] = {ix, iy, iz};
+        double rx_ix = 0.0, ry_iy = 0.0, rz_iz = 0.0;
+        for (int k = 0; k < 3; ++k)
+        {
+            rx_ix += rx[k] * rx[k] * i_diag[k];
+            ry_iy += ry[k] * ry[k] * i_diag[k];
+            rz_iz += rz[k] * rz[k] * i_diag[k];
+        }
         Vec3 lp = ch->local_pos;
-        tot_ix += ix + sub.mass * (lp.y * lp.y + lp.z * lp.z);
-        tot_iy += iy + sub.mass * (lp.x * lp.x + lp.z * lp.z);
-        tot_iz += iz + sub.mass * (lp.x * lp.x + lp.y * lp.y);
+        tot_ix += rx_ix + sub.mass * (lp.y * lp.y + lp.z * lp.z);
+        tot_iy += ry_iy + sub.mass * (lp.x * lp.x + lp.z * lp.z);
+        tot_iz += rz_iz + sub.mass * (lp.x * lp.x + lp.y * lp.y);
     }
     b->inv_inertia_b.x = (tot_ix > PCORE_EPSILON) ? (1.0 / tot_ix) : 0.0;
     b->inv_inertia_b.y = (tot_iy > PCORE_EPSILON) ? (1.0 / tot_iy) : 0.0;
@@ -502,6 +519,7 @@ static bool ray_body_compound(const PCoreBody *b, Vec3 orig, Vec3 dir, double ma
         sub.radius = ch->child_asset->radius;
         sub.half_extents = ch->child_asset->half_extents;
         sub.pos = local_to_world(b, axes, ch->local_pos);
+        sub.rot = pcore_quat_mul(b->rot, ch->local_rot);
         double t;
         Vec3 n;
         if (pcore_shape_raycast(&sub, orig, dir, best_t, &t, &n) && t < best_t)
@@ -569,6 +587,7 @@ static bool overlap_body_compound(const PCoreBody *b, Vec3 center, double radius
         sub.radius = ch->child_asset->radius;
         sub.half_extents = ch->child_asset->half_extents;
         sub.pos = local_to_world(b, axes, ch->local_pos);
+        sub.rot = pcore_quat_mul(b->rot, ch->local_rot);
         if (pcore_shape_overlap_sphere(&sub, center, radius))
             return true;
     }
@@ -977,7 +996,8 @@ int pcore_world_create_convex_shape(PCoreWorld *w, const Vec3 *vertices, int ver
     return id;
 }
 
-int pcore_world_create_compound_shape(PCoreWorld *w, const int *child_shape_ids, const Vec3 *local_positions, const double *weights, int child_count)
+int pcore_world_create_compound_shape_ex(PCoreWorld *w, const int *child_shape_ids, const Vec3 *local_positions,
+                                         const Quat *local_rotations, const double *weights, int child_count)
 {
     if (!w || !child_shape_ids || !local_positions || child_count <= 0 || child_count > PCORE_MAX_COMPOUND_CHILDREN)
         return PCORE_INVALID_INDEX;
@@ -997,47 +1017,55 @@ int pcore_world_create_compound_shape(PCoreWorld *w, const int *child_shape_ids,
     PCoreShapeAsset *s = &w->shapes[id];
     s->type = PCORE_SHAPE_COMPOUND;
     s->child_count = child_count;
-
+    for (int i = 0; i < child_count; ++i)
+    {
+        s->children[i].child_shape_id = child_shape_ids[i];
+        s->children[i].child_asset = &w->shapes[child_shape_ids[i]];
+        s->children[i].local_pos = local_positions[i];
+        /* 朝向：零/退化四元数一律退回单位四元数（否则后面所有旋转都会变成 NaN） */
+        Quat q = local_rotations ? local_rotations[i] : (Quat){1.0, 0.0, 0.0, 0.0};
+        double n = sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
+        s->children[i].local_rot = (n > PCORE_EPSILON) ? (Quat){q.w / n, q.x / n, q.y / n, q.z / n}
+                                                       : (Quat){1.0, 0.0, 0.0, 0.0};
+        s->children[i].mass_weight += weights ? weights[i] : 1.0;
+        w->shapes[child_shape_ids[i]].ref_count++;
+    }
+    /* 局部 AABB：子形状 AABB 先按 local_rot 旋转再并起来。
+       不旋转的话，斜着装的子形状会被宽相 SAP 按过小的盒子剔除 -> 漏检。 */
     Vec3 min_p = {1e18, 1e18, 1e18};
     Vec3 max_p = {-1e18, -1e18, -1e18};
     for (int i = 0; i < child_count; ++i)
     {
-        int cid = child_shape_ids[i];
-        PCoreShapeAsset *ca = &w->shapes[cid];
-        ca->ref_count++;
-        s->children[i].child_shape_id = cid;
-        s->children[i].local_pos = local_positions[i];
-        s->children[i].mass_weight = (weights && weights[i] > 0.0) ? weights[i] : 1.0;
-        s->children[i].child_asset = ca;
-
-        Vec3 cmin = {local_positions[i].x + ca->local_aabb.min.x,
-                     local_positions[i].y + ca->local_aabb.min.y,
-                     local_positions[i].z + ca->local_aabb.min.z};
-        Vec3 cmax = {local_positions[i].x + ca->local_aabb.max.x,
-                     local_positions[i].y + ca->local_aabb.max.y,
-                     local_positions[i].z + ca->local_aabb.max.z};
-        if (cmin.x < min_p.x)
-            min_p.x = cmin.x;
-        if (cmin.y < min_p.y)
-            min_p.y = cmin.y;
-        if (cmin.z < min_p.z)
-            min_p.z = cmin.z;
-        if (cmax.x > max_p.x)
-            max_p.x = cmax.x;
-        if (cmax.y > max_p.y)
-            max_p.y = cmax.y;
-        if (cmax.z > max_p.z)
-            max_p.z = cmax.z;
+        const PCoreCompoundChild *ch = &s->children[i];
+        Vec3 cax[3];
+        pcore_single_quat_axes(ch->local_rot, cax);
+        const PCoreAABB *la = &ch->child_asset->local_aabb;
+        for (int corner = 0; corner < 8; ++corner)
+        {
+            Vec3 lp = {(corner & 1) ? la->max.x : la->min.x, (corner & 2) ? la->max.y : la->min.y,
+                       (corner & 4) ? la->max.z : la->min.z};
+            Vec3 wp = dir_local_to_world(cax, lp);
+            wp = v3_add(wp, ch->local_pos);
+            min_p.x = fmin(min_p.x, wp.x);
+            min_p.y = fmin(min_p.y, wp.y);
+            min_p.z = fmin(min_p.z, wp.z);
+            max_p.x = fmax(max_p.x, wp.x);
+            max_p.y = fmax(max_p.y, wp.y);
+            max_p.z = fmax(max_p.z, wp.z);
+        }
     }
-
     s->local_aabb.min = min_p;
     s->local_aabb.max = max_p;
-    s->half_extents = (Vec3){
-        fmax(fabs(min_p.x), fabs(max_p.x)),
-        fmax(fabs(min_p.y), fabs(max_p.y)),
-        fmax(fabs(min_p.z), fabs(max_p.z))};
-    /* 复合体同样没有三角形，不用建 BVH */
+    s->half_extents = (Vec3){fmax(fabs(min_p.x), fabs(max_p.x)), fmax(fabs(min_p.y), fabs(max_p.y)),
+                             fmax(fabs(min_p.z), fabs(max_p.z))};
     return id;
+}
+
+int pcore_world_create_compound_shape(PCoreWorld *w, const int *child_shape_ids, const Vec3 *local_positions,
+                                      const double *weights, int child_count)
+{
+    /* 向后兼容入口：全部子形状朝向取单位四元数（与提交 4 之前完全一致） */
+    return pcore_world_create_compound_shape_ex(w, child_shape_ids, local_positions, NULL, weights, child_count);
 }
 
 bool pcore_world_destroy_shape(PCoreWorld *w, int shape_id)

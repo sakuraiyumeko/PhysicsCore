@@ -107,6 +107,7 @@ PCORE_API int  pcore_sdk_add_hinge_joint(PCoreWorld* w, int body_a, int body_b, 
 PCORE_API int  pcore_sdk_add_slider_joint(PCoreWorld* w, int body_a, int body_b, PCoreVec3 anchor_a, PCoreVec3 anchor_b, PCoreVec3 axis_a, PCoreVec3 axis_b, double rest_offset);
 PCORE_API void pcore_sdk_set_joint_softness(PCoreWorld* w, int joint_id, double freq_hz, double damping, bool tension_only);
 PCORE_API void pcore_sdk_set_joint_limit(PCoreWorld* w, int joint_id, bool enable, double lower_limit, double upper_limit);
+PCORE_API void pcore_sdk_set_joint_collide_connected(PCoreWorld* w, int joint_id, bool enable);
 PCORE_API void pcore_sdk_set_joint_motor(PCoreWorld* w, int joint_id, bool enable, double motor_speed, double max_motor_force);
 
 // State query & atomic force/impulse
@@ -160,6 +161,9 @@ PCORE_API int  pcore_sdk_create_capsule_shape(PCoreWorld* w, double radius, doub
 PCORE_API int  pcore_sdk_create_mesh_shape(PCoreWorld* w, const PCoreVec3* vertices, int vertex_count, const int* indices, int index_count);
 PCORE_API int  pcore_sdk_create_convex_shape(PCoreWorld* w, const PCoreVec3* vertices, int vertex_count);
 PCORE_API int  pcore_sdk_create_compound_shape(PCoreWorld* w, const int* child_shape_ids, const PCoreVec3* local_positions, const double* weights, int child_count);
+/* 带子形状朝向（PCoreQuat，可为 NULL = 全部单位四元数）。零四元数内部退化为单位四元数。 */
+PCORE_API int  pcore_sdk_create_compound_shape_ex(PCoreWorld* w, const int* child_shape_ids, const PCoreVec3* local_positions,
+                                                  const PCoreQuat* local_rotations, const double* weights, int child_count);
 PCORE_API bool pcore_sdk_destroy_shape(PCoreWorld* w, int shape_id);
 
 // Instance creation & slot recycling

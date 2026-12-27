@@ -166,6 +166,11 @@
 #define PCORE_JOINT_POS_BETA 0.35        /* 平移/轴向纠偏比例 (无量纲) */
 #define PCORE_JOINT_SLIDER_ROT_BETA 0.25 /* 滑块双体旋转纠偏比例 (无量纲) */
 #define PCORE_JOINT_MIN_DT 1e-12         /* 关节求解的最小步长 s */
+/* 关节限位的温和偏置（Baumgarte on velocity level）：
+   越界深度超过死区后才给一个**单向**回推速度，避免"高速撞限位 -> 硬掰 -> 弹回 -> 再撞"
+   的极限环。死区吃掉数值抖动，系数 < 1 保证不把限位当墙弹。 */
+#define PCORE_JOINT_LIMIT_SLOP 0.002   /* 限位死区：线性 m / 角度 rad */
+#define PCORE_JOINT_LIMIT_BETA 0.2     /* 限位回推比例 (无量纲，< 1) */
 #define PCORE_MESH_TRI_PAD 0.01 /* 网格包围盒/三角形 AABB 外扩 m */
 #define PCORE_BVH_LEAF_SIZE 4      /* 叶子最多容纳的三角形数 */
 #define PCORE_BVH_MAX_DEPTH 32     /* 建树深度上限，防病态输入退化成链表 */

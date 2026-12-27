@@ -142,6 +142,10 @@ PCORE_API void pcore_sdk_set_joint_limit(PCoreWorld *w, int joint_id, bool enabl
     pcore_world_set_joint_limit(w, joint_id, enable, lower_limit, upper_limit);
 }
 
+PCORE_API void pcore_sdk_set_joint_collide_connected(PCoreWorld *w, int joint_id, bool enable)
+{
+    pcore_world_set_joint_collide_connected(w, joint_id, enable);
+}
 PCORE_API void pcore_sdk_set_joint_motor(PCoreWorld *w, int joint_id, bool enable, double motor_speed, double max_motor_force)
 {
     pcore_world_set_joint_motor(w, joint_id, enable, motor_speed, max_motor_force);
@@ -438,6 +442,15 @@ PCORE_API int pcore_sdk_create_convex_shape(PCoreWorld *w, const PCoreVec3 *vert
 PCORE_API int pcore_sdk_create_compound_shape(PCoreWorld *w, const int *child_shape_ids, const PCoreVec3 *local_positions, const double *weights, int child_count)
 {
     return pcore_world_create_compound_shape(w, child_shape_ids, (const Vec3 *)local_positions, weights, child_count);
+}
+
+PCORE_API int pcore_sdk_create_compound_shape_ex(PCoreWorld *w, const int *child_shape_ids,
+                                                 const PCoreVec3 *local_positions, const PCoreQuat *local_rotations,
+                                                 const double *weights, int child_count)
+{
+    /* PCoreQuat 与内部 Quat 布局一致（w,x,y,z 四个 double），直接交给世界层 */
+    return pcore_world_create_compound_shape_ex(w, child_shape_ids, (const Vec3 *)local_positions,
+                                                (const Quat *)local_rotations, weights, child_count);
 }
 
 PCORE_API void pcore_sdk_set_step_profiling(PCoreWorld *w, bool enable)

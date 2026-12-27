@@ -57,6 +57,9 @@ typedef struct
 {
     int child_shape_id;
     Vec3 local_pos;
+    /* 子形状相对父刚体的朝向（归一化存储；创建时零四元数一律退回单位四元数）。
+       提交 4 新增：以前只能平移，斜着装的复合体会被当成轴对齐的，惯量与 AABB 都错。 */
+    Quat local_rot;
     double mass_weight;
     const struct PCoreShapeAsset *child_asset;
 } PCoreCompoundChild;
@@ -189,6 +192,9 @@ typedef struct
     bool enable_motor;
     double motor_speed;
     double max_motor_force;
+    /* 关节连接的两颗刚体之间是否保留碰撞（默认 false = 关掉，和提交 4 之前的行为一致）。
+       以前宽相里是硬编码"有活跃关节就跳过这一对"。 */
+    bool collide_connected;
 
     union
     {
@@ -216,6 +222,10 @@ typedef struct
         {
             Vec3 local_axis_a;
             Vec3 local_axis_b;
+            /* 创建时记录的正交参考轴：单端滑块（body_b == -1）要靠它锁定全部 3 个
+               旋转自由度，只对一根轴做叉乘误差会留下 2 个自由转动。 */
+            Vec3 local_ref_a;
+            Vec3 local_ref_b;
             double rest_offset;
             double acc_j[3];
             double acc_ang_j[3];

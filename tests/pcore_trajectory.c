@@ -570,6 +570,39 @@ static void scene_column(void)
     pcore_sdk_destroy_world(w);
 }
 
+/* ---------- 场景 5：带 local_rot 的复合体砸地 ----------
+   提交 4 的四组修复里有两组（子形状朝向、复合体-平面剪枝）在原来的五个场景里
+   一条都碰不到，所以专门加一组：三个复合体，每个由两根 45° 斜装的长条组成。
+   AABB / 惯量 / 射线 / 平面剪枝任何一条退化，这里的位置与姿态都会变。 */
+static void scene_compound(void)
+{
+    const int steps = 600, stride = 60;
+    PCoreWorld *w = mk_world(9.8);
+    pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+    pcore_sdk_add_plane(w, v3(0, 0, 0), v3(0, 1, 0), 0);
+    int rod = pcore_sdk_create_box_shape(w, v3(0.45, 0.05, 0.05));
+    /* 四元数是半角：45° 绕 z 是 w=cos(22.5°)=0.92388, z=sin(22.5°)=0.38268。
+       写成 0.7071/0.7071 是 90°——那样杆子会立起来，AABB 退化成不旋转的样子，测不出东西。 */
+    const double qc = 0.9238795325112867, qs = 0.3826834323650898;
+    PCoreQuat rot[2] = {{qc, 0.0, 0.0, qs}, {qc, 0.0, 0.0, -qs}}; /* +45° / -45° 绕 z */
+    PCoreVec3 lp[2] = {{-0.12, 0.0, 0.0}, {0.12, 0.0, 0.0}};
+    double wt[2] = {1.0, 1.0};
+    int kids[2] = {rod, rod};
+    int comp = pcore_sdk_create_compound_shape_ex(w, kids, lp, rot, wt, 2);
+    int ids[3];
+    for (int i = 0; i < 3; ++i)
+        ids[i] = pcore_sdk_add_body_with_shape(w, comp, v3(1.5 * (double)(i - 1), 2.0 + 0.5 * (double)i, 0), 1.0, 0);
+
+    for (int s = 1; s <= steps; ++s)
+    {
+        pcore_sdk_step(w, 1.0 / 120.0, 1, 12);
+        if (s % stride == 0)
+            sample("compound", s, w, ids, 3);
+    }
+    summary("compound", w, ids, 3);
+    pcore_sdk_destroy_world(w);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "--dump") == 0)
@@ -590,6 +623,7 @@ int main(int argc, char **argv)
     scene_chain();
     scene_column();
     scene_column_knock();
+    scene_compound();
 
     if (g_mode == VIEW_CHECK)
     {

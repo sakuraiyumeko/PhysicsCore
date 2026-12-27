@@ -11,6 +11,7 @@
    ============================================================================ */
 #include "pcore_api.h"
 #include "pcore_convex.h" /* 射线分支对拍 / EPA 退化回退直测 */
+#include "pcore_pair.h"    /* 复合体-平面 detect_plane 直测（绕过 merge 的二次剪枝） */
 #include "pcore_math.h"   /* v3_add/v3_len 等向量助手（内部 API 用 Vec3） */
 #include "pcore_single.h"  /* pcore_single_quat_axes 用在回退法线直测里 */
 #include "pcore_world.h" /* 只为拿 pcore_world_clear_shapes 做收尾账本核对 */
@@ -781,6 +782,189 @@ static void test_flat_hull_fallback_normal(void)
     snprintf(buf, sizeof(buf), "质心连线 |ny|=%.4f < 0.9：旧回退会得到错误法线", fabs(centroid_ny));
     check("扁平回退用例的前置条件成立（质心连线不可用）", fabs(centroid_ny) < 0.9, buf);
     pcore_sdk_destroy_world(w);
+}
+
+/* ============================================================================
+   提交 4 的专项验收：四组修复各配一条"撤掉必红"的断言。
+   ============================================================================ */
+static void test_commit4_fixes(void)
+{
+    char buf[256];
+
+    /* ---- 1. 静态刚体（mass <= 0）的关节锚点必须随旋转变换 ----
+       以前静态侧走 `world = pos + local_anchor`（不旋转）。把静态锚点体转 90° 之后，
+       关节仍在"没转"的位置找目标：挂上去的物体被拖向幽灵锚点。 */
+    {
+        PCoreWorld *w = mk_world(0.0, 0.0);
+        pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+        PCoreVec3 anchor_local = {0.5, 0.0, 0.0};
+        /* 两套装置分开放（z=0 / z=10）：否则两颗球会被各自的关节拉到同一个点、先撞起来，
+           测出来的 2.9 cm 是球-球碰撞位移，不是关节误差。 */
+        int holder = pcore_sdk_add_box(w, v3(0, 0, 0), v3(0.1, 0.1, 0.1), 0.0, 0);
+        int holder2 = pcore_sdk_add_box(w, v3(0, 0, 10), v3(0.1, 0.1, 0.1), 0.0, 0);
+        /* 绕 z 转 90°：体坐标 +x -> 世界 +y */
+        pcore_sdk_set_rotation(w, holder, (PCoreQuat){0.7071067811865476, 0.0, 0.0, 0.7071067811865476});
+        pcore_sdk_set_rotation(w, holder2, (PCoreQuat){0.7071067811865476, 0.0, 0.0, 0.7071067811865476});
+        int good = pcore_sdk_add_sphere(w, v3(0.0, 0.5, 0.0), 0.1, 1.0, 0);  /* 正确锚点 */
+        int bad = pcore_sdk_add_sphere(w, v3(0.5, 0.0, 10.0), 0.1, 1.0, 0); /* 未旋转的锚点 */
+        pcore_sdk_add_ball_joint(w, holder, good, anchor_local, v3(0, 0, 0));
+        pcore_sdk_add_ball_joint(w, holder2, bad, anchor_local, v3(0, 0, 0));
+        for (int s = 0; s < 240; ++s)
+            pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
+        PCoreVec3 pg, pb;
+        PCoreQuat q;
+        pcore_sdk_get_transform(w, good, &pg, &q);
+        pcore_sdk_get_transform(w, bad, &pb, &q);
+        double dg = sqrt(pg.x * pg.x + (pg.y - 0.5) * (pg.y - 0.5) + pg.z * pg.z);
+        /* holder2 在 z=10，旋转后的锚点是 (0, 0.5, 10) */
+        double db = sqrt(pb.x * pb.x + (pb.y - 0.5) * (pb.y - 0.5) + (pb.z - 10.0) * (pb.z - 10.0));
+        snprintf(buf, sizeof(buf), "正确锚点漂移 %.4f m，错位锚点收敛到 %.4f m（都应≈0）", dg, db);
+        check("静态刚体关节锚点随旋转变换", dg < 2e-3 && db < 2e-3, buf);
+        pcore_sdk_destroy_world(w);
+    }
+
+    /* ---- 2. 复合体子形状 local_rot：AABB / 惯量 / 射线三条链 ---- */
+    {
+        PCoreWorld *w = mk_world(0.0, 0.0);
+        pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+        PCoreVec3 rod_half = {0.6, 0.05, 0.05}; /* 细杆，长轴沿 x */
+        int rod = pcore_sdk_create_box_shape(w, rod_half);
+        PCoreQuat qz = {0.7071067811865476, 0.0, 0.0, 0.7071067811865476}; /* 绕 z 90°：长轴转到 y */
+        int kids1[1] = {rod};
+        int kids2[1] = {rod};
+        PCoreVec3 lp[1] = {{0, 0, 0}};
+        double wt[1] = {1.0};
+        int flat = pcore_sdk_create_compound_shape_ex(w, kids1, lp, NULL, wt, 1);
+        int upright = pcore_sdk_create_compound_shape_ex(w, kids2, lp, &qz, wt, 1);
+        int b_flat = pcore_sdk_add_body_with_shape(w, flat, v3(0, 3, -2), 1.0, 0);
+        int b_up = pcore_sdk_add_body_with_shape(w, upright, v3(0, 3, 2), 1.0, 0);
+
+        PCoreAABBInfo ab_flat, ab_up;
+        pcore_sdk_get_body_aabb(w, b_flat, &ab_flat);
+        pcore_sdk_get_body_aabb(w, b_up, &ab_up);
+        double hy_flat = 0.5 * (ab_flat.max.y - ab_flat.min.y);
+        double hy_up = 0.5 * (ab_up.max.y - ab_up.min.y);
+        snprintf(buf, sizeof(buf), "平躺 half_y=%.3f，转 90° 后 half_y=%.3f（期望 0.05 / 0.60）", hy_flat, hy_up);
+        /* 刚体 AABB 带 PCORE_AABB_MARGIN(5 mm) 外扩，所以期望值是 0.055 / 0.605 */
+        check("复合体 local_rot：子形状 AABB 按朝向旋转", fabs(hy_flat - 0.055) < 1e-6 && fabs(hy_up - 0.605) < 1e-6,
+              buf);
+
+        double iax = w->bodies[b_flat].inv_inertia_b.x, iay = w->bodies[b_flat].inv_inertia_b.y;
+        double ibx = w->bodies[b_up].inv_inertia_b.x, iby = w->bodies[b_up].inv_inertia_b.y;
+        snprintf(buf, sizeof(buf), "平躺 inv_i=(%.2f,%.2f)，竖立 inv_i=(%.2f,%.2f)", iax, iay, ibx, iby);
+        check("复合体 local_rot：子形状惯量按主轴旋转后再叠加", iax > iay * 10.0 && iby > ibx * 10.0, buf);
+
+        PCoreRayHitInfo hit;
+        int h1 = pcore_sdk_raycast(w, v3(0, 8, -2), v3(0, -1, 0), 20.0, 0xFFFFFFFFu, &hit);
+        double y1 = hit.point.y;
+        int h2 = pcore_sdk_raycast(w, v3(0, 8, 2), v3(0, -1, 0), 20.0, 0xFFFFFFFFu, &hit);
+        double y2 = hit.point.y;
+        snprintf(buf, sizeof(buf), "射线打平躺杆顶 y=%.3f，打竖立杆顶 y=%.3f（期望 3.05 / 3.60）", y1, y2);
+        check("复合体 local_rot：射线求交合成世界朝向", h1 && h2 && fabs(y1 - 3.05) < 1e-3 && fabs(y2 - 3.60) < 1e-3, buf);
+        pcore_sdk_destroy_world(w);
+    }
+
+    /* ---- 3. 复合体-无限平面：接触点必须按支撑面积剪枝，而不是按遍历顺序截断 ----
+       这里**直接调 pcore_pair_detect_plane**：持久池的 manifold_merge 每帧也会剪一次枝，
+       走世界步进会把这条差异盖掉（两版看起来一样），只有直测窄相才知道谁对。 */
+    {
+        PCoreWorld *w = mk_world(9.8, 0.0);
+        pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+        int slab = pcore_sdk_create_box_shape(w, v3(0.3, 0.3, 0.3));
+        int kids[6] = {slab, slab, slab, slab, slab, slab};
+        PCoreVec3 lp[6] = {{-2.0, 0, 0}, {-1.2, 0, 0}, {-0.4, 0, 0}, {0.4, 0, 0}, {1.2, 0, 0}, {2.0, 0, 0}};
+        double wt[6] = {1, 1, 1, 1, 1, 1};
+        int comp = pcore_sdk_create_compound_shape(w, kids, lp, wt, 6);
+        int body = pcore_sdk_add_body_with_shape(w, comp, v3(0, 0.29, 0), 6.0, 0);
+        PCorePlane pl;
+        pl.point = (Vec3){0, 0, 0};
+        pl.normal = (Vec3){0, 1, 0};
+        pl.mat_id = 0;
+        PCoreManifold m;
+        PCorePairProp prop = {0.2, 0.7};
+        int ok = pcore_pair_detect_plane(&w->bodies[body], body, &pl, 0, prop, &m);
+        double cx = 0.0, xmax = 0.0;
+        for (int q = 0; q < m.point_count; ++q)
+        {
+            double px = m.points[q].world_pt.x;
+            cx += px;
+            if (fabs(px) > xmax)
+                xmax = fabs(px);
+        }
+        double centroid = (m.point_count > 0) ? cx / (double)m.point_count : 99.0;
+        snprintf(buf, sizeof(buf), "%d 点，横跨 |x|<=%.2f，质心 x=%.2f（按遍历截断只会拿到 −2.3~−1.7）", m.point_count,
+                 xmax, centroid);
+        check("复合体-平面：接触点按支撑面积剪枝（横跨全宽、质心居中）",
+              ok && m.point_count == PCORE_MAX_MANIFOLD_POINTS && xmax > 2.2 && fabs(centroid) < 0.3, buf);
+        pcore_sdk_destroy_world(w);
+    }
+
+    /* ---- 4. 单端滑块：三个旋转自由度全部锁定 ----
+       判据必须用"静态姿态误差"而不是"自转"：速度层 solve_slider_5d 本来就锁 3 个转动
+       自由度，所以给它一个自转会被速度求解吃掉，两种实现都"通过"。真正只有位置层能修的是
+       **绕 rail 的静态扭转**——单轴版本对它完全无感（cross(ha,hw)=0），于是永远歪着。 */
+    {
+        PCoreWorld *w = mk_world(0.0, 0.0);
+        pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+        int body = pcore_sdk_add_box(w, v3(0, 0, 0), v3(0.2, 0.2, 0.2), 1.0, 0);
+        pcore_sdk_add_slider_joint(w, body, -1, v3(0, 0, 0), v3(0, 0, 0), v3(0, 1, 0), v3(0, 1, 0), 0.0);
+        /* 绕 rail 扭转 20°（rail = y）：只锁一根轴的版本对此毫无反应 */
+        double half = 20.0 * 3.14159265358979 / 180.0 * 0.5;
+        pcore_sdk_set_rotation(w, body, (PCoreQuat){cos(half), 0.0, sin(half), 0.0});
+        for (int s = 0; s < 300; ++s)
+            pcore_sdk_step(w, 1.0 / 120.0, 1, 10);
+        PCoreVec3 p;
+        PCoreQuat q;
+        pcore_sdk_get_transform(w, body, &p, &q);
+        double ang = 2.0 * atan2(q.y, q.w);
+        snprintf(buf, sizeof(buf), "绕 rail 扭转从 20° 收敛到 %.2f°（单轴版本会一直停在 20°）", ang * 180.0 / 3.14159265358979);
+        check("单端滑块：三轴全姿态锁定（绕 rail 的静态扭转被纠正）", fabs(ang) < 0.02, buf);
+        pcore_sdk_destroy_world(w);
+    }
+
+    /* ---- 5. 关节限位：带死区的温和 Baumgarte 偏置 ----
+       纯速度钳位只能在"撞上去的那一帧"把速度清零，对**已经越界**的姿态没有回正能力。
+       所以判据用"初始就在限位外、零速度"：只有带偏置的版本会把它拉回来。 */
+    {
+        PCoreWorld *w = mk_world(0.0, 0.0);
+        pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+        int holder = pcore_sdk_add_box(w, v3(0, 0, 0), v3(0.1, 0.1, 0.1), 0.0, 0);
+        int arm = pcore_sdk_add_box(w, v3(0.5, 0, 0), v3(0.5, 0.05, 0.05), 1.0, 0);
+        int j = pcore_sdk_add_hinge_joint(w, holder, arm, v3(0, 0, 0), v3(-0.5, 0, 0), v3(0, 0, 1), v3(0, 0, 1));
+        pcore_sdk_set_joint_limit(w, j, true, -0.2, 0.4);
+        /* 直接摆到 0.60 rad（越界 0.2 rad），零角速度 */
+        double half = 0.60 * 0.5;
+        pcore_sdk_set_rotation(w, arm, (PCoreQuat){cos(half), 0.0, 0.0, sin(half)});
+        w->bodies[arm].ang_mom = (Vec3){0.0, 0.0, 0.0};
+        for (int s = 0; s < 400; ++s)
+            pcore_sdk_step(w, 1.0 / 120.0, 1, 10);
+        PCoreVec3 p;
+        PCoreQuat q;
+        pcore_sdk_get_transform(w, arm, &p, &q);
+        double final_ang = 2.0 * atan2(q.z, q.w);
+        snprintf(buf, sizeof(buf), "从 0.600 rad 越界状态出发，400 帧后 %.4f rad（纯速度钳位原地不动）", final_ang);
+        check("铰链限位：带死区的温和偏置能把越界姿态拉回限位内", final_ang < 0.405 && final_ang > 0.30, buf);
+        pcore_sdk_destroy_world(w);
+    }
+
+    /* ---- 6. collide_connected 开关替换宽相硬编码跳过 ---- */
+    {
+        PCoreWorld *w = mk_world(0.0, 0.0);
+        pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+        int b1 = pcore_sdk_add_box(w, v3(0, 0, 0), v3(0.3, 0.3, 0.3), 1.0, 0);
+        int b2 = pcore_sdk_add_box(w, v3(0.4, 0, 0), v3(0.3, 0.3, 0.3), 1.0, 0); /* 明确重叠 0.2 m */
+        int j = pcore_sdk_add_ball_joint(w, b1, b2, v3(0.3, 0, 0), v3(-0.3, 0, 0));
+        for (int s = 0; s < 30; ++s)
+            pcore_sdk_step(w, 1.0 / 120.0, 1, 10);
+        int c_default = pcore_sdk_get_contact_count(w);
+        pcore_sdk_set_joint_collide_connected(w, j, true);
+        for (int s = 0; s < 30; ++s)
+            pcore_sdk_step(w, 1.0 / 120.0, 1, 10);
+        int c_on = pcore_sdk_get_contact_count(w);
+        snprintf(buf, sizeof(buf), "默认接触 %d（关节连接对不碰），打开后接触 %d", c_default, c_on);
+        check("collide_connected 开关生效（默认关、打开后开始碰撞）", c_default == 0 && c_on > 0, buf);
+        pcore_sdk_destroy_world(w);
+    }
 }
 
 /* ============================ 4. 回归 ============================ */
@@ -1957,6 +2141,8 @@ int main(void)
 
     printf("\n======== 7. 状态变更与生命周期 ========\n");
     test_state_lifecycle();
+    printf("\n======== 8. 提交 4 专项（关节/复合体/限位）========\n");
+    test_commit4_fixes();
     section_leak_check("[泄漏] 状态变更段落", base_blocks, base_bytes);
 
     /* ---- 5. 显式走一遍 clear_shapes 的账 ----

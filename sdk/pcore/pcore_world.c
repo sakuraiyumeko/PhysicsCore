@@ -1419,7 +1419,24 @@ int pcore_world_add_slider_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anc
     j->local_anchor_b = anchor_b;
     j->data.slider.local_axis_a = axis_a;
     j->data.slider.local_axis_b = axis_b;
+    /* 参考正交基：用与世界轴 {0,1,0} 不平行的那个方向补齐。
+       单端滑块的 3 自由度旋转锁定全靠这组轴（只锁 rail 一根会留两个自由转动）。 */
+    {
+        double len = v3_len(axis_b);
+        Vec3 n = (len > PCORE_MIN_DIST_EPS) ? v3_scale(axis_b, 1.0 / len) : (Vec3){1.0, 0.0, 0.0};
+        Vec3 up = (fabs(n.y) < 0.9) ? (Vec3){0.0, 1.0, 0.0} : (Vec3){1.0, 0.0, 0.0};
+        Vec3 t1 = v3_cross(n, up);
+        t1 = (v3_len(t1) > PCORE_MIN_DIST_EPS) ? v3_scale(t1, 1.0 / v3_len(t1)) : (Vec3){1.0, 0.0, 0.0};
+        Vec3 t2 = v3_cross(n, t1);
+        j->data.slider.local_ref_b = t1;
+        /* 父体一侧的同名参考轴：把同一组世界基转向 body_a 的体坐标系 */
+        Vec3 ax_a[3];
+        pcore_single_quat_axes(w->bodies[body_a].rot, ax_a);
+        j->data.slider.local_ref_a = (Vec3){v3_dot(t1, ax_a[0]), v3_dot(t1, ax_a[1]), v3_dot(t1, ax_a[2])};
+        (void)t2;
+    }
     j->data.slider.rest_offset = rest_offset;
+    j->collide_connected = false;
     return id;
 }
 bool pcore_world_remove_joint(PCoreWorld *w, int joint_id)
@@ -1488,6 +1505,14 @@ void pcore_world_set_joint_limit(PCoreWorld *w, int joint_id, bool enable, doubl
     j->lower_limit = lower_limit;
     j->upper_limit = upper_limit;
     joint_wake_dynamic_sides(w, j->body_a, j->body_b);
+}
+void pcore_world_set_joint_collide_connected(PCoreWorld *w, int joint_id, bool enable)
+{
+    if (!w || joint_id < 0 || joint_id >= w->joint_count || !w->joints[joint_id].active)
+        return;
+    w->joints[joint_id].collide_connected = enable;
+    /* 开关一变，之前被跳过的这对可能立刻需要建流形（或反过来），把两侧叫醒重算 */
+    joint_wake_dynamic_sides(w, w->joints[joint_id].body_a, w->joints[joint_id].body_b);
 }
 void pcore_world_set_joint_motor(PCoreWorld *w, int joint_id, bool enable, double motor_speed, double max_motor_force)
 {
@@ -1601,14 +1626,18 @@ void pcore_world_clear_forces(PCoreWorld *w)
         w->bodies[i].torque = (Vec3){0.0, 0.0, 0.0};
     }
 }
-static bool are_bodies_joint_connected(const PCoreWorld *w, int idx_a, int idx_b)
+/* 关节连接的两颗刚体之间要不要**跳过碰撞**：
+   只有明确把 collide_connected 关掉（默认）的关节才跳过。
+   以前这里是硬编码"只要有活跃关节就跳过"，想给链条/布娃娃开口子只能改源码。 */
+static bool are_bodies_collision_disabled(const PCoreWorld *w, int idx_a, int idx_b)
 {
     for (int j = 0; j < w->joint_count; ++j)
     {
-        if (!w->joints[j].active)
+        const PCoreJoint *jt = &w->joints[j];
+        if (!jt->active || jt->collide_connected)
             continue;
-        int ja = w->joints[j].body_a;
-        int jb = w->joints[j].body_b;
+        int ja = jt->body_a;
+        int jb = jt->body_b;
         if ((ja == idx_a && jb == idx_b) || (ja == idx_b && jb == idx_a))
             return true;
     }
@@ -1632,7 +1661,7 @@ static void apply_swept_ccd_clamp(PCoreWorld *w, int body_idx, Vec3 start_pos)
     PCoreRayHit hit;
     if (pcore_world_raycast(w, start_pos, dir, dist + core_r, b->mask_bits, &hit))
     {
-        if (hit.body_id >= 0 && are_bodies_joint_connected(w, body_idx, hit.body_id))
+        if (hit.body_id >= 0 && are_bodies_collision_disabled(w, body_idx, hit.body_id))
         {
             b->category_bits = saved_cat;
             return;
@@ -1812,7 +1841,7 @@ static void step_narrowphase(PCoreWorld *w, PCoreProfCtx *pc)
             }
             if ((b1->category_bits & b2->mask_bits) == 0 || (b2->category_bits & b1->mask_bits) == 0)
                 continue;
-            if (are_bodies_joint_connected(w, lo, hi))
+            if (are_bodies_collision_disabled(w, lo, hi))
                 continue;
             /* 分离轴缓存早退：上一帧的最小穿透轴如果本帧已经分开，
                就不必再跑完整 15 轴 SAT / GJK+EPA */
