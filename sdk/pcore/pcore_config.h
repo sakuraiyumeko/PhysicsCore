@@ -153,6 +153,12 @@
 #define PCORE_QUAT_TAYLOR_Y2 8.0 /* cos 展开系数：1 - θ²/8 */
 #define PCORE_QUAT_TAYLOR_S2 48.0 /* sin/θ 展开系数：1/2 - θ²/48 */
 #define PCORE_MIN_DRAG_COEFF 1e-8 /* 阻力系数夹底；低于此值走无阻力精确分支 */
+/* 二次风阻闭式解的两个判据（单位见注释）：
+   - MIN_DRAG_EPS：动量/外力的"可忽略"阈值，低于它就不必算方向（kg·m/s）
+   - QUAD_DRAG_LINEAR_REL：cd1 相对 cd2·|v| 的可用上限，超过它说明线性项不可忽略，
+     闭式解不再适用，退回瞬时 k_eff 的指数解（无量纲） */
+#define PCORE_MIN_DRAG_EPS 1e-12
+#define PCORE_QUAD_DRAG_LINEAR_REL 1e-6
 #define PCORE_SPHERE_INERTIA_FACTOR 0.4    /* 实心球 I = 2/5 m r² */
 #define PCORE_SPHERE_INV_FACTOR 2.5        /* 逆惯量 = 2.5 / (m r²) */
 #define PCORE_BOX_INERTIA_FACTOR 3.0       /* 盒 I = m(h²+h²)/3 */

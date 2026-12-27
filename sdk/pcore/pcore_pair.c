@@ -440,6 +440,121 @@ static bool detect_capsule_capsule(const PCoreBody *a, int idx_a, const PCoreBod
     add_pt(m, cp, pen);
     return true;
 }
+/* 线段 [pa,pb] 到轴对齐盒 [-h,+h] 的**精确**最近点（盒局部系）。
+   精确含义：返回的是全局最近距离最优点，不是采样近似。
+
+   做法：把 dist²(t) 看成 t∈[0,1] 的函数。每根轴上的"越界距离"分量是
+   c_i(t) = max(0, |s_i(t)| - h_i)，而 |s_i(t)| 是分段线性的（在 s_i=0 处折一次，
+   max(0,·) 又在 s_i=±h_i 处各折一次），所以 dist²(t) 是**分段凸二次**函数：
+   在每一段里 c_i(t) 都是一次函数，dist² 是标准二次型，极小点有闭式解。
+
+   实现就是"枚举全部折点 -> 逐段解二次 -> 取全局最小"。折点最多 3 轴 × 3 个 = 9 个，
+   段数因此有硬上界（≤ 7 段 + 端点），整个函数是 O(1)、零迭代的常数时间，
+   与"按 Voronoi 区域分类"给出的是同一个精确解，但不需要手写 26 个区域分支。
+
+   三种退化都在闭式里自然处理：
+   - 线段完全在盒内：dist²≡0，取 t=0（与改造前 best_seg 停在该点的语义一致）；
+   - 线段与盒面平行：对应轴的 c_i 是常数，不产生折点；
+   - 线段退化成点（d≈0）：只有一个候选 t=0。 */
+static double seg_box_closest_t(Vec3 pa, Vec3 d, Vec3 h)
+{
+    double cand[11];
+    int nc = 0;
+    cand[nc++] = 0.0;
+    cand[nc++] = 1.0;
+    const double *p[3] = {&pa.x, &pa.y, &pa.z};
+    const double *dd[3] = {&d.x, &d.y, &d.z};
+    const double *hh[3] = {&h.x, &h.y, &h.z};
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        double p0 = *p[axis], dv = *dd[axis], hv = *hh[axis];
+        if (fabs(dv) <= PCORE_GEOM_EPS)
+            continue; /* 该轴恒定，不产生折点 */
+        /* s_i(t) = p0 + t*dv 与 -hv / 0 / +hv 的交点（只收 (0,1) 内的） */
+        const double targets[3] = {-hv, 0.0, hv};
+        for (int k = 0; k < 3; ++k)
+        {
+            double t = (targets[k] - p0) / dv;
+            if (t > 0.0 && t < 1.0 && nc < 11)
+                cand[nc++] = t;
+        }
+    }
+
+    /* 内联求值：距离平方 = Σ max(0,|s_i|-h_i)² */
+    /* 折点是按轴顺序追加的，必须先排序；不排序就等于把 [0,1] 切成乱的区间，
+       会漏掉真正的最优段（曾经因此把"线段穿过盒子"判成不相交）。 */
+    for (int a = 1; a < nc; ++a)
+    {
+        double key = cand[a];
+        int b = a - 1;
+        while (b >= 0 && cand[b] > key)
+        {
+            cand[b + 1] = cand[b];
+            b--;
+        }
+        cand[b + 1] = key;
+    }
+
+    double best_t = 0.0;
+    double best_d2 = -1.0;
+    for (int seg = 0; seg + 1 < nc; ++seg)
+    {
+        double ta = cand[seg], tb = cand[seg + 1];
+        if (tb < ta)
+        {
+            double tmp = ta;
+            ta = tb;
+            tb = tmp;
+        }
+        if (tb - ta <= 0.0)
+            continue;
+        double mid = 0.5 * (ta + tb);
+        /* 在段内定出每根轴的线性形式 c_i(t) = a_i t + b_i（或恒 0） */
+        double A = 0.0, B = 0.0, C = 0.0;
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            double p0 = *p[axis], dv = *dd[axis], hv = *hh[axis];
+            double sm = p0 + mid * dv;
+            if (fabs(sm) <= hv)
+                continue; /* 段内该轴在盒内 -> 贡献恒 0 */
+            double sigma = (sm > 0.0) ? 1.0 : -1.0;
+            double a = sigma * dv;
+            double b = sigma * p0 - hv;
+            A += a * a;
+            B += 2.0 * a * b;
+            C += b * b;
+        }
+        double cand_t[3] = {ta, tb, ta};
+        int ntc = 2;
+        if (A > PCORE_GEOM_EPS)
+        {
+            double tstar = -B / (2.0 * A);
+            if (tstar > ta && tstar < tb)
+                cand_t[ntc++] = tstar;
+        }
+        for (int k = 0; k < ntc; ++k)
+        {
+            double t = cand_t[k];
+            Vec3 s = v3_add(pa, v3_scale(d, t));
+            double dx = fabs(s.x) - h.x, dy = fabs(s.y) - h.y, dz = fabs(s.z) - h.z;
+            double d2 = 0.0;
+            if (dx > 0.0)
+                d2 += dx * dx;
+            if (dy > 0.0)
+                d2 += dy * dy;
+            if (dz > 0.0)
+                d2 += dz * dz;
+            /* 严格更小才换：完全在盒内时所有候选都是 0，于是保留 t=0 */
+            if (best_d2 < 0.0 || d2 < best_d2)
+            {
+                best_d2 = d2;
+                best_t = t;
+            }
+        }
+    }
+    return best_t;
+}
+
 static bool detect_capsule_box(const PCoreBody *cap, int idx_cap, const PCoreBody *box, int idx_box, bool cap_is_a, PCorePairProp prop, PCoreManifold *m)
 {
     Vec3 axes[3];
@@ -450,32 +565,12 @@ static bool detect_capsule_box(const PCoreBody *cap, int idx_cap, const PCoreBod
     Vec3 pb = world_to_local(box, axes, pb_w);
     Vec3 h = box->half_extents;
     Vec3 seg_d = v3_sub(pb, pa);
-    Vec3 best_seg = pa;
-    Vec3 best_box = {clamp_d(pa.x, -h.x, h.x), clamp_d(pa.y, -h.y, h.y), clamp_d(pa.z, -h.z, h.z)};
-    double best_d2 = v3_len_sq(v3_sub(best_seg, best_box));
-    const int steps = 8;
-    for (int i = 1; i <= steps; ++i)
-    {
-        double t = (double)i / (double)steps;
-        Vec3 pt = v3_add(pa, v3_scale(seg_d, t));
-        Vec3 cl = {clamp_d(pt.x, -h.x, h.x), clamp_d(pt.y, -h.y, h.y), clamp_d(pt.z, -h.z, h.z)};
-        double d2 = v3_len_sq(v3_sub(pt, cl));
-        if (d2 < best_d2)
-        {
-            best_d2 = d2;
-            best_seg = pt;
-            best_box = cl;
-        }
-    }
-    for (int iter = 0; iter < 4; ++iter)
-    {
-        double len2 = v3_len_sq(seg_d);
-        if (len2 <= 1e-14)
-            break;
-        double t = clamp_d(v3_dot(v3_sub(best_box, pa), seg_d) / len2, 0.0, 1.0);
-        best_seg = v3_add(pa, v3_scale(seg_d, t));
-        best_box = (Vec3){clamp_d(best_seg.x, -h.x, h.x), clamp_d(best_seg.y, -h.y, h.y), clamp_d(best_seg.z, -h.z, h.z)};
-    }
+    /* 精确闭式：一次算出最近点参数（原来这里是 8 步均匀采样 + 4 轮交替投影，
+       采样步长 1/8 会整段跳过"细胶囊斜擦棱角"那种又薄又偏的交集）。 */
+    double t_best = seg_box_closest_t(pa, seg_d, h);
+    Vec3 best_seg = v3_add(pa, v3_scale(seg_d, t_best));
+    Vec3 best_box = (Vec3){clamp_d(best_seg.x, -h.x, h.x), clamp_d(best_seg.y, -h.y, h.y),
+                           clamp_d(best_seg.z, -h.z, h.z)};
     Vec3 diff = v3_sub(best_seg, best_box);
     double dist2 = v3_len_sq(diff);
     if (dist2 >= cap->radius * cap->radius)
@@ -485,11 +580,14 @@ static bool detect_capsule_box(const PCoreBody *cap, int idx_cap, const PCoreBod
     double pen;
     if (dist > 1e-12)
     {
+        /* 常规情形：法线沿"盒表面最近点 -> 线段最近点" */
         n_local = v3_scale(diff, 1.0 / dist);
         pen = cap->radius - dist;
     }
     else
     {
+        /* 线段已经穿进盒内：退回"最小推出面"。
+           此时 dist=0，没有方向可用，只能取三条轴里离面最近的那一面对外推。 */
         double dx = h.x - fabs(best_seg.x), dy = h.y - fabs(best_seg.y), dz = h.z - fabs(best_seg.z);
         if (dx <= dy && dx <= dz)
         {

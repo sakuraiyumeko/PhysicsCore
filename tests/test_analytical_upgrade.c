@@ -967,6 +967,178 @@ static void test_commit4_fixes(void)
     }
 }
 
+/* ============================================================================
+   提交 A 专项：胶囊-盒闭式最近点 + 二次风阻共线闭式解
+   ============================================================================ */
+
+/* 1D 二次风阻 ODE 的数值真值：dp/dt = F - β p|p|，dx/dt = p/m。
+   用 RK4 细步长独立积分，**不复用被测代码的任何公式**，所以能当真值用。 */
+static void quad_ode_reference(double m, double beta, double F, double p0, double dt, double *out_p, double *out_x)
+{
+    const int N = 20000;
+    const double h = dt / (double)N;
+    double p = p0, x = 0.0;
+    for (int i = 0; i < N; ++i)
+    {
+        double k1p = F - beta * p * fabs(p);
+        double k1x = p / m;
+        double p2 = p + 0.5 * h * k1p;
+        double k2p = F - beta * p2 * fabs(p2);
+        double k2x = p2 / m;
+        double p3 = p + 0.5 * h * k2p;
+        double k3p = F - beta * p3 * fabs(p3);
+        double k3x = p3 / m;
+        double p4 = p + h * k3p;
+        double k4p = F - beta * p4 * fabs(p4);
+        double k4x = p4 / m;
+        p += h / 6.0 * (k1p + 2.0 * k2p + 2.0 * k3p + k4p);
+        x += h / 6.0 * (k1x + 2.0 * k2x + 2.0 * k3x + k4x);
+    }
+    *out_p = p;
+    *out_x = x;
+}
+
+static void test_capsule_box_closed_form(void)
+{
+    char buf[256];
+    /* 细长胶囊斜擦盒角：8 步均匀采样（1/8 的步长）会整段跨过半径窗口，
+       闭式最近点精确命中。实测旧实现最近距离 0.0392 > 半径 0.008（漏检）。 */
+    {
+        PCoreWorld *w = mk_world(0.0, 0.0);
+        pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+        int box = pcore_sdk_add_box(w, v3(0, 0, 0), v3(0.05, 0.05, 0.05), 0.0, 0);
+        const double r = 0.008, hh = 0.5, s2 = 0.7071067811865476;
+        /* 轴向 u = (-sin45, cos45, 0)，与盒角 (0.05,0.05,0.05) 垂距 0.005（沿 +z 偏），
+           再沿 u 平移 0.07 —— 让最近点落在 t=0.43，躲开所有 1/8 采样格点。 */
+        double ux = -s2, uy = s2;
+        double cxx = 0.05 + 0.07 * ux, cyy = 0.05 + 0.07 * uy, czz = 0.05 + 0.005;
+        int cap = pcore_sdk_add_capsule(w, v3(cxx, cyy, czz), r, hh, 1.0, 0);
+        pcore_sdk_set_rotation(w, cap, (PCoreQuat){0.9238795325112867, 0.0, 0.0, 0.3826834323650898});
+        PCoreManifold m;
+        PCorePairProp prop = {0.2, 0.7};
+        int hit = pcore_pair_detect_bodies(&w->bodies[cap], cap, &w->bodies[box], box, prop, &m);
+        double pen = hit ? m.points[0].penetration : -1.0;
+        snprintf(buf, sizeof(buf), "细胶囊斜擦盒角：hit=%d pen=%.6f（理论 0.008-0.005=0.003）", hit, pen);
+        check("胶囊-盒：闭式最近点命中 8 步采样会漏掉的擦角构型", hit && fabs(pen - 0.003) < 1e-12, buf);
+        pcore_sdk_destroy_world(w);
+    }
+    /* 反向对照：正对盒面的常规接触，闭式与"几何上显然的答案"一致 */
+    {
+        PCoreWorld *w = mk_world(0.0, 0.0);
+        pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+        int box = pcore_sdk_add_box(w, v3(0, 0, 0), v3(0.5, 0.5, 0.5), 0.0, 0);
+        int cap = pcore_sdk_add_capsule(w, v3(0, 0.6, 0), 0.1, 0.3, 1.0, 0); /* 竖直胶囊压在盒顶 */
+        PCoreManifold m;
+        PCorePairProp prop = {0.2, 0.7};
+        int hit = pcore_pair_detect_bodies(&w->bodies[cap], cap, &w->bodies[box], box, prop, &m);
+        double pen = hit ? m.points[0].penetration : -1.0;
+        snprintf(buf, sizeof(buf), "竖直胶囊压盒顶：pen=%.6f（理论 0.1+0.3-0.6+0.5=0.3）", pen);
+        check("胶囊-盒：正对盒面的穿透深度精确", hit && fabs(pen - 0.3) < 1e-9, buf);
+        pcore_sdk_destroy_world(w);
+    }
+}
+
+static void test_quadratic_drag_closed_form(void)
+{
+    char buf[256];
+    const double rho = 1.2, S = 1.0, cd2 = 0.5; /* k2 = ρ·S·cd2 = 0.6 */
+
+    /* ---- 1. 纯减速（无外力）：大 dt=0.5 s，log1p 分支 ---- */
+    {
+        PCoreBody b;
+        memset(&b, 0, sizeof(b));
+        b.active = true;
+        b.mass = 2.0;
+        b.mom = (Vec3){10.0, 0.0, 0.0};
+        b.rot = (Quat){1.0, 0.0, 0.0, 0.0};
+        b.inv_inertia_b = (Vec3){0, 0, 0};
+        PCoreMaterial mat;
+        memset(&mat, 0, sizeof(mat));
+        mat.drag_cd2 = cd2;
+        PCoreBody before = b;
+        pcore_single_step(&b, &mat, 0.5, 0.0, rho, S, true);
+        double k2 = rho * S * cd2;
+        double beta = k2 / (b.mass * b.mass);
+        double p_ref, x_ref;
+        quad_ode_reference(b.mass, beta, 0.0, 10.0, 0.5, &p_ref, &x_ref);
+        double dx = b.pos.x - before.pos.x;
+        snprintf(buf, sizeof(buf), "dt=0.5 纯二次减速：p=%.12f（RK4 %.12f）Δx=%.12f（RK4 %.12f）", b.mom.x, p_ref, dx, x_ref);
+        check("二次风阻：大步长纯减速与 ODE 数值真值一致（log1p 分支）",
+              fabs(b.mom.x - p_ref) < 1e-9 && fabs(dx - x_ref) < 1e-9, buf);
+    }
+
+    /* ---- 2. 顺风加速趋向终端速度（tanh / ln cosh 分支，含溢出保护） ---- */
+    {
+        PCoreBody b;
+        memset(&b, 0, sizeof(b));
+        b.active = true;
+        b.mass = 1.0;
+        b.mom = (Vec3){0.0, 0.0, 0.0};
+        b.rot = (Quat){1.0, 0.0, 0.0, 0.0};
+        b.force = (Vec3){10.0, 0.0, 0.0};
+        PCoreMaterial mat;
+        memset(&mat, 0, sizeof(mat));
+        mat.drag_cd2 = cd2;
+        /* dt 故意给大（τ = rate·dt ≈ 112），是为了逼 ln cosh 走上溢保护分支 */
+        PCoreBody before = b;
+        pcore_single_step(&b, &mat, 50.0, 0.0, rho, S, true);
+        double k2 = rho * S * cd2;
+        double p_term = b.mass * sqrt(10.0 / k2);
+        double dx = b.pos.x - before.pos.x;
+        int finite = isfinite(b.mom.x) && isfinite(dx);
+        double p_ref, x_ref;
+        quad_ode_reference(b.mass, k2 / (b.mass * b.mass), 10.0, 0.0, 50.0, &p_ref, &x_ref);
+        snprintf(buf, sizeof(buf), "dt=50 顺风加速：p=%.9f（ξt=%.9f，RK4 %.9f）Δx=%.6f（RK4 %.6f）", b.mom.x, p_term, p_ref, dx,
+                 x_ref);
+        check("二次风阻：大 τ 顺风加速不溢出且命中终端速度（tanh/lncosh 分支）",
+              finite && fabs(b.mom.x - p_term) < 1e-6 && fabs(b.mom.x - p_ref) < 1e-6 &&
+                  fabs(dx - x_ref) / x_ref < 1e-6,
+              buf);
+    }
+
+    /* ---- 3. 逆风上抛跨过速度归零点（两段解析） ---- */
+    {
+        PCoreBody b;
+        memset(&b, 0, sizeof(b));
+        b.active = true;
+        b.mass = 1.0;
+        b.mom = (Vec3){5.0, 0.0, 0.0};
+        b.rot = (Quat){1.0, 0.0, 0.0, 0.0};
+        b.force = (Vec3){-10.0, 0.0, 0.0}; /* 与初动量反向 */
+        PCoreMaterial mat;
+        memset(&mat, 0, sizeof(mat));
+        mat.drag_cd2 = cd2;
+        PCoreBody before = b;
+        pcore_single_step(&b, &mat, 1.0, 0.0, rho, S, true); /* dt 远大于归零时刻 0.376 s */
+        double k2 = rho * S * cd2;
+        double p_ref, x_ref;
+        quad_ode_reference(b.mass, k2 / (b.mass * b.mass), -10.0, 5.0, 1.0, &p_ref, &x_ref);
+        double dx = b.pos.x - before.pos.x;
+        snprintf(buf, sizeof(buf), "跨零点：p=%.12f（RK4 %.12f）Δx=%.12f（RK4 %.12f）", b.mom.x, p_ref, dx, x_ref);
+        check("二次风阻：逆风跨速度归零点的两段解析与 ODE 真值一致",
+              b.mom.x < 0.0 && fabs(b.mom.x - p_ref) < 1e-8 && fabs(dx - x_ref) < 1e-8, buf);
+    }
+
+    /* ---- 4. 非共线必须优雅退化（不能硬套 1D 公式） ---- */
+    {
+        PCoreBody b;
+        memset(&b, 0, sizeof(b));
+        b.active = true;
+        b.mass = 1.0;
+        b.mom = (Vec3){5.0, 0.0, 0.0};
+        b.rot = (Quat){1.0, 0.0, 0.0, 0.0};
+        b.force = (Vec3){0.0, 0.0, -10.0}; /* 与动量垂直 */
+        PCoreMaterial mat;
+        memset(&mat, 0, sizeof(mat));
+        mat.drag_cd2 = cd2;
+        pcore_single_step(&b, &mat, 0.5, 0.0, rho, S, true);
+        snprintf(buf, sizeof(buf), "非共线一步后 (%.4f, %.4f, %.4f)，全部有限=%d", b.mom.x, b.mom.y, b.mom.z,
+                 isfinite(b.mom.x) && isfinite(b.mom.z));
+        check("二次风阻：三维非共线退化回指数解且数值有限",
+              isfinite(b.mom.x) && isfinite(b.mom.z) && b.mom.x > 0.0 && b.mom.z < 0.0, buf);
+    }
+}
+
 /* ============================ 4. 回归 ============================ */
 
 static void regress_free_fall(void)
@@ -2143,6 +2315,9 @@ int main(void)
     test_state_lifecycle();
     printf("\n======== 8. 提交 4 专项（关节/复合体/限位）========\n");
     test_commit4_fixes();
+    printf("\n======== 9. 提交 A 专项（闭式解析快路径）========\n");
+    test_capsule_box_closed_form();
+    test_quadratic_drag_closed_form();
     section_leak_check("[泄漏] 状态变更段落", base_blocks, base_bytes);
 
     /* ---- 5. 显式走一遍 clear_shapes 的账 ----

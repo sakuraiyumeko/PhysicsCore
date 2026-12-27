@@ -37,6 +37,132 @@ static inline Vec3 ang_vel_from_L(const PCoreBody *b, const Vec3 axes[AX_DIM], V
 /* f(y) = y - 1 + e^(-y)。它就是 "dt - tau*(1-e)" 去掉 tau 因子后的部分。
    直接算 dt - k_impulse 会在 dt/tau 很小时把两个 dt 量级的数相减，只剩两三位有效数字；
    小 y 走泰勒展开（y²/2 - y³/6 + y⁴/24 - y⁵/120）就能保住全精度。 */
+/* ---------- 二次风阻的共线闭式解 ----------
+   模型（与引擎 k_eff 的瞬时形式同源）：dp/dt = F - (k2/m²) p |p|，
+   k2 = ρ·S_proj·cd2。上式只在"F 与 p 共线"（或 p≡0）时能解析积分，
+   一旦三维不共线就退回瞬时 k_eff 的指数解（见调用点）。
+
+   三条分支都用无大数相消/无溢出的写法：
+   - 纯减速（F=0）：p1 = p0/(1+αΔt)，Δx = (m/k2)ln(1+αΔt)·p̂0，
+     用 log1p 而不是 log(1+x)，Δt 很小时也保精度；
+   - 顺风加速：p = p_t·tanh(...)，Δx 里要 ln(cosh τ)。**不能直接算 cosh(τ)**，
+     τ 一大就 Inf；用等价式 |τ| + log1p(exp(-2|τ|)) - ln2，τ 取多大都不溢出；
+   - 逆风减速：p = p_t·tan(θ0 - β p_t t)，Δx 用 ln(cosθ)。
+     若 Δt 跨过速度归零点 t_apex，先精确推进到 p=0，再用剩下的时间走顺风分支——
+     跨零点后阻力方向翻转，单段 arctan 公式会给出完全错误的终态。 */
+static double ln_cosh(double x)
+{
+    double a = fabs(x);
+    /* M_LN2 不在 -std=c11 的 math.h 里（那是 POSIX 扩展），直接写常量 */
+    return a + log1p(exp(-2.0 * a)) - 0.6931471805599453;
+}
+
+typedef struct
+{
+    Vec3 mom; /* 步末动量 */
+    Vec3 dpos;
+} SingleQuadResult;
+
+/* 返回 false 表示"本步不适用共线闭式"（非共线 / 混合阻力），调用方退回指数解。 */
+static bool quad_drag_collinear_step(const PCoreBody *b, Vec3 f_total, double dt, double rho_s_cd2,
+                                     SingleQuadResult *out)
+{
+    const double m = b->mass;
+    const double k2 = rho_s_cd2;
+    if (!(k2 > 0.0) || !(dt > 0.0) || !(m > 0.0))
+        return false;
+    const double beta = k2 / (m * m); /* β = k2/m²，单位 1/(kg·m) */
+    const Vec3 p0v = b->mom;
+    const double p0 = v3_len(p0v);
+    const double f_mag = v3_len(f_total);
+
+    /* 参考方向：有动量就用动量方向，否则用外力方向；两者都没有 → 没有运动，无需求解 */
+    Vec3 dir;
+    if (p0 > PCORE_MIN_DRAG_COEFF)
+        dir = v3_scale(p0v, 1.0 / p0);
+    else if (f_mag > PCORE_EPSILON)
+        dir = v3_scale(f_total, 1.0 / f_mag);
+    else
+    {
+        out->mom = p0v;
+        out->dpos = v3_scale(p0v, dt / m);
+        return true;
+    }
+    /* 共线性判定：外力必须与参考方向平行（p0≈0 时天然满足） */
+    double f_along = v3_dot(f_total, dir);
+    if (p0 > PCORE_MIN_DRAG_EPS)
+    {
+        Vec3 f_perp = v3_sub(f_total, v3_scale(dir, f_along));
+        if (v3_len(f_perp) > PCORE_MIN_DRAG_EPS * (1.0 + f_mag))
+            return false; /* 非共线：退回指数解 */
+    }
+
+    if (p0 <= PCORE_MIN_DRAG_EPS && f_mag <= PCORE_EPSILON)
+    {
+        out->mom = (Vec3){0, 0, 0};
+        out->dpos = (Vec3){0, 0, 0};
+        return true;
+    }
+
+    if (f_mag <= PCORE_EPSILON)
+    {
+        /* ---- 纯减速（无外力）：p0/(1+αΔt) ---- */
+        double alpha = beta * p0;
+        double denom = 1.0 + alpha * dt;
+        double p1 = p0 / denom;
+        double dx = (m / k2) * log1p(alpha * dt);
+        out->mom = v3_scale(dir, p1);
+        out->dpos = v3_scale(dir, dx);
+        return true;
+    }
+
+    /* 有外力：终端动量 p_t = m·sqrt(|F|/k2)，顺风/逆风看 f_along 的符号 */
+    double p_term = m * sqrt(f_mag / k2);
+    double rate = beta * p_term; /* 1/s */
+    if (!(p_term > 0.0) || !(rate > 0.0))
+        return false;
+    double u0 = p0 / p_term;
+
+    if (f_along >= 0.0)
+    {
+        /* ---- 顺风：p = p_t·tanh(atanh(u0) + rate·t) ---- */
+        if (u0 >= 1.0)
+            u0 = 1.0 - 1e-12; /* 已经超过终端速度：夹一下，避免 atanh 发散 */
+        double a0 = atanh(u0);
+        double a1 = a0 + rate * dt;
+        double p1 = p_term * tanh(a1);
+        double dx = (m / k2) * (ln_cosh(a1) - ln_cosh(a0));
+        out->mom = v3_scale(dir, p1);
+        out->dpos = v3_scale(dir, dx);
+        return true;
+    }
+
+    /* ---- 逆风：先看这一步会不会跨过速度归零点 ---- */
+    double theta0 = atan(u0);          /* atan(p0/p_t) */
+    double t_apex = theta0 / rate;     /* 抵达 p=0 的时刻 */
+    if (dt <= t_apex)
+    {
+        double theta1 = theta0 - rate * dt;
+        double p1 = p_term * tan(theta1);
+        /* ∫ tan(θ0 - Bs) ds = (1/B)[ln cos θ1 - ln cos θ0]，再乘 p_t/m = m/k2。
+           注意顺序：θ1 < θ0 且 cos θ1 > cos θ0，所以位移为正（还在朝 +dir 走）。 */
+        double dx = (m / k2) * (log(cos(theta1)) - log(cos(theta0)));
+        out->mom = v3_scale(dir, p1);
+        out->dpos = v3_scale(dir, dx);
+        return true;
+    }
+    /* 跨零点：第一段走到 p=0，第二段顺着外力反向加速 */
+    double dx1 = (m / k2) * (-log(cos(theta0))); /* ln cos θ1 = ln cos 0 = 0 */
+    double rest = dt - t_apex;
+    double a1 = rate * rest; /* 第二段起点 p=0 -> atanh(0)=0 */
+    double p2 = p_term * tanh(a1);
+    double dx2 = (m / k2) * ln_cosh(a1); /* ln cosh(0)=0 */
+    /* 第一段运动沿 +dir（减速），第二段沿 -dir（反向加速） */
+    out->mom = v3_scale(dir, -p2);
+    out->dpos = v3_add(v3_scale(dir, dx1), v3_scale(dir, -dx2));
+    return true;
+}
+
 void pcore_single_step(PCoreBody *b, const PCoreMaterial *mat, double dt, double g, double density, double s_proj,
                        bool advance_position)
 {
@@ -56,6 +182,33 @@ void pcore_single_step(PCoreBody *b, const PCoreMaterial *mat, double dt, double
     bool no_drag = (k_eff < 1e-8);
     if (no_drag)
         k_eff = 1e-8;
+    /* 3a. 先试**二次风阻的共线闭式解**（cd1 可忽略 + F 与 p 共线时精确）。
+       这条分支只在 k2>0 时启用，所以真空场景（medium_density=0）逐位不受影响；
+       非共线或混合阻力会在函数内部返回 false，自动落回下面的指数解。 */
+    if (density > 0.0 && s_proj > 0.0 && mat->drag_cd2 > 0.0)
+    {
+        double k1 = density * s_proj * mat->drag_cd1;
+        double k2 = density * s_proj * mat->drag_cd2;
+        /* "cd1 可忽略"必须按**速度尺度**判，不能按当前 k_eff 判：
+           速度为 0 时 k_eff 恒为 0（no_drag），那会把"从静止顺风起步"错判成无阻力。
+           速度尺度取 max(当前速度, 终端速度, 1 m/s)，起手静止时也不会退化。 */
+        double v_now = v3_len(b->mom) / b->mass;
+        double f_mag0 = v3_len(f_total);
+        double v_term0 = (f_mag0 > PCORE_EPSILON) ? sqrt(f_mag0 / k2) : 0.0;
+        double v_scale = fmax(1.0, fmax(v_now, v_term0));
+        if (k1 <= PCORE_QUAD_DRAG_LINEAR_REL * k2 * v_scale)
+        {
+            SingleQuadResult qr;
+            if (quad_drag_collinear_step(b, f_total, dt, k2, &qr))
+            {
+                if (advance_position)
+                    b->pos = v3_add(b->pos, qr.dpos);
+                b->mom = qr.mom;
+                goto after_translation;
+            }
+        }
+    }
+
     // 3. 闭式指数解析步进，三轴统一
     //      dp/dt = F_total - p/tau,        tau = m / k_eff
     //      p(t)  = p_inf + (p0 - p_inf) e^(-t/tau),          p_inf = F_total * tau
@@ -89,6 +242,8 @@ void pcore_single_step(PCoreBody *b, const PCoreMaterial *mat, double dt, double
         b->pos = v3_add(b->pos, dpos);
     }
     b->mom = v3_add(v3_scale(b->mom, decay), v3_scale(f_total, k_impulse));
+    /* 标签后面必须先有一条语句，C11 不允许"标签紧跟声明"（-Wpedantic 会报） */
+after_translation:;
     // 4. 恒定力矩 + 旋转阻尼的闭式解，姿态用指数映射一次性左乘
     //    dL/dt = tau - gamma*L,  gamma = rot_drag * rho / m
     //    L1  = L0 e^(-y) + tau * (1 - e^(-y)) / gamma
