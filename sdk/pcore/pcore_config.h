@@ -111,11 +111,30 @@
 #define PCORE_EPA_TOLERANCE_REL 1e-6     /* EPA 相对容差 = 系数 * 特征尺度 (无量纲) */
 #define PCORE_EPA_PEN_FLOOR_REL 0.01     /* 退化穿透下限 = 系数 * 特征尺度 (无量纲) */
 #define PCORE_EPA_PEN_FLOOR_MAX 1e-3     /* 退化穿透下限封顶 m */
-#define PCORE_EPA_FALLBACK_PEN 1e-3      /* EPA 失败时的保守穿透量 m */
+/* EPA 内部的两个去重阈值原来写死成长度平方的绝对值（1e-6 / 1e-8），
+   等价于"1 mm / 0.1 mm 以内算同一点"——这对毫米级几何体是灾难（会把整个单形判成重复点），
+   对 10 m 大物体又偏紧。改成按特征尺度缩放，单位：无量纲（乘 char_scale 后才是 m）。 */
+#define PCORE_EPA_DUP_REL 1e-3  /* 单形重复顶点距离 = 系数 * 特征尺度 */
+#define PCORE_EPA_EDGE_REL 1e-4 /* 松散边配对距离 = 系数 * 特征尺度 */
+/* 退化回退法线的候选轴预算：世界六轴 + 质心连线 + 两侧的凸包面法线 */
+#define PCORE_EPA_FALLBACK_MAX_AXES 64
 #define PCORE_CHAR_SCALE_MIN 1e-6        /* 特征尺度下限 m */
 #define PCORE_HULL_RAY_MARCH_STEPS 32
 #define PCORE_HULL_RAY_BISECT_STEPS 20
 #define PCORE_HULL_RAY_FD_REL 1e-3 /* 横向差分步长 = 系数 * AABB 对角线 (无量纲) */
+/* 薄片凸包的 AABB 弦长可以远大于板厚（一片 2 m × 2 m × 2 mm 的板转 45°，
+   竖直射线的 AABB 弦长 1.42 m，壳层却只有 2.8 mm）。固定 32 步会把壳层整段跳过去，
+   所以采样步数按"弦长 / 局部最小半尺寸（板厚）"自适应：至少 STEPS 步，最多 MAX 步。 */
+#ifndef PCORE_HULL_RAY_MARCH_FEATURE_FRAC
+#define PCORE_HULL_RAY_MARCH_FEATURE_FRAC 0.5  /* 采样间距上限 = 系数 * 局部最小半尺寸 (无量纲) */
+#define PCORE_HULL_RAY_MARCH_STEPS_MAX 1024   /* 自适应采样步数上限（防病态输入爆时间） */
+#endif /* PCORE_HULL_RAY_MARCH_FEATURE_FRAC */
+/* 二分终止：固定 20 次迭代时精度天花板 = 弦长/2^20（2 m 弦长只到 2 µm），
+   达不到"解析分支对齐到 1e-9"的验收要求，所以改成"迭代上限 + 长度容差提前退出"。 */
+#ifndef PCORE_HULL_RAY_BISECT_TOL
+#define PCORE_HULL_RAY_BISECT_TOL 1e-10 /* 二分区间终止宽度 m */
+#define PCORE_HULL_RAY_BISECT_STEPS_MAX 128
+#endif /* PCORE_HULL_RAY_BISECT_TOL */
 #define PCORE_QUAT_TINY_SQ 1e-16 /* 旋转矢量转四元数的泰勒分支阈值 rad^2 */
 #define PCORE_QUAT_TAYLOR_Y2 8.0 /* cos 展开系数：1 - θ²/8 */
 #define PCORE_QUAT_TAYLOR_S2 48.0 /* sin/θ 展开系数：1/2 - θ²/48 */

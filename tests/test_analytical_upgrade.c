@@ -10,6 +10,9 @@
    全绿时退出码 0。
    ============================================================================ */
 #include "pcore_api.h"
+#include "pcore_convex.h" /* 射线分支对拍 / EPA 退化回退直测 */
+#include "pcore_math.h"   /* v3_add/v3_len 等向量助手（内部 API 用 Vec3） */
+#include "pcore_single.h"  /* pcore_single_quat_axes 用在回退法线直测里 */
 #include "pcore_world.h" /* 只为拿 pcore_world_clear_shapes 做收尾账本核对 */
 #include "pcore_shape.h" /* 策略表完整性测试 */
 #include <math.h>
@@ -579,6 +582,204 @@ static void test_raycast_dir_normalisation(void)
     check("凸包射线：非单位 dir 仍返回世界距离", h1 && h2 && fabs(a.distance - 9.0) < 1e-12 &&
                                                      fabs(b.distance - 9.0) < 1e-12,
           buf);
+    pcore_sdk_destroy_world(w);
+}
+
+/* 解析分支（Cyrus-Beck）vs 采样分支（GJK 步进）：同一根射线必须给出同一个世界距离。
+
+   老 bug：解析分支把已经归一化过的 t 又除了一次 dir_len，非单位 dir 时返回的距离会缩小
+   dir_len 倍。SDK 层（pcore_world_raycast）总是先归一化再往下传，所以这个 bug 在公开 API
+   上是隐身的——存量的射线用例全绿正是因为它根本走不到非单位 dir。
+   所以这里直接打内部函数，并且用同一份几何资产的两种分支实体（把平面表摘掉就是采样分支）。 */
+static void test_raycast_branch_parity(void)
+{
+    char buf[320];
+    PCoreWorld *w = mk_world(0.0, 0.0);
+    pcore_sdk_register_material(w, 0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    PCoreVec3 cube[8] = {{-1, -1, -1}, {1, -1, -1}, {1, 1, -1}, {-1, 1, -1},
+                         {-1, -1, 1},  {1, -1, 1},  {1, 1, 1},  {-1, 1, 1}};
+    int cs = pcore_sdk_create_convex_shape(w, cube, 8);
+    int bid = pcore_sdk_add_body_with_shape(w, cs, v3(0, 0, 0), 0.0, 0);
+    if (cs < 0 || bid < 0)
+    {
+        check("射线分支对拍：形状创建", 0, "create/add 失败");
+        pcore_sdk_destroy_world(w);
+        return;
+    }
+
+    PCoreBody parse = w->bodies[bid];
+    PCoreShapeAsset naked = *parse.shape_asset; /* 同一份顶点/AABB，只把平面表摘掉 */
+    naked.convex_planes = NULL;
+    naked.convex_plane_count = 0;
+    PCoreBody march = parse;
+    march.shape_asset = &naked;
+
+    snprintf(buf, sizeof(buf), "平面表 %d 个（解析分支），摘除后走采样分支",
+             parse.shape_asset->convex_plane_count);
+    check("射线分支对拍：前置条件成立", parse.shape_asset->convex_plane_count > 0, buf);
+
+    struct
+    {
+        Vec3 origin, dir; /* 内部 API 用 Vec3（与公开的 PCoreVec3 字段相同但类型不同） */
+        double expect;    /* 解析解：立方体半棱 1 -> 入射处 |坐标| 恰为 1 */
+        int hit_expected;
+    } rays[4] = {
+        {{0.2, 10.0, 0.3}, {0.0, -3.0, 0.0}, 9.0, 1},   /* 竖直，dir 长 3 */
+        {{-5.0, 0.25, 0.13}, {2.5, 0.0, 0.0}, 4.0, 1},  /* 水平，dir 长 2.5 */
+        {{0.3, 3.0, 0.2}, {0.7, -2.1, 0.4}, -1.0, 1},   /* 斜射，dir 非单位非轴向 */
+        {{3.0, 3.0, 3.0}, {1.0, 1.0, 1.0}, -1.0, 0},    /* 打空 */
+    };
+
+    int all_parity = 1;
+    int all_expect = 1;
+    double worst_parity = 0.0;
+    double t_p0 = 0.0, t_m0 = 0.0;
+    for (int r = 0; r < 4; ++r)
+    {
+        double tp = -1.0, tm = -1.0;
+        Vec3 np = {0, 0, 0}, nm = {0, 0, 0};
+        int hp = pcore_convex_raycast(&parse, rays[r].origin, rays[r].dir, 30.0, &tp, &np);
+        int hm = pcore_convex_raycast(&march, rays[r].origin, rays[r].dir, 30.0, &tm, &nm);
+        if (hp != rays[r].hit_expected || hm != rays[r].hit_expected)
+            all_expect = 0;
+        if (hp != hm)
+            all_parity = 0;
+        if (hp && hm)
+        {
+            double d = fabs(tp - tm);
+            if (d > worst_parity)
+                worst_parity = d;
+            /* 命中点必须真的落在立方体表面上：|坐标| 的最大分量 == 1 */
+            double L = v3_len(rays[r].dir);
+            Vec3 dirn = v3_scale(rays[r].dir, 1.0 / L);
+            Vec3 p = v3_add(rays[r].origin, v3_scale(dirn, tp));
+            double m = fmax(fabs(p.x), fmax(fabs(p.y), fabs(p.z)));
+            if (r < 3 && fabs(m - 1.0) > 1e-9)
+                all_expect = 0;
+            if (r < 3 && rays[r].expect > 0.0 && fabs(tp - rays[r].expect) > 1e-12)
+                all_expect = 0;
+            if (r < 3 && rays[r].expect > 0.0 && fabs(tm - rays[r].expect) > 1e-9)
+                all_expect = 0;
+        }
+        if (r == 0)
+        {
+            t_p0 = tp;
+            t_m0 = tm;
+        }
+    }
+    snprintf(buf, sizeof(buf), "竖直射线（dir 长 3）：解析 t=%.15f，采样 t=%.15f，理论 9", t_p0, t_m0);
+    check("凸包解析分支：非单位 dir 返回世界距离（旧代码返回 t/dir_len）",
+          fabs(t_p0 - 9.0) < 1e-12 && fabs(t_m0 - 9.0) < 1e-9, buf);
+    snprintf(buf, sizeof(buf), "四条射线（含非单位/斜射/打空）最大偏差 %.3e", worst_parity);
+    check("解析分支 vs 采样分支：同一射线距离一致（<1e-9）", all_parity && all_expect && worst_parity < 1e-9,
+          buf);
+    pcore_sdk_destroy_world(w);
+
+    /* ---- 薄板凸包：绕 z 转 45°，竖直射线的 AABB 弦长 1.42 m，壳层只有 2.83 mm ----
+       固定 32 步时采样间距 44 mm，比壳层厚 15 倍 -> 整段跳过、直接判"没打中"。
+       这是"薄片凸包步数自适应"唯一能区分新旧行为的形态：弦长长的不是板子本身的厚度方向。 */
+    w = mk_world(0.0, 0.0);
+    pcore_sdk_register_material(w, 0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    PCoreVec3 plate[8] = {{-1.0, -0.001, -1.0}, {1.0, -0.001, -1.0}, {1.0, -0.001, 1.0}, {-1.0, -0.001, 1.0},
+                          {-1.0, 0.001, -1.0},  {1.0, 0.001, -1.0},  {1.0, 0.001, 1.0},  {-1.0, 0.001, 1.0}};
+    int ps = pcore_sdk_create_convex_shape(w, plate, 8);
+    int pbid = pcore_sdk_add_body_with_shape(w, ps, v3(0, 0, 0), 0.0, 0);
+    /* 45° 绕 z：板面法线 (0,1,0) 在局部，转到世界变成 (-sin45, cos45, 0)。
+       注意四元数是半角：w=cos(22.5°)=0.9239，z=sin(22.5°)=0.3827；
+       写 c45 到 w/z 上是 90°，板子会变成竖直的，直线穿板面就不再是"薄壳"了。 */
+    pcore_sdk_set_rotation(w, pbid, (PCoreQuat){0.9238795325112867, 0.0, 0.0, 0.3826834323650898});
+    PCoreBody pp = w->bodies[pbid];
+    PCoreShapeAsset pnaked = *pp.shape_asset;
+    pnaked.convex_planes = NULL;
+    pnaked.convex_plane_count = 0;
+    PCoreBody pm = pp;
+    pm.shape_asset = &pnaked;
+
+    const double c45r = 0.7071067811865476;
+    /* 射线故意横向偏 0.3 m：板子居中时，偶数步采样恰好有一根落在弦中点上，也就是板面中心，
+       固定 32 步会因为"碰巧命中"而看不出差别；偏开之后采样相位与板中心错开，才真的会整段跳过。
+       板面法线 (0,1,0) 转到世界是 (-s, c, 0)，所以这根射线在 y = x0 + 0.001414 处入板。 */
+    Vec3 oV = {0.3, -5.0, 0.0}, dV = {0.0, 1.0, 0.0};
+    double tVp = -1.0, tVm = -1.0;
+    Vec3 nVp = {0, 0, 0}, nVm = {0, 0, 0}; /* out_n 不能给 NULL：函数会无条件写入 */
+    int hVp = pcore_convex_raycast(&pp, oV, dV, 40.0, &tVp, &nVp);
+    int hVm = pcore_convex_raycast(&pm, oV, dV, 40.0, &tVm, &nVm);
+    /* 解析：局部 y 坐标 = -s*x + c*y；自下方进入，入板处 local_y = -0.001
+       -> y = x0 - 0.001*sqrt(2)；起点 y = -5 -> t = 5 + x0 - 0.001*sqrt(2) */
+    double tV_expect = 5.0 + 0.3 - 0.001 * sqrt(2.0);
+    snprintf(buf, sizeof(buf), "45° 薄板竖直射线：解析 t=%.12f / 采样 t=%.12f（理论 %.12f）", tVp, tVm, tV_expect);
+    check("薄板凸包：采样分支不再跳过壳层且与解析一致",
+          hVp && hVm && fabs(tVp - tVm) < 1e-9 && fabs(tVp - tV_expect) < 1e-9, buf);
+
+    /* 二次核对：沿板面方向走、但整体沿板面法线挪 3 mm —— 板半厚只有 1 mm，
+       这条射线穿过 AABB 却不碰实体，两边都必须判不中（防"永远命中"）。 */
+    Vec3 slab_n = {-c45r, c45r, 0.0};  /* 旋转后的板面法线 */
+    Vec3 slab_u = {c45r, c45r, 0.0};   /* 板面内方向 */
+    Vec3 oMiss = v3_add(v3_scale(slab_n, 0.003), v3_scale(slab_u, -3.0));
+    double tm1 = -1.0, tm2 = -1.0;
+    Vec3 nm1 = {0, 0, 0}, nm2 = {0, 0, 0};
+    int hm1 = pcore_convex_raycast(&pp, oMiss, slab_u, 40.0, &tm1, &nm1);
+    int hm2 = pcore_convex_raycast(&pm, oMiss, slab_u, 40.0, &tm2, &nm2);
+    snprintf(buf, sizeof(buf), "法向外挪 3 mm：解析 hit=%d，采样 hit=%d（板半厚 1 mm，应双双判否）", hm1, hm2);
+    check("薄板凸包：脱靶射线两边一致判否（反向验证）", hm1 == 0 && hm2 == 0, buf);
+    pcore_sdk_destroy_world(w);
+}
+
+/* 毫米级微小凸包：EPA 的两个去重阈值原来是长度平方的绝对值（1e-6 / 1e-8），
+   等价于"1 mm 以内算同一点"，对 2 mm 的凸包会把整个单形判重 -> EPA 直接失败 -> 穿透量退化成
+   特征尺度的 1%（比真实值小 25 倍），物体就会一步穿进去。 */
+static void test_micro_hull_epa(void)
+{
+    char buf[320];
+    PCoreWorld *w = mk_world(0.0, 0.0);
+    pcore_sdk_register_material(w, 0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    const double h = 0.001; /* 半棱 1 mm：整体 2 mm */
+    PCoreVec3 cube[8] = {{-h, -h, -h}, {h, -h, -h}, {h, h, -h}, {-h, h, -h},
+                         {-h, -h, h},  {h, -h, h},  {h, h, h},  {-h, h, h}};
+    int s = pcore_sdk_create_convex_shape(w, cube, 8);
+    int a_id = pcore_sdk_add_body_with_shape(w, s, v3(0, 0, 0), 0.0, 0);
+    int b_id = pcore_sdk_add_body_with_shape(w, s, v3(0.0015, 0, 0), 0.0, 0);
+    PCoreManifold m;
+    PCorePairProp prop = {0.0, 0.0};
+    int hit = pcore_convex_detect_bodies(&w->bodies[a_id], a_id, &w->bodies[b_id], b_id, prop, &m);
+    double pen = hit ? m.points[0].penetration : -1.0;
+    double nx = hit ? m.normal.x : 0.0;
+    snprintf(buf, sizeof(buf), "2 mm 凸包对叠 1.5 mm：穿透 %.6f mm（理论 0.5000 mm），法线 x=%.4f", pen * 1000.0, nx);
+    check("毫米级微小凸包：EPA 仍给出正确穿透量（不退化到特征尺度下限）",
+          hit && fabs(pen - 0.0005) < 1e-5 && nx > 0.999, buf);
+    pcore_sdk_destroy_world(w);
+}
+
+/* 扁平凸包退化接触的回退法线：两片薄板几乎重合时，质心连线躺在板面内（0.55, 0.83, 0），
+   用它当法线会把物体沿板面方向推开（"扁平凸包弹飞"）。回退必须取 MTV 候选轴里重叠最浅的
+   那根，也就是板面法线 ±y。这条路径只能直测：造一个"EPA 必失败"的退化场景不可控。 */
+static void test_flat_hull_fallback_normal(void)
+{
+    char buf[320];
+    PCoreWorld *w = mk_world(0.0, 0.0);
+    pcore_sdk_register_material(w, 0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    /* 两片 1 m × 1 m × 2 mm 的薄板，几乎完全重合，b 相对 a 偏 (0.2 mm, 0.3 mm) */
+    const double t = 0.001, sxy = 0.5;
+    PCoreVec3 plate[8] = {{-sxy, -t, -sxy}, {sxy, -t, -sxy}, {sxy, -t, sxy}, {-sxy, -t, sxy},
+                          {-sxy, t, -sxy},  {sxy, t, -sxy},  {sxy, t, sxy},  {-sxy, t, sxy}};
+    int s = pcore_sdk_create_convex_shape(w, plate, 8);
+    int a_id = pcore_sdk_add_body_with_shape(w, s, v3(0, 0, 0), 0.0, 0);
+    int b_id = pcore_sdk_add_body_with_shape(w, s, v3(0.0002, 0.0003, 0.0), 0.0, 0);
+    Vec3 ax_a[3], ax_b[3];
+    pcore_single_quat_axes(w->bodies[a_id].rot, ax_a);
+    pcore_single_quat_axes(w->bodies[b_id].rot, ax_b);
+    Vec3 n = {0, 0, 0};
+    double pen = 0.0;
+    Vec3 pt = {0, 0, 0};
+    pcore_convex_fallback_contact(&w->bodies[a_id], ax_a, &w->bodies[b_id], ax_b, &n, &pen, &pt);
+    double centroid_ny = 0.0003 / sqrt(0.0002 * 0.0002 + 0.0003 * 0.0003);
+    snprintf(buf, sizeof(buf), "回退法线 y=%.4f（质心连线 y≈%.4f），穿透 %.6f mm", n.y, centroid_ny,
+             pen * 1000.0);
+    check("扁平凸包退化回退：法线取板面法线而不是质心连线", fabs(n.y) > 0.999 && pen > 0.0 && pen < 0.01, buf);
+
+    /* 反向验证：真·质心连线确实几乎躺在板面内，否则这个用例证明不了什么 */
+    snprintf(buf, sizeof(buf), "质心连线 |ny|=%.4f < 0.9：旧回退会得到错误法线", fabs(centroid_ny));
+    check("扁平回退用例的前置条件成立（质心连线不可用）", fabs(centroid_ny) < 0.9, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -1625,6 +1826,9 @@ int main(void)
     test_rotation_edge_cases();
     test_raycast_edge_cases();
     test_raycast_dir_normalisation();
+    test_raycast_branch_parity();
+    test_micro_hull_epa();
+    test_flat_hull_fallback_normal();
     section_leak_check("[泄漏] 边界段落", base_blocks, base_bytes);
 
     printf("\n======== 4. 回归 ========\n");

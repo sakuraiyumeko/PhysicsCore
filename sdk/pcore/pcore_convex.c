@@ -17,6 +17,28 @@ static double body_char_scale(const PCoreBody *b)
     return m;
 }
 
+/* 凸包的最小半尺寸（板厚方向），用**局部** AABB 算：旋转一块薄板时世界 AABB 会变厚，
+   但板厚没变。射线步进的采样间距靠它定，所以不能拿最大分量。 */
+static double hull_min_half_extent(const PCoreBody *b)
+{
+    const PCoreShapeAsset *as = b->shape_asset;
+    double hx, hy, hz;
+    if (as && as->local_aabb.max.x > as->local_aabb.min.x)
+    {
+        hx = 0.5 * (as->local_aabb.max.x - as->local_aabb.min.x);
+        hy = 0.5 * (as->local_aabb.max.y - as->local_aabb.min.y);
+        hz = 0.5 * (as->local_aabb.max.z - as->local_aabb.min.z);
+    }
+    else
+    {
+        hx = b->half_extents.x;
+        hy = b->half_extents.y;
+        hz = b->half_extents.z;
+    }
+    double m = fmin(hx, fmin(hy, hz));
+    return (m > PCORE_GEOM_EPS) ? m : body_char_scale(b);
+}
+
 static double pair_char_scale(const PCoreBody *a, const PCoreBody *b)
 {
     double s = body_char_scale(a) + body_char_scale(b);
@@ -282,6 +304,11 @@ static bool epa_penetration(const PCoreBody *a, const Vec3 ax_a[3],
 {
     double char_scale = pair_char_scale(a, b);
     double epa_tol = epa_tolerance_for(char_scale);
+    /* 两个去重阈值必须跟特征尺度跑：写死的 1e-6 / 1e-8 是**长度平方**的绝对值，
+       即"1 mm / 0.1 mm 以内算同一个点"——毫米级凸包会上整个单形判重而直接失败，
+       10 m 大物体又嫌紧。 */
+    const double dup_tol_sq = (PCORE_EPA_DUP_REL * char_scale) * (PCORE_EPA_DUP_REL * char_scale);
+    const double edge_tol_sq = (PCORE_EPA_EDGE_REL * char_scale) * (PCORE_EPA_EDGE_REL * char_scale);
     if (simplex_n < 4)
     {
         Vec3 fallback_dirs[6] = {
@@ -292,7 +319,7 @@ static bool epa_penetration(const PCoreBody *a, const Vec3 ax_a[3],
             bool dup = false;
             for (int m = 0; m < simplex_n; ++m)
             {
-                if (v3_len_sq(v3_sub(cand.p, simplex[m].p)) < 1e-6)
+                if (v3_len_sq(v3_sub(cand.p, simplex[m].p)) < dup_tol_sq)
                     dup = true;
             }
             if (!dup)
@@ -359,8 +386,8 @@ static bool epa_penetration(const PCoreBody *a, const Vec3 ax_a[3],
                     bool shared = false;
                     for (int k = 0; k < edge_count; ++k)
                     {
-                        if (v3_len_sq(v3_sub(loose_edges[k][0].p, eb.p)) < 1e-8 &&
-                            v3_len_sq(v3_sub(loose_edges[k][1].p, ea.p)) < 1e-8)
+                        if (v3_len_sq(v3_sub(loose_edges[k][0].p, eb.p)) < edge_tol_sq &&
+                            v3_len_sq(v3_sub(loose_edges[k][1].p, ea.p)) < edge_tol_sq)
                         {
                             loose_edges[k][0] = loose_edges[edge_count - 1][0];
                             loose_edges[k][1] = loose_edges[edge_count - 1][1];
@@ -390,6 +417,110 @@ static bool epa_penetration(const PCoreBody *a, const Vec3 ax_a[3],
     }
     return false;
 }
+/* 沿单位轴 n（方向 A -> B）量两个凸体的重叠深度：n·(support_a(n) - support_b(-n))。
+   叠得越浅值越小，完全分开时为负。 */
+static double convex_axis_overlap(const PCoreBody *a, const Vec3 ax_a[3], const PCoreBody *b,
+                                 const Vec3 ax_b[3], Vec3 n, Vec3 *out_pa, Vec3 *out_pb)
+{
+    Vec3 pa = convex_support(a, ax_a, n);
+    Vec3 pb = convex_support(b, ax_b, v3_scale(n, -1.0));
+    if (out_pa)
+        *out_pa = pa;
+    if (out_pb)
+        *out_pb = pb;
+    return v3_dot(n, v3_sub(pa, pb));
+}
+
+/* 候选轴去重追加：归一化后与已收集的轴近共线（含反号）就跳过。 */
+static void convex_push_axis(Vec3 *dst, int *count, int max, Vec3 n)
+{
+    double L = v3_len(n);
+    if (L <= PCORE_GEOM_EPS || *count >= max)
+        return;
+    n = v3_scale(n, 1.0 / L);
+    for (int i = 0; i < *count; ++i)
+    {
+        if (fabs(v3_dot(dst[i], n)) > 1.0 - 1e-6)
+            return;
+    }
+    dst[(*count)++] = n;
+}
+
+/* EPA 在"顶点/棱正好接触"这类退化几何上会构不出四面体。
+   谎报"没有碰撞"比给一个粗略法线危险得多（物体会直接穿过去），所以必须回退。
+
+   【回退策略】不再只用质心连线：扁平/薄片凸包在退化接触时，质心连线几乎与真实接触
+   法线垂直（两片薄板面对面叠在一起，质心连线恰好躺在板面内），用它当法线会把物体
+   沿错误方向推开——这就是"扁平凸包弹飞"的根因。
+   改成在候选轴里取**重叠最浅**的那根（MTV 近似）：
+     世界六轴 + 刚体自身三轴 + 质心连线 + 两侧凸包面法线（吃满预算为止）。
+
+   单独导出（而不是留成 static）是为了能直接单测：否则这条路径只能靠"造一个 EPA 必失败
+   的退化用例"碰运气，实际永远测不到。 */
+void pcore_convex_fallback_contact(const PCoreBody *a, const Vec3 ax_a[3], const PCoreBody *b,
+                                   const Vec3 ax_b[3], Vec3 *out_normal, double *out_pen,
+                                   Vec3 *out_contact)
+{
+    double char_scale = pair_char_scale(a, b);
+    Vec3 cand[PCORE_EPA_FALLBACK_MAX_AXES];
+    int nc = 0;
+    const Vec3 world_axes[3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    for (int k = 0; k < 3; ++k)
+    {
+        convex_push_axis(cand, &nc, PCORE_EPA_FALLBACK_MAX_AXES, world_axes[k]);
+        convex_push_axis(cand, &nc, PCORE_EPA_FALLBACK_MAX_AXES, v3_scale(world_axes[k], -1.0));
+    }
+    convex_push_axis(cand, &nc, PCORE_EPA_FALLBACK_MAX_AXES, v3_sub(b->pos, a->pos));
+    for (int k = 0; k < 3; ++k)
+    {
+        convex_push_axis(cand, &nc, PCORE_EPA_FALLBACK_MAX_AXES, ax_a[k]);
+        convex_push_axis(cand, &nc, PCORE_EPA_FALLBACK_MAX_AXES, ax_b[k]);
+    }
+    /* 凸包的面法线：局部系 -> 世界系 */
+    for (int t = 0; t < 2; ++t)
+    {
+        const PCoreBody *body = (t == 0) ? a : b;
+        const Vec3 *ax = (t == 0) ? ax_a : ax_b;
+        const PCoreShapeAsset *as = body->shape_asset;
+        if (!as || !as->convex_planes)
+            continue;
+        for (int i = 0; i < as->convex_plane_count && nc < PCORE_EPA_FALLBACK_MAX_AXES; ++i)
+            convex_push_axis(cand, &nc, PCORE_EPA_FALLBACK_MAX_AXES,
+                             dir_local_to_world(ax, as->convex_planes[i].normal));
+    }
+
+    int best = -1;
+    double best_ov = 1e300;
+    Vec3 best_pa = {0, 0, 0}, best_pb = {0, 0, 0};
+    for (int i = 0; i < nc; ++i)
+    {
+        Vec3 pa, pb;
+        double ov = convex_axis_overlap(a, ax_a, b, ax_b, cand[i], &pa, &pb);
+        if (ov < best_ov)
+        {
+            best_ov = ov;
+            best = i;
+            best_pa = pa;
+            best_pb = pb;
+        }
+    }
+    if (best >= 0 && best_ov > 0.0)
+    {
+        *out_normal = cand[best];
+        *out_contact = v3_scale(v3_add(best_pa, best_pb), 0.5);
+        /* 重叠比特征尺度还深时说明这堆候选轴估计已经不可信，夹到尺度上限 */
+        *out_pen = (best_ov < char_scale) ? best_ov : char_scale;
+        return;
+    }
+    Vec3 sep = v3_sub(b->pos, a->pos);
+    double sl = v3_len(sep);
+    *out_normal = (sl > PCORE_GEOM_EPS) ? v3_scale(sep, 1.0 / sl) : (Vec3){0.0, 1.0, 0.0};
+    Vec3 pa = convex_support(a, ax_a, *out_normal);
+    Vec3 pb = convex_support(b, ax_b, v3_scale(*out_normal, -1.0));
+    *out_contact = v3_scale(v3_add(pa, pb), 0.5);
+    *out_pen = epa_pen_floor_for(char_scale);
+}
+
 bool pcore_convex_detect_bodies(const PCoreBody *a, int idx_a,
                                 const PCoreBody *b, int idx_b,
                                 PCorePairProp prop, PCoreManifold *out_m)
@@ -405,16 +536,7 @@ bool pcore_convex_detect_bodies(const PCoreBody *a, int idx_a,
     double pen = 0.0;
     if (!epa_penetration(a, ax_a, b, ax_b, simplex, simplex_n, &normal, &pen, &contact_pt))
     {
-        /* EPA 在“顶点/棱正好接触”这类退化几何上会构不出四面体。
-           这时谎报“没有碰撞”比给一个粗略法线危险得多（物体会直接穿过去），
-           所以退回一个保守接触：法线取两质心连线（A -> B），穿透量取极小值。 */
-        Vec3 sep = v3_sub(b->pos, a->pos);
-        double sl = v3_len(sep);
-        normal = (sl > PCORE_GEOM_EPS) ? v3_scale(sep, 1.0 / sl) : (Vec3){0.0, 1.0, 0.0};
-        Vec3 pa = convex_support(a, ax_a, normal);
-        Vec3 pb = convex_support(b, ax_b, v3_scale(normal, -1.0));
-        contact_pt = v3_scale(v3_add(pa, pb), 0.5);
-        pen = epa_pen_floor_for(pair_char_scale(a, b));
+        pcore_convex_fallback_contact(a, ax_a, b, ax_b, &normal, &pen, &contact_pt);
     }
     memset(out_m, 0, sizeof(PCoreManifold));
     out_m->body_a = idx_a;
@@ -520,13 +642,11 @@ static bool convex_ray_slab(const PCoreAABB *box, Vec3 orig, Vec3 dir, double ma
     return true;
 }
 
-/* 在 [t0, t1] 里采样 + 二分，求出凸包表面的入射参数（采样是为了绕过 AABB 里空出来的部分） */
+/* 在 [t0, t1] 里采样 + 二分，求出凸包表面的入射参数（采样是为了绕过 AABB 里空出来的部分）。
+   t 与 dir 同尺度：调用方传进来的 dir 必须是**单位向量**，所以 t 就是世界距离。 */
 static bool convex_ray_march(const PCoreBody *b, const Vec3 axes[3], Vec3 orig, Vec3 dir,
                              double t0, double t1, double *out_t)
 {
-    /* 步进数统一由 pcore_config.h 控制（原来这里是裸字面量） */
-    const int march_steps = PCORE_HULL_RAY_MARCH_STEPS;
-    const int bisect_steps = PCORE_HULL_RAY_BISECT_STEPS;
     double lo = t0;
     double hi = t1;
     bool found = false;
@@ -535,6 +655,23 @@ static bool convex_ray_march(const PCoreBody *b, const Vec3 axes[3], Vec3 orig, 
     {
         *out_t = t0;
         return true;
+    }
+
+    /* 采样步数自适应：薄片凸包的 AABB 弦长可达板厚的上千倍，
+       固定步数会让间距远大于壳层厚度，整段跳过去直接判"没打中"。
+       间距尺度用局部最小半尺寸（板厚），而不是最大尺寸。 */
+    int march_steps = PCORE_HULL_RAY_MARCH_STEPS;
+    double chord = t1 - t0;
+    double feat = hull_min_half_extent(b);
+    if (chord > 0.0 && feat > PCORE_GEOM_EPS)
+    {
+        double spacing = PCORE_HULL_RAY_MARCH_FEATURE_FRAC * feat;
+        double need = ceil(chord / spacing);
+        if (need > (double)march_steps)
+        {
+            double capped = fmin(need, (double)PCORE_HULL_RAY_MARCH_STEPS_MAX);
+            march_steps = (int)capped;
+        }
     }
 
     double prev = t0;
@@ -553,8 +690,13 @@ static bool convex_ray_march(const PCoreBody *b, const Vec3 axes[3], Vec3 orig, 
     if (!found)
         return false;
 
-    for (int i = 0; i < bisect_steps; ++i)
+    /* 二分：迭代上限 + 长度容差提前退出。
+       写死 20 次时精度天花板 = 弦长/2^20，2 m 弦长只到 2 µm，
+       和解析分支（Cyrus-Beck）对不齐。 */
+    for (int i = 0; i < PCORE_HULL_RAY_BISECT_STEPS_MAX; ++i)
     {
+        if (i >= PCORE_HULL_RAY_BISECT_STEPS && (hi - lo) <= PCORE_HULL_RAY_BISECT_TOL)
+            break;
         double mid = 0.5 * (lo + hi);
         if (point_inside_convex(b, axes, v3_add(orig, v3_scale(dir, mid))))
             hi = mid;
@@ -654,7 +796,11 @@ bool pcore_convex_raycast(const PCoreBody *b, Vec3 orig, Vec3 dir, double max_di
         Vec3 n_cb;
         if (!convex_ray_cyrus_beck(b, axes, orig, nd, t_limit, &t_cb, &n_cb))
             return false;
-        *out_t = t_cb / dir_len;
+        /* 【语义】convex_ray_cyrus_beck 吃的是已归一化的 nd，所以它给出的 t_cb 已经是
+           世界距离。原来这里多除了一次 dir_len，非单位 dir 会让返回距离缩小 dir_len 倍
+           （SDK 层总是先归一化再进来，所以旧 bug 一直隐身在测试里）。
+           本函数的契约：dir 允许非单位长度，max_dist 与 out_t 一律是世界空间距离。 */
+        *out_t = t_cb;
         *out_n = n_cb;
         return true;
     }
