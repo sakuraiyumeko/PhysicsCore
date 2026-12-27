@@ -72,6 +72,18 @@
 /* ---------- 按岛残差早退（阶段 B） ----------
    三重门禁：最低轮数 + 连续安静轮数 + 无显著残留穿透。
    阈值由五场景联合标定（见 HANDOFF 与提交信息），改动前必须重跑那五组。 */
+/* ---------- 法向 2×2 块求解（LCP 4 分支闭式） ----------
+   det(K) = K00·K11 - K01²。下面两条是**相对**判据（无量纲）：
+   - DET_REL：det 相对 K00·K11 的下限，低于它认为两点几乎重合/矩阵奇异；
+   - COND_MAX：条件数保护，K00²（或 K11²）超过 det 的这么多倍就认为病态。
+   两个都过不去就退回逐点 1D PGS，宁可慢一点也不产生 NaN 或破坏冲击传播标定。 */
+#ifndef PCORE_BLOCK_LCP_DET_REL
+#define PCORE_BLOCK_LCP_DET_REL 1e-8
+#endif
+#ifndef PCORE_BLOCK_LCP_COND_MAX
+#define PCORE_BLOCK_LCP_COND_MAX 1000.0
+#endif
+
 #ifndef PCORE_SOLVER_EARLY_EXIT_EPS
 /* 单轮冲量修正残差阈值（动量单位 kg·m/s）。五场景联合标定结果：
    1e-5 / 1e-4：护栏全绿，但几乎不触发（承重接触每轮仍要修正 ~1e-2）；

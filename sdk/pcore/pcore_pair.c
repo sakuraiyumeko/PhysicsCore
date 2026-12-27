@@ -883,6 +883,121 @@ void pcore_pair_warm_start(PCoreBody *bodies, PCoreManifold *m)
         }
     }
 }
+/* 两点交叉角向耦合：(r0×n)·I⁻¹(r1×n)。I⁻¹ 是对称张量，所以这个量对 (r0,r1) 对称，
+   与对角元共用同一份 pcore_inertia_mul，口径不会漂。 */
+static inline double cross_rot_term(const PCoreSolverInertia *si, Vec3 r0, Vec3 r1, Vec3 n)
+{
+    Vec3 c0 = v3_cross(r0, n);
+    Vec3 c1 = v3_cross(r1, n);
+    return v3_dot(c0, pcore_inertia_mul(si, c1));
+}
+
+/* 接触法向的 2×2 块求解（LCP 4 分支闭式）。
+   ---------------------------------------------------------------------------
+   符号口径（与 eval_prel 严格一致，别照搬速度空间的公式）：
+     prel_n > 0 = 正在靠近；施加正的法向冲量 j≥0 会让 prel_n **减少** K·j。
+     累计冲量 j_new ≥ 0 为变量，目标右端
+        b_i = (1+eff_e_i)·prel_i + Σ_k K_ik j_old_k
+     互补问题： w = K j_new - b ≥ 0,  j_new ≥ 0,  j_newᵀ w = 0。
+   验证与 1D 路径一致：单点时 j_new = b/K 等价于 j_old + (1+e)prel/K（现有代码就是这么写的）。
+
+   K 的构造（两种动态性口径，与 build_contact_cache 的分母**逐字对齐**）：
+     双动态： K_ii = denom_free_n_i（缓存），K_01 = (m_a+m_b) + m_a m_b·(rotA+rotB)
+     单动态： K_ii = denom_free_n_i（缓存），K_01 = 1 + m·rot
+   （缓存里 diag 已经是这个尺度，所以交叉项必须乘同样的质量因子。）
+
+   只在自由模式（非冲击传播锁定）、点数 ≥2、两点都不触发恢复系数时启用；
+   病态（det 相对太小 / 条件数差）或四分支都不成立时返回 false，调用方退回 1D PGS。 */
+static bool solve_normal_block2(const PCoreBody *a, const PCoreBody *b, const PCoreSolverInertia *si_a,
+                                const PCoreSolverInertia *si_b, bool a_dyn, bool b_dyn, double base_m,
+                                PCoreManifold *m, const PCoreContactCache *cc, double restitution_slop,
+                                double *out_j0, double *out_j1)
+{
+    const PCoreContactCache *c0 = &cc[0];
+    const PCoreContactCache *c1 = &cc[1];
+    Vec3 ra0 = a_dyn ? c0->r_a : (Vec3){0, 0, 0};
+    Vec3 rb0 = b_dyn ? c0->r_b : (Vec3){0, 0, 0};
+    Vec3 ra1 = a_dyn ? c1->r_a : (Vec3){0, 0, 0};
+    Vec3 rb1 = b_dyn ? c1->r_b : (Vec3){0, 0, 0};
+
+    double prel0 = eval_prel(a, b, si_a, si_b, ra0, rb0, m->normal);
+    double prel1 = eval_prel(a, b, si_a, si_b, ra1, rb1, m->normal);
+
+    /* 恢复系数：与 1D 路径完全同一个判据；只要有一点会弹，整块退回 PGS */
+    double rel_vn0 = prel0 / base_m;
+    double rel_vn1 = prel1 / base_m;
+    double inv_pc = 1.0 / (double)m->point_count;
+    double e0 = (m->points[0].acc_jn == 0.0 && rel_vn0 > restitution_slop) ? (m->prop.e * inv_pc) : 0.0;
+    double e1 = (m->points[1].acc_jn == 0.0 && rel_vn1 > restitution_slop) ? (m->prop.e * inv_pc) : 0.0;
+    if (e0 != 0.0 || e1 != 0.0)
+        return false;
+
+    double K00 = c0->denom_free_n;
+    double K11 = c1->denom_free_n;
+    double rot_cross = 0.0;
+    if (a_dyn)
+        rot_cross += cross_rot_term(si_a, ra0, ra1, m->normal);
+    if (b_dyn)
+        rot_cross += cross_rot_term(si_b, rb0, rb1, m->normal);
+    double K01;
+    if (a_dyn && b_dyn)
+        K01 = (a->mass + b->mass) + a->mass * b->mass * rot_cross;
+    else
+        K01 = 1.0 + (a_dyn ? a->mass : b->mass) * rot_cross;
+
+    double det = K00 * K11 - K01 * K01;
+    /* 病态保护：行列式相对太小、或者条件数差（K00² 远大于 det）都不要用块解。
+       两点几乎重合时 K01→K00，det→0，正好被这条挡住。 */
+    if (!(K00 > PCORE_JOINT_INV_MASS_EPS) || !(K11 > PCORE_JOINT_INV_MASS_EPS))
+        return false;
+    if (det <= PCORE_BLOCK_LCP_DET_REL * K00 * K11)
+        return false;
+    if (K00 * K00 > PCORE_BLOCK_LCP_COND_MAX * det || K11 * K11 > PCORE_BLOCK_LCP_COND_MAX * det)
+        return false;
+
+    double j0_old = m->points[0].acc_jn;
+    double j1_old = m->points[1].acc_jn;
+    double b0 = (1.0 + e0) * prel0 + K00 * j0_old + K01 * j1_old;
+    double b1 = (1.0 + e1) * prel1 + K01 * j0_old + K11 * j1_old;
+    if (!isfinite(b0) || !isfinite(b1))
+        return false;
+
+    double inv_det = 1.0 / det;
+    /* 分支 1：双点接触（K 可逆） */
+    double j0 = (K11 * b0 - K01 * b1) * inv_det;
+    double j1 = (K00 * b1 - K01 * b0) * inv_det;
+    if (j0 >= 0.0 && j1 >= 0.0)
+    {
+        *out_j0 = j0;
+        *out_j1 = j1;
+        return true;
+    }
+    /* 分支 2：点 0 接触、点 1 分离 */
+    j0 = b0 / K00;
+    if (j0 >= 0.0 && (K01 * j0 - b1) >= 0.0)
+    {
+        *out_j0 = j0;
+        *out_j1 = 0.0;
+        return true;
+    }
+    /* 分支 3：点 1 接触、点 0 分离 */
+    j1 = b1 / K11;
+    if (j1 >= 0.0 && (K01 * j1 - b0) >= 0.0)
+    {
+        *out_j0 = 0.0;
+        *out_j1 = j1;
+        return true;
+    }
+    /* 分支 4：双点分离（w = -b ≥ 0 即 b ≤ 0 才成立） */
+    if (b0 <= 0.0 && b1 <= 0.0)
+    {
+        *out_j0 = 0.0;
+        *out_j1 = 0.0;
+        return true;
+    }
+    return false; /* 浮点边界情况：退回 1D PGS */
+}
+
 static double solve_velocity_impl(PCoreBody *bodies, const PCoreSolverInertia *iner, const PCoreContactCache *cc,
                                   PCoreManifold *m, double restitution_slop, bool lock_a, bool lock_b)
 {
@@ -902,8 +1017,50 @@ static double solve_velocity_impl(PCoreBody *bodies, const PCoreSolverInertia *i
     const PCoreSolverInertia *si_a = (a && a->mass > 0.0) ? &iner[m->body_a] : NULL;
     const PCoreSolverInertia *si_b = (b && b->mass > 0.0) ? &iner[m->body_b] : NULL;
     double base_m = (a_dyn && b_dyn) ? (a->mass + b->mass) : (a_dyn ? a->mass : b->mass);
+    /* ---- 两点法向走 2×2 块求解（LCP 4 分支闭式）----
+       启用条件是**恰好两点**，不是"前两点"，这是按实测收益定的（见提交信息）：
+         · 4 点面接触（平躺的盒子/塔）里块求解和 PGS 抢着分配冲量，反而更差：
+           零重力微弹残余 9.23e-4 → 1.04e-3（越了标定线）、塔 |x| 0.0013 → 0.0026；
+         · 真正的两点接触（盒子用**一条棱**压在平面上、长木板偏载倾倒）里块求解
+           才是有意义的：木板倾角 3.578° → 0.884°，板心回到正确高度 0.0255。
+       其余条件：非冲击传播锁定、两点都不触发恢复系数、矩阵良态。
+       任何一条不满足就 pgs_start 保持 0，整条流形照旧逐点 PGS。 */
+    int pgs_start = 0;
+    if (!lock_a && !lock_b && m->point_count == 2)
+    {
+        double j0_new, j1_new;
+        if (solve_normal_block2(a, b, si_a, si_b, a_dyn, b_dyn, base_m, m, cc, restitution_slop, &j0_new, &j1_new))
+        {
+            for (int i = 0; i < 2; ++i)
+            {
+                PCoreContactPoint *cp = &m->points[i];
+                const PCoreContactCache *c = &cc[i];
+                Vec3 r_a = a_dyn ? c->r_a : (Vec3){0, 0, 0};
+                Vec3 r_b = b_dyn ? c->r_b : (Vec3){0, 0, 0};
+                double d_jn = ((i == 0) ? j0_new : j1_new) - cp->acc_jn;
+                cp->acc_jn = (i == 0) ? j0_new : j1_new;
+                if (fabs(d_jn) > max_d)
+                    max_d = fabs(d_jn);
+                if (d_jn != 0.0)
+                {
+                    Vec3 imp_n = v3_scale(m->normal, d_jn);
+                    if (a_dyn)
+                    {
+                        a->mom = v3_sub(a->mom, imp_n);
+                        a->ang_mom = v3_sub(a->ang_mom, v3_cross(r_a, imp_n));
+                    }
+                    if (b_dyn)
+                    {
+                        b->mom = v3_add(b->mom, imp_n);
+                        b->ang_mom = v3_add(b->ang_mom, v3_cross(r_b, imp_n));
+                    }
+                }
+            }
+            pgs_start = 2;
+        }
+    }
     /* 锁定模式的力臂为 0（和 4d1a1d6 完全一致），所以这里按 lock 选值而不是重算叉乘 */
-    for (int i = 0; i < m->point_count; ++i)
+    for (int i = pgs_start; i < m->point_count; ++i)
     {
         PCoreContactPoint *cp = &m->points[i];
         const PCoreContactCache *c = &cc[i];

@@ -1139,6 +1139,83 @@ static void test_quadratic_drag_closed_form(void)
     }
 }
 
+/* ============================================================================
+   提交 B 专项：法向 2×2 块求解（LCP 4 分支闭式）
+   ============================================================================ */
+static double plank_tilt_deg(PCoreWorld *w, int id)
+{
+    PCoreVec3 p;
+    PCoreQuat q;
+    pcore_sdk_get_transform(w, id, &p, &q);
+    /* 局部 y 轴（盒子的法向）与世界的夹角 */
+    double ax = 2.0 * (q.x * q.y + q.w * q.z);
+    double ay = 1.0 - 2.0 * (q.x * q.x + q.z * q.z);
+    double az = 2.0 * (q.y * q.z - q.w * q.x);
+    return atan2(sqrt(ax * ax + az * az), fabs(ay)) * 180.0 / 3.14159265358979;
+}
+
+/* 长木板一端压重物：两点偏载接触的经典形态（盒子用一条棱压在平面上）。
+   返回倾角；*out_y 给板心高度。 */
+static double run_plank(int iters, double *out_y)
+{
+    PCoreWorld *w = mk_world(9.8, 0.0);
+    pcore_sdk_register_material(w, 0, 0.05, 0.9, 0.0, 0.0, 0.02);
+    pcore_sdk_add_plane(w, v3(0, 0, 0), v3(0, 1, 0), 0);
+    int plank = pcore_sdk_add_box(w, v3(0, 0.025, 0), v3(1.0, 0.025, 0.1), 1.0, 0);
+    pcore_sdk_add_box(w, v3(0.85, 0.15, 0), v3(0.1, 0.1, 0.1), 20.0, 0); /* 偏心重物 */
+    for (int s = 0; s < 600; ++s)
+        pcore_sdk_step(w, 1.0 / 120.0, 1, iters);
+    PCoreVec3 p;
+    PCoreQuat q;
+    pcore_sdk_get_transform(w, plank, &p, &q);
+    if (out_y)
+        *out_y = p.y;
+    double tilt = plank_tilt_deg(w, plank);
+    pcore_sdk_destroy_world(w);
+    return tilt;
+}
+
+static void test_normal_block2(void)
+{
+    char buf[256];
+    double y8 = 0.0, y200 = 0.0;
+    double tilt8 = run_plank(8, &y8);
+    double tilt200 = run_plank(200, &y200);
+
+    /* 8 次迭代：块求解必须直接落在正确解上（基线 PGS 会停在 3.578° 且加迭代也不动） */
+    snprintf(buf, sizeof(buf), "8 迭代：倾角 %.3f°，板心 y=%.4f（半厚 0.025）", tilt8, y8);
+    check("法向 2×2 块求解：偏心重物压长木板不倾覆", tilt8 < 1.5 && y8 > 0.024 && y8 < 0.027, buf);
+
+    /* 收敛性：8 迭代与 200 迭代的差距 —— 块求解一次就到位 */
+    snprintf(buf, sizeof(buf), "8 迭代 %.3f° vs 200 迭代 %.3f°（PGS 会一直停在 3.578°）", tilt8, tilt200);
+    check("法向 2×2 块求解：低迭代即达到高迭代的收敛解", fabs(tilt8 - tilt200) < 0.05, buf);
+
+    /* 护栏：10 层塔只用 3 次迭代也不能被块求解拖累（4 点面接触走的是 PGS 老路径） */
+    {
+        PCoreWorld *w = mk_world(9.8, 0.0);
+        pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+        pcore_sdk_add_plane(w, v3(0, 0, 0), v3(0, 1, 0), 0);
+        int ids[10];
+        for (int i = 0; i < 10; ++i)
+            ids[i] = pcore_sdk_add_box(w, v3(0, 0.3 + (double)i * 0.6, 0), v3(0.3, 0.3, 0.3), 1.0, 0);
+        for (int s = 0; s < 600; ++s)
+            pcore_sdk_step(w, 1.0 / 120.0, 1, 3);
+        double mx = 0.0;
+        for (int i = 0; i < 10; ++i)
+        {
+            PCoreVec3 p;
+            PCoreQuat q;
+            pcore_sdk_get_transform(w, ids[i], &p, &q);
+            if (fabs(p.x) > mx)
+                mx = fabs(p.x);
+        }
+        double top = w->bodies[ids[9]].pos.y;
+        snprintf(buf, sizeof(buf), "3 迭代：最大 |x| %.4f m，顶球 y=%.3f（理想 5.7）", mx, top);
+        check("法向 2×2 块求解：3 次迭代下 10 层塔仍直立", mx < 0.005 && fabs(top - 5.7) < 0.05, buf);
+        pcore_sdk_destroy_world(w);
+    }
+}
+
 /* ============================ 4. 回归 ============================ */
 
 static void regress_free_fall(void)
@@ -2318,6 +2395,8 @@ int main(void)
     printf("\n======== 9. 提交 A 专项（闭式解析快路径）========\n");
     test_capsule_box_closed_form();
     test_quadratic_drag_closed_form();
+    printf("\n======== 10. 提交 B 专项（2×2 块求解）========\n");
+    test_normal_block2();
     section_leak_check("[泄漏] 状态变更段落", base_blocks, base_bytes);
 
     /* ---- 5. 显式走一遍 clear_shapes 的账 ----
