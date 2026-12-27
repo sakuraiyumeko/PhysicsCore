@@ -148,7 +148,10 @@ static void manifold_merge(PCoreWorld *w, const PCoreManifold *fresh)
     if (slot < 0)
     {
         if (w->manifold_count >= PCORE_MANIFOLD_POOL_CAP)
+        {
+            w->manifold_overflow_count++; /* 池满：这条碰撞被丢弃，必须可观测 */
             return;
+        }
         slot = w->manifold_count++;
         w->manifold_pool[slot] = *fresh;
         PCoreManifold *m = &w->manifold_pool[slot];
@@ -306,8 +309,10 @@ static PCoreSepAxisEntry *sep_cache_lookup(PCoreWorld *w, int a, int b)
     for (int i = 0; i < PCORE_SEP_CACHE_PROBE; ++i)
     {
         PCoreSepAxisEntry *e = &w->sep_cache[(h + i) & mask];
-        if (e->body_a < 0)
-            return NULL;
+        if (e->body_a == -1)
+            return NULL; /* 真空槽：这条探测链后面不可能再有同键 */
+        if (e->body_a == PCORE_SEP_CACHE_TOMBSTONE)
+            continue; /* 墓碑：继续往后探，不能提前断链 */
         if (e->body_a == a && e->body_b == b)
             return e;
     }
@@ -327,9 +332,9 @@ static void sep_cache_store(PCoreWorld *w, int a, int b, Vec3 axis)
             victim = e;
             break;
         }
-        if (e->body_a < 0)
+        if (e->body_a == -1 || e->body_a == PCORE_SEP_CACHE_TOMBSTONE)
         {
-            victim = e;
+            victim = e; /* 空槽或墓碑都优先复用 */
             break;
         }
         if (e->stamp < victim->stamp)
@@ -352,8 +357,13 @@ static void sep_cache_clear_body(PCoreWorld *w, int body_idx)
 {
     for (unsigned int i = 0; i < (unsigned int)PCORE_SEP_CACHE_BUCKETS; ++i)
     {
+        /* 写墓碑而不是 -1：直接置空会把这之后的所有探测链截断。
+           注意 body_b 也要清掉，避免墓碑槽的残留键被误判成"同类键"。 */
         if (w->sep_cache[i].body_a == body_idx || w->sep_cache[i].body_b == body_idx)
-            w->sep_cache[i].body_a = -1;
+        {
+            w->sep_cache[i].body_a = PCORE_SEP_CACHE_TOMBSTONE;
+            w->sep_cache[i].body_b = -1;
+        }
     }
 }
 
@@ -903,8 +913,18 @@ void pcore_integrator_select(PCoreWorld *w)
 {
     if (!w)
         return;
-    w->integration = (w->gravity_source_count > 0) ? &pcore_integrator_smooth_ops
-                                                    : &pcore_integrator_uniform_ops;
+    /* 只认"活跃且 mu != 0"的源：remove_body 把跟随源停用之后，
+       这里必须切回均匀重力，刚体才能恢复休眠能力（幽灵引力也算这一条）。 */
+    bool any = false;
+    for (int s = 0; s < w->gravity_source_count; ++s)
+    {
+        if (w->gravity_sources[s].active && w->gravity_sources[s].mu != 0.0)
+        {
+            any = true;
+            break;
+        }
+    }
+    w->integration = any ? &pcore_integrator_smooth_ops : &pcore_integrator_uniform_ops;
 }
 
 void pcore_world_set_profiling(PCoreWorld *w, bool enable)
@@ -1089,6 +1109,18 @@ bool pcore_world_remove_body(PCoreWorld *w, int body_id)
     manifold_remove_body(w, body_id);
     /* 分离轴缓存里涉及该刚体的条目同样必须失效 */
     sep_cache_clear_body(w, body_id);
+    /* 跟随这个刚体的引力源必须立刻停用：槽位复用后它会变成"幽灵引力"，
+       把一个完全无关的新刚体吸走。停用后重选积分器策略（可能恢复允许睡眠）。 */
+    for (int gs = 0; gs < w->gravity_source_count; ++gs)
+    {
+        if (w->gravity_sources[gs].active && w->gravity_sources[gs].body_id == body_id)
+        {
+            w->gravity_sources[gs].active = false;
+            w->gravity_sources[gs].mu = 0.0;
+            w->gravity_sources[gs].body_id = -1;
+        }
+    }
+    pcore_integrator_select(w);
     b->active = false;
     b->shape_asset = NULL;
     w->free_bodies[w->free_body_count++] = body_id;
@@ -1112,6 +1144,15 @@ static bool validate_joint_bodies(const PCoreWorld *w, int body_a, int body_b)
     if (body_a < 0 || body_a >= w->body_count || !w->bodies[body_a].active)
         return false;
     if (body_b >= w->body_count || (body_b >= 0 && !w->bodies[body_b].active))
+        return false;
+    /* 自己连自己是永远解不出来的约束（零力臂、零有效质量），
+       而且在岛并查集里会造出自环。直接拒绝。 */
+    if (body_a == body_b)
+        return false;
+    /* 双静态体之间的关节不会产生任何运动，只会白烧求解时间 */
+    bool a_dyn = (w->bodies[body_a].mass > 0.0);
+    bool b_dyn = (body_b >= 0 && w->bodies[body_b].mass > 0.0);
+    if (!a_dyn && !b_dyn)
         return false;
     return true;
 }
@@ -1248,6 +1289,23 @@ bool pcore_world_remove_joint(PCoreWorld *w, int joint_id)
     w->free_joints[w->free_joint_count++] = joint_id;
     return true;
 }
+/* 关节属性被人从外面改了：把还醒着的动态侧唤醒并清零计时器。
+   单端关节（另一端是静态或 body_b == -1）没有岛内邻居可以帮忙唤醒，
+   不在这里叫醒它就会一直挂着旧约束继续睡。 */
+static void joint_wake_dynamic_sides(PCoreWorld *w, int body_a, int body_b)
+{
+    if (body_a >= 0 && body_a < w->body_count && w->bodies[body_a].active && w->bodies[body_a].mass > 0.0)
+    {
+        w->bodies[body_a].sleeping = false;
+        w->bodies[body_a].sleep_timer = 0.0;
+    }
+    if (body_b >= 0 && body_b < w->body_count && w->bodies[body_b].active && w->bodies[body_b].mass > 0.0)
+    {
+        w->bodies[body_b].sleeping = false;
+        w->bodies[body_b].sleep_timer = 0.0;
+    }
+}
+
 void pcore_world_set_joint_softness(PCoreWorld *w, int joint_id, double frequency_hz, double damping, bool tension_only)
 {
     if (!w || joint_id < 0 || joint_id >= w->joint_count || !w->joints[joint_id].active)
@@ -1256,6 +1314,7 @@ void pcore_world_set_joint_softness(PCoreWorld *w, int joint_id, double frequenc
     j->frequency_hz = frequency_hz;
     j->damping = damping;
     j->tension_only = tension_only;
+    joint_wake_dynamic_sides(w, j->body_a, j->body_b);
 }
 /* 关节限位/电机的"启用状态翻转"清零：只有边界动了，旧累计冲量才失效。
    平时不清零，累计冲量要跨帧带着走（热启动）。 */
@@ -1285,6 +1344,7 @@ void pcore_world_set_joint_limit(PCoreWorld *w, int joint_id, bool enable, doubl
     j->enable_limit = enable;
     j->lower_limit = lower_limit;
     j->upper_limit = upper_limit;
+    joint_wake_dynamic_sides(w, j->body_a, j->body_b);
 }
 void pcore_world_set_joint_motor(PCoreWorld *w, int joint_id, bool enable, double motor_speed, double max_motor_force)
 {
@@ -1296,6 +1356,7 @@ void pcore_world_set_joint_motor(PCoreWorld *w, int joint_id, bool enable, doubl
     j->enable_motor = enable;
     j->motor_speed = motor_speed;
     j->max_motor_force = max_motor_force;
+    joint_wake_dynamic_sides(w, j->body_a, j->body_b);
 }
 void pcore_world_set_mass(PCoreWorld *w, int body_id, double mass)
 {
@@ -1305,6 +1366,13 @@ void pcore_world_set_mass(PCoreWorld *w, int body_id, double mass)
     /* 策略：三角网格永远是静态表面，拒绝改质量（不是形状分派，是语义约束） */
     if (b->shape == PCORE_SHAPE_MESH)
         return;
+    if (mass != b->mass)
+    {
+        /* 质量突变会改惯量与重力响应，必须唤醒；0 -> 正 的转变尤其致命
+           （静态变动态，支撑它的上层还在睡就会悬空）。 */
+        b->sleeping = false;
+        b->sleep_timer = 0.0;
+    }
     b->mass = mass;
     pcore_shape_update_inertia(b);
 }
@@ -1319,6 +1387,12 @@ void pcore_world_set_rotation(PCoreWorld *w, int body_id, Quat rot)
     b->rot = (Quat){rot.w / n, rot.x / n, rot.y / n, rot.z / n};
     /* 惯量是在体坐标里算的，不随朝向变；只需要重算 AABB */
     pcore_shape_update_aabb(b);
+    /* 外部突变必须唤醒：睡着的身子被摆到新朝向上，旧接触锚点是按旧朝向记的，
+       下一帧 point_refresh 会解出虚假穿透并灌进热启动冲量。
+       直接把涉及它的流形摘掉（下一帧窄相自然会重建干净的一份）。 */
+    b->sleeping = false;
+    b->sleep_timer = 0.0;
+    manifold_remove_body(w, body_id);
 }
 void pcore_world_set_collision_filter(PCoreWorld *w, int body_id, uint32_t category_bits, uint32_t mask_bits)
 {

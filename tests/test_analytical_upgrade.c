@@ -1408,6 +1408,120 @@ static void test_external_clock(void)
     pcore_sdk_destroy_world(w);
 }
 
+/* ---- 7. 状态变更、生命周期与休眠唤醒（专项修复验收） ---- */
+static void test_state_lifecycle(void)
+{
+    char buf[256];
+
+    /* 7.1 外部改朝向/质量/动量必须叫醒休眠体 */
+    {
+        PCoreWorld *w = mk_world(9.8, 0.0);
+        pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+        pcore_sdk_add_plane(w, v3(0, 0, 0), v3(0, 1, 0), 0);
+        int b = pcore_sdk_add_box(w, v3(0, 0.3, 0), v3(0.3, 0.3, 0.3), 1.0, 0);
+        for (int s = 0; s < 400; ++s)
+            pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
+        int slept = w->bodies[b].sleeping;
+        pcore_sdk_set_rotation(w, b, (PCoreQuat){0.9239, 0.0, 0.0, 0.3827});
+        int woke_rot = !w->bodies[b].sleeping;
+        for (int s = 0; s < 400; ++s)
+            pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
+        int slept2 = w->bodies[b].sleeping;
+        pcore_sdk_set_mass(w, b, 2.0);
+        int woke_mass = !w->bodies[b].sleeping;
+        for (int s = 0; s < 400; ++s)
+            pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
+        pcore_sdk_set_momentum(w, b, v3(0.5, 0.0, 0.0));
+        int woke_mom = !w->bodies[b].sleeping;
+        snprintf(buf, sizeof(buf), "睡→%d 改朝向醒→%d 再睡→%d 改质量醒→%d 给动量醒→%d", slept, woke_rot, slept2,
+                 woke_mass, woke_mom);
+        check("状态突变（朝向/质量/动量）必唤醒休眠体", slept && woke_rot && slept2 && woke_mass && woke_mom, buf);
+        pcore_sdk_destroy_world(w);
+    }
+
+    /* 7.2 改朝向必须让旧接触锦点失效（不然下一帧也是假穿透） */
+    {
+        PCoreWorld *w = mk_world(9.8, 0.0);
+        pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+        pcore_sdk_add_plane(w, v3(0, 0, 0), v3(0, 1, 0), 0);
+        int b = pcore_sdk_add_box(w, v3(0, 0.3, 0), v3(0.3, 0.3, 0.3), 1.0, 0);
+        for (int s = 0; s < 60; ++s)
+            pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
+        int before = w->manifold_count;
+        pcore_sdk_set_rotation(w, b, (PCoreQuat){0.7071, 0.7071, 0.0, 0.0});
+        int after = w->manifold_count;
+        /* 重建一帧后必须仍有接触（没被误删）且锦点已按新朝向重建 */
+        for (int s = 0; s < 5; ++s)
+            pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
+        snprintf(buf, sizeof(buf), "改朝向前流形 %d，立即 %d，5 帧后 %d", before, after, w->manifold_count);
+        check("改朝向后旧流形被摘掉且正常重建", before > 0 && after == 0 && w->manifold_count > 0, buf);
+        pcore_sdk_destroy_world(w);
+    }
+
+    /* 7.3 删掉“跟随型引力源”的宿主刚体后不能留幽灵引力，且要恢复可休眠 */
+    {
+        PCoreWorld *w = mk_world(0.0, 0.0);
+        pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+        pcore_sdk_add_plane(w, v3(0, 0, 0), v3(0, 1, 0), 0);
+        int star = pcore_sdk_add_sphere(w, v3(0, 5, 0), 0.5, 100.0, 0);
+        /* 贴地盒子当作"支撑体"：轨道策略下 allow_sleep = false，它不许睡；
+           引力源随宿主一起被删掉之后策略回到均匀重力，它必须能睡。 */
+        int grounded = pcore_sdk_add_box(w, v3(6.0, 0.19, 0), v3(0.2, 0.2, 0.2), 1.0, 0); /* 1 cm 预穿透：SAT 要求 pen > 0 才算接触，正好相切会没有支撑可睡 */
+        pcore_sdk_add_gravity_source_for_body(w, star, 50.0);
+        int smooth_before = (w->integration == &pcore_integrator_smooth_ops);
+        pcore_sdk_remove_body(w, star);
+        int uniform_after = (w->integration == &pcore_integrator_uniform_ops);
+        int src_dead = 1;
+        for (int s = 0; s < w->gravity_source_count; ++s)
+            if (w->gravity_sources[s].active)
+                src_dead = 0;
+        /* 策略回到均匀重力：刚体又能睡了（轨道模式下 allow_sleep = false） */
+        for (int s = 0; s < 600; ++s)
+            pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
+        snprintf(buf, sizeof(buf), "smooth→%d，删星后 uniform→%d，源全停→%d，贴地盒入睡→%d", smooth_before,
+                 uniform_after, src_dead, (int)w->bodies[grounded].sleeping);
+        check("删宿主刚体同时解绑引力源并恢复可休眠", smooth_before && uniform_after && src_dead &&
+                                                        w->bodies[grounded].sleeping,
+              buf);
+        pcore_sdk_destroy_world(w);
+    }
+
+    /* 7.4 无效关节创建必须被拦（自连 / 双静态） */
+    {
+        PCoreWorld *w = mk_world(9.8, 0.0);
+        pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+        int a = pcore_sdk_add_box(w, v3(0, 1, 0), v3(0.2, 0.2, 0.2), 1.0, 0);
+        int sa = pcore_sdk_add_box(w, v3(0, 5, 0), v3(0.2, 0.2, 0.2), 0.0, 0);
+        int sb = pcore_sdk_add_box(w, v3(2, 5, 0), v3(0.2, 0.2, 0.2), 0.0, 0);
+        int self_j = pcore_sdk_add_ball_joint(w, a, a, v3(0, 0, 0), v3(0, 0, 0));
+        int static_j = pcore_sdk_add_ball_joint(w, sa, sb, v3(0, 0, 0), v3(0, 0, 0));
+        int good_j = pcore_sdk_add_ball_joint(w, sa, a, v3(0, -0.2, 0), v3(0, 0.2, 0));
+        snprintf(buf, sizeof(buf), "自连=%d 双静态=%d 正常=%d", self_j, static_j, good_j);
+        check("无效关节创建被拦（自连 / 双静态）", self_j < 0 && static_j < 0 && good_j >= 0, buf);
+        pcore_sdk_destroy_world(w);
+    }
+
+    /* 7.5 单端关节属性变更必须叫醒动态侧（无岛内邻居可以帮忙唤醒） */
+    {
+        PCoreWorld *w = mk_world(9.8, 0.0);
+        pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+        pcore_sdk_add_plane(w, v3(0, 0, 0), v3(0, 1, 0), 0);
+        int plate = pcore_sdk_add_box(w, v3(0, 1.0, 0), v3(0.3, 0.1, 0.3), 1.0, 0);
+        pcore_sdk_add_slider_joint(w, plate, -1, v3(0, 0.3, 0), v3(0, 0.3, 0), v3(0, 1, 0), v3(0, 1, 0), 0.0);
+        for (int s = 0; s < 60; ++s)
+            pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
+        /* 直接把它按成"已睡着"：本用例只验唤醒路径，不依赖这个关节能否自行入睡 */
+        w->bodies[plate].sleeping = true;
+        w->bodies[plate].sleep_timer = 1.0;
+        int slept = w->bodies[plate].sleeping;
+        pcore_sdk_set_joint_motor(w, 0, true, 1.0, 50.0);
+        int woke = !w->bodies[plate].sleeping;
+        snprintf(buf, sizeof(buf), "睡→%d 开马达后醒→%d", slept, woke);
+        check("单端关节改属性叫醒动态侧", slept && woke, buf);
+        pcore_sdk_destroy_world(w);
+    }
+}
+
 /* ---- 5.3 策略表完整性与越界保护 ---- */
 static void test_shape_ops_table(void)
 {
@@ -1537,6 +1651,10 @@ int main(void)
     test_stack_sleeps();
     test_shape_ops_table();
     section_leak_check("[泄漏] 专项段落", base_blocks, base_bytes);
+
+    printf("\n======== 7. 状态变更与生命周期 ========\n");
+    test_state_lifecycle();
+    section_leak_check("[泄漏] 状态变更段落", base_blocks, base_bytes);
 
     /* ---- 5. 显式走一遍 clear_shapes 的账 ----
        凸包会额外分配 convex_verts / convex_edges / convex_planes 三块，

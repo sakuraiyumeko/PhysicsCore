@@ -44,6 +44,9 @@ typedef struct PCoreWorld
        manifolds 指向池首，外部 w->manifolds[i] 的写法不变。 */
     PCoreManifold manifold_pool[PCORE_MAX_BODIES * PCORE_MANIFOLD_POOL_MULT];
     int manifold_count; /* 池中活跃流形数（= 对外可见的流形数） */
+    /* 接触池溢出的累计次数：静默丢弃流形是最难查的一类"鬼穿模"，
+       留一个可观测计数器，调用方可以据此把 PCORE_MANIFOLD_POOL_MULT 调大。 */
+    long manifold_overflow_count;
     /* 与 manifold_pool 一一对应的冷数据（跨帧锚点）。求解器热循环完全不碰它，
        但 compact / remove_body 压缩槽位时必须同步搬移，否则锚点错位。 */
     PCoreManifoldMeta manifold_meta[PCORE_MAX_BODIES * PCORE_MANIFOLD_POOL_MULT];

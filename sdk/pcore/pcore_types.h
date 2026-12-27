@@ -329,9 +329,14 @@ typedef struct
    只缓存 BOX/BOX 与含 CONVEX 的刚体对上一次的最小穿透轴：
    下一帧先沿这根轴做一次投影，确认已分离就直接跳过完整的 15 轴 SAT 或 GJK/EPA。
    缓存过期只会多算一次，不会算错——判定仍然是精确的分离谓词。 */
+/* 空槽 = -1（world_init 的 0xFF 填充天然得到它）；墓碑 = -2。
+   删除条目必须写墓碑而不是 -1，否则线性探测链会在中间断掉，
+   后面的同类键再也找不到自己的缓存轴（只会退化性能，不会算错）。 */
+#define PCORE_SEP_CACHE_TOMBSTONE (-2)
+
 typedef struct
 {
-    int body_a;   /* 升序的键，-1 表示空槽 */
+    int body_a;   /* 升序的键，-1 空槽 / -2 墓碑 */
     int body_b;
     int stamp;    /* 写入时的帧序号，用于满了以后淘汰最老的槽位 */
     Vec3 axis;    /* 单位向量，方向 A -> B */

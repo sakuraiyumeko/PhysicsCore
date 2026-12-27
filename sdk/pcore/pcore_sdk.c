@@ -167,7 +167,16 @@ PCORE_API void pcore_sdk_set_momentum(PCoreWorld *w, int body_id, PCoreVec3 mom)
 {
     if (!w || body_id < 0 || body_id >= w->body_count)
         return;
-    w->bodies[body_id].mom = to_v3(mom);
+    PCoreBody *b = &w->bodies[body_id];
+    Vec3 m = to_v3(mom);
+    /* 给动量就是给速度：非零动量必须把睡着的刚体叫醒，
+       否则"施加了冲量却纹丝不动"会成为最难查的一类 bug。 */
+    if (m.x != 0.0 || m.y != 0.0 || m.z != 0.0)
+    {
+        b->sleeping = false;
+        b->sleep_timer = 0.0;
+    }
+    b->mom = m;
 }
 
 PCORE_API void pcore_sdk_set_mass(PCoreWorld *w, int body_id, double mass)
