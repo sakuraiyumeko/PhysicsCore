@@ -280,6 +280,35 @@ typedef struct
 
 _Static_assert(sizeof(PCoreSolverInertia) == 64, "PCoreSolverInertia 必须是 64 字节（1 条 cache line）");
 
+/* 速度求解器的接触点预计算块（独立平行数组，**不进** PCoreManifold）。
+   每点 96 B：两个力臂 + 自由/锁定两套动量空间有效质量分母（各 3 个方向）。
+
+   【偏离规格的三处，都是"逐位一致"倒逼的】
+   1) 存分母不存倒数：x/d 与 x*(1/d) 差 1 ulp，1 ulp 就足以让堆叠场景的流形数漂移
+      （实测过 ±5%）。硬要求是"与 4d1a1d6 逐位一致"，所以保留除法。
+   2) 96 B 而不是 72 B：4d1a1d6 里锁定侧的力臂是**置 0** 的
+      （r_a = a_dyn ? ... : 0，而 a_dyn 含 !lock_a），所以锁定模式下的 rot 项与自由模式
+      不同，分母真的有两套。只存一套就必须改冲击传播口径 = 改物理。
+      N=4000 实测（见提交信息）证明多这 24 B 不是瓶颈。
+   3) 锁定方向固定：la < lb 锁 A、lb < la 锁 B（la == lb 走自由模式），
+      和主循环的分派完全一致，所以每个流形只需要一套 denom_lock。 */
+typedef struct
+{
+    Vec3 r_a;
+    Vec3 r_b;
+    /* 自由模式（双体）分母 */
+    double denom_free_n;
+    double denom_free_t1;
+    double denom_free_t2;
+    /* 单向锁定模式分母：锁定侧的力臂被置 0，所以 rot 项真的不一样，
+       不能与自由模式合并——合并就会改掉 8 遍冲击传播的口径。 */
+    double denom_lock_n;
+    double denom_lock_t1;
+    double denom_lock_t2;
+} PCoreContactCache;
+
+_Static_assert(sizeof(PCoreContactCache) == 96, "PCoreContactCache 必须是 96 字节");
+
 /* 与 PCoreManifold 一一对应的冷数据槽位：不参与求解器遍历。 */
 typedef struct
 {

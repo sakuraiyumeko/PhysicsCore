@@ -74,6 +74,9 @@ typedef struct PCoreWorld
     bool has_support[PCORE_MAX_BODIES];
     /* 速度求解器的世界逆惯量缓存（1:1 直接索引，和 PCoreBody 同下标） */
     PCoreSolverInertia solver_inertia[PCORE_MAX_BODIES];
+    /* 接触点预计算块：按 [流形池槽位 * 4 + 点下标] 1:1 对应 manifold_pool，
+       只在速度迭代前填一次，迭代内层纯标量读。 */
+    PCoreContactCache contact_cache[PCORE_MAX_BODIES * PCORE_MANIFOLD_POOL_MULT * PCORE_MAX_MANIFOLD_POINTS];
     /* 窄相分离轴缓存（独立开放寻址表，不占用 manifold_pool 的计数） */
     PCoreSepAxisEntry sep_cache[PCORE_SEP_CACHE_BUCKETS];
     int sep_stamp;

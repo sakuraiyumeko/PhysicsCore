@@ -21,6 +21,8 @@ enum
 
 /* 时钟一律走平台层（pcore_platform.h）：默认 QPC / CLOCK_MONOTONIC / timespec_get，
    也可以由 pcore_sdk_set_clock 注入。这里只保留一个转发，方便世界内统一调用。 */
+static void build_contact_cache(PCoreWorld *w);
+
 static inline double world_now_us(const PCoreWorld *w)
 {
     return pcore_platform_clock_us(w->clock_hook, w->clock_ctx);
@@ -711,6 +713,63 @@ static void build_solver_inertia(PCoreWorld *w)
         si->iyz = ax[0].y * ax[0].z * ix + ax[1].y * ax[1].z * iy + ax[2].y * ax[2].z * iz;
         si->inv_mass = 1.0 / b->mass;
         si->pad = 0.0;
+    }
+}
+
+/* 预计算每个活跃接触点的力臂与动量空间有效质量分母。
+   速度迭代期间刚体位置不变（位置更新发生在 pos_solver），所以这两个量整帧有效。
+
+   分母口径严格照抄 4d1a1d6 的 eval_dir_terms：
+     双体：(ma + mb) + ma*mb*(rot_a + rot_b)
+     单体：1 + m*rot
+   rot = (r×dir)·I_world^-1·(r×dir)，锁定侧力臂为 0 → rot 项整个消失。
+   锁定方向按拓扑层固定：la < lb 锁 A、lb < la 锁 B（与主循环分派一致）。 */
+static void build_contact_cache(PCoreWorld *w)
+{
+    for (int si = 0; si < w->solve_count; ++si)
+    {
+        int k = w->solve_order[si];
+        PCoreManifold *m = &w->manifolds[k];
+        PCoreBody *a = &w->bodies[m->body_a];
+        PCoreBody *b = (m->body_b >= 0) ? &w->bodies[m->body_b] : NULL;
+        bool a_dyn = (a->mass > 0.0);
+        bool b_dyn = (b && b->mass > 0.0);
+        const PCoreSolverInertia *si_a = a_dyn ? &w->solver_inertia[m->body_a] : NULL;
+        const PCoreSolverInertia *si_b = b_dyn ? &w->solver_inertia[m->body_b] : NULL;
+        int la = (m->body_b < 0) ? 0 : w->layer[m->body_a];
+        int lb = (m->body_b < 0) ? 0 : w->layer[m->body_b];
+        bool lock_a = (la < lb);
+        bool lock_b = (lb < la);
+        for (int i = 0; i < m->point_count && i < PCORE_MAX_MANIFOLD_POINTS; ++i)
+        {
+            PCoreContactCache *c = &w->contact_cache[(k * PCORE_MAX_MANIFOLD_POINTS) + i];
+            c->r_a = a_dyn ? v3_sub(m->points[i].world_pt, a->pos) : (Vec3){0.0, 0.0, 0.0};
+            c->r_b = b_dyn ? v3_sub(m->points[i].world_pt, b->pos) : (Vec3){0.0, 0.0, 0.0};
+            const Vec3 dirs[3] = {m->normal, m->tangent1, m->tangent2};
+            double *free_out[3] = {&c->denom_free_n, &c->denom_free_t1, &c->denom_free_t2};
+            double *lock_out[3] = {&c->denom_lock_n, &c->denom_lock_t1, &c->denom_lock_t2};
+            for (int d = 0; d < 3; ++d)
+            {
+                double ra = a_dyn ? pcore_inertia_rot_term(si_a, c->r_a, dirs[d]) : 0.0;
+                double rb = b_dyn ? pcore_inertia_rot_term(si_b, c->r_b, dirs[d]) : 0.0;
+                if (a_dyn && b_dyn)
+                {
+                    *free_out[d] = (a->mass + b->mass) + (a->mass * b->mass) * (ra + rb);
+                    /* 锁定侧力臂为 0 → 它的 rot 项消失 */
+                    *lock_out[d] = (a->mass + b->mass) + (a->mass * b->mass) * ((lock_a ? 0.0 : ra) + (lock_b ? 0.0 : rb));
+                }
+                else if (a_dyn)
+                {
+                    *free_out[d] = 1.0 + a->mass * ra;
+                    *lock_out[d] = 1.0 + a->mass * (lock_a ? 0.0 : ra);
+                }
+                else
+                {
+                    *free_out[d] = 1.0 + b->mass * rb;
+                    *lock_out[d] = 1.0 + b->mass * (lock_b ? 0.0 : rb);
+                }
+            }
+        }
     }
 }
 
@@ -1522,8 +1581,9 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
     island_wake_pass(w);
     sort_manifolds_by_layer(w);
 
-    /* 世界逆惯量缓存：速度迭代与冲击传播共用，位置迭代不需要（纯平动） */
+    /* 世界逆惯量缓存 + 接触点预计算：速度迭代与冲击传播共用，位置迭代不需要 */
     build_solver_inertia(w);
+    build_contact_cache(w);
     /* 热启动：接触与关节都在速度迭代之前把上帧冲量衰减后施加回去 */
     for (int si = 0; si < w->solve_count; ++si)
     {
@@ -1545,8 +1605,9 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
         {
             if (iter >= (int)w->solve_iter[si])
                 continue; /* 小岛降低迭代轮数 */
-            pcore_pair_solve_velocity(w->bodies, w->solver_inertia, &w->manifolds[w->solve_order[si]],
-                                      restitution_slop);
+            pcore_pair_solve_velocity(w->bodies, w->solver_inertia,
+                                      &w->contact_cache[w->solve_order[si] * PCORE_MAX_MANIFOLD_POINTS],
+                                      &w->manifolds[w->solve_order[si]], restitution_slop);
         }
         for (int j = 0; j < w->joint_count; ++j)
         {
@@ -1566,12 +1627,13 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
             PCoreManifold *m = &w->manifolds[w->solve_order[si]];
             int la = (m->body_b < 0) ? 0 : w->layer[m->body_a];
             int lb = (m->body_b < 0) ? 0 : w->layer[m->body_b];
+            const PCoreContactCache *cc = &w->contact_cache[w->solve_order[si] * PCORE_MAX_MANIFOLD_POINTS];
             if (la < lb)
-                pcore_pair_solve_velocity_shock(w->bodies, w->solver_inertia, m, restitution_slop, true, false);
+                pcore_pair_solve_velocity_shock(w->bodies, w->solver_inertia, cc, m, restitution_slop, true, false);
             else if (lb < la)
-                pcore_pair_solve_velocity_shock(w->bodies, w->solver_inertia, m, restitution_slop, false, true);
+                pcore_pair_solve_velocity_shock(w->bodies, w->solver_inertia, cc, m, restitution_slop, false, true);
             else
-                pcore_pair_solve_velocity(w->bodies, w->solver_inertia, m, restitution_slop);
+                pcore_pair_solve_velocity(w->bodies, w->solver_inertia, cc, m, restitution_slop);
         }
     }
     PCORE_PROF_MARK(t_vel_solver);
