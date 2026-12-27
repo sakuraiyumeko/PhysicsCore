@@ -148,9 +148,9 @@ static Row run_scale(int n_bodies, int frames)
     /* 统计处于接触中的刚体数 */
     int touched[PCORE_MAX_BODIES] = {0};
     int cnt = 0;
-    for (int m = 0; m < w->manifold_count; ++m)
+    for (int m = 0; m < w->contacts.count; ++m)
     {
-        int a = w->manifolds[m].body_a, b = w->manifolds[m].body_b;
+        int a = w->contacts.manifolds[m].body_a, b = w->contacts.manifolds[m].body_b;
         if (a >= 0 && a < PCORE_MAX_BODIES && !touched[a])
         {
             touched[a] = 1;
@@ -163,10 +163,10 @@ static Row run_scale(int n_bodies, int frames)
         }
     }
     r.contact_bodies = cnt;
-    r.manifolds = w->manifold_count;
-    r.islands = w->island_count;
-    r.solve_count = w->solve_count;
-    r.skips = w->skip_manifold_solves;
+    r.manifolds = w->contacts.count;
+    r.islands = w->islands.island_count;
+    r.solve_count = w->islands.solve_count;
+    r.skips = w->islands.skip_manifold_solves;
     pcore_sdk_destroy_world(w);
     return r;
 }

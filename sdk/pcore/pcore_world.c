@@ -44,10 +44,10 @@ static int manifold_lookup(const PCoreWorld *w, int body_a, int body_b, int plan
     unsigned int h = manifold_hash_of(body_a, body_b, plane);
     for (int i = 0; i < PCORE_MANIFOLD_HASH_BUCKETS; ++i)
     {
-        int slot = w->manifold_hash[(h + i) & mask];
+        int slot = w->contacts.hash[(h + i) & mask];
         if (slot < 0)
             return PCORE_INVALID_INDEX;
-        const PCoreManifold *m = &w->manifold_pool[slot];
+        const PCoreManifold *m = &w->contacts.pool[slot];
         if (m->body_a == body_a && m->body_b == body_b && m->plane_idx == plane)
             return slot;
     }
@@ -57,14 +57,14 @@ static int manifold_lookup(const PCoreWorld *w, int body_a, int body_b, int plan
 static void manifold_hash_insert(PCoreWorld *w, int slot)
 {
     unsigned int mask = PCORE_MANIFOLD_HASH_BUCKETS - 1;
-    const PCoreManifold *m = &w->manifold_pool[slot];
+    const PCoreManifold *m = &w->contacts.pool[slot];
     unsigned int h = manifold_hash_of(m->body_a, m->body_b, m->plane_idx);
     for (int i = 0; i < PCORE_MANIFOLD_HASH_BUCKETS; ++i)
     {
         unsigned int idx = (h + i) & mask;
-        if (w->manifold_hash[idx] < 0)
+        if (w->contacts.hash[idx] < 0)
         {
-            w->manifold_hash[idx] = slot;
+            w->contacts.hash[idx] = slot;
             return;
         }
     }
@@ -72,8 +72,8 @@ static void manifold_hash_insert(PCoreWorld *w, int slot)
 
 static void manifold_rebuild_hash(PCoreWorld *w)
 {
-    memset(w->manifold_hash, 0xFF, sizeof(w->manifold_hash));
-    for (int i = 0; i < w->manifold_count; ++i)
+    memset(w->contacts.hash, 0xFF, sizeof(w->contacts.hash));
+    for (int i = 0; i < w->contacts.count; ++i)
         manifold_hash_insert(w, i);
 }
 
@@ -147,15 +147,15 @@ static void manifold_merge(PCoreWorld *w, const PCoreManifold *fresh)
     int slot = manifold_lookup(w, fresh->body_a, fresh->body_b, fresh->plane_idx);
     if (slot < 0)
     {
-        if (w->manifold_count >= PCORE_MANIFOLD_POOL_CAP)
+        if (w->contacts.count >= PCORE_MANIFOLD_POOL_CAP)
         {
-            w->manifold_overflow_count++; /* 池满：这条碰撞被丢弃，必须可观测 */
+            w->contacts.overflow_count++; /* 池满：这条碰撞被丢弃，必须可观测 */
             return;
         }
-        slot = w->manifold_count++;
-        w->manifold_pool[slot] = *fresh;
-        PCoreManifold *m = &w->manifold_pool[slot];
-        PCoreManifoldMeta *meta = &w->manifold_meta[slot];
+        slot = w->contacts.count++;
+        w->contacts.pool[slot] = *fresh;
+        PCoreManifold *m = &w->contacts.pool[slot];
+        PCoreManifoldMeta *meta = &w->contacts.meta[slot];
         for (int i = 0; i < m->point_count; ++i)
         {
             m->points[i].acc_jn = 0.0;
@@ -164,13 +164,13 @@ static void manifold_merge(PCoreWorld *w, const PCoreManifold *fresh)
             m->points[i].acc_push = 0.0;
             point_capture_anchors(w, m, &m->points[i], &meta->points[i]);
         }
-        w->manifold_seen[slot] = 1;
+        w->contacts.seen[slot] = 1;
         manifold_hash_insert(w, slot);
         return;
     }
 
-    PCoreManifold *m = &w->manifold_pool[slot];
-    w->manifold_seen[slot] = 1;
+    PCoreManifold *m = &w->contacts.pool[slot];
+    w->contacts.seen[slot] = 1;
     /* 法线/切向/材质以本帧窄相为准 */
     m->normal = fresh->normal;
     m->tangent1 = fresh->tangent1;
@@ -182,7 +182,7 @@ static void manifold_merge(PCoreWorld *w, const PCoreManifold *fresh)
     PCoreContactPoint cand[PCORE_MAX_MANIFOLD_POINTS * 2];
     PCoreContactPointMeta cand_meta[PCORE_MAX_MANIFOLD_POINTS * 2];
     int cand_n = 0;
-    PCoreManifoldMeta *meta = &w->manifold_meta[slot];
+    PCoreManifoldMeta *meta = &w->contacts.meta[slot];
 
     /* 1) 旧点：用锚点重建，失效的剔除 */
     for (int i = 0; i < m->point_count && cand_n < (int)(sizeof(cand) / sizeof(cand[0])); ++i)
@@ -248,19 +248,19 @@ static void manifold_merge(PCoreWorld *w, const PCoreManifold *fresh)
 /* 帧末压实：只留下这一帧被命中的流形，重建哈希，清 seen */
 static void manifold_compact(PCoreWorld *w)
 {
-    const int before = w->manifold_count;
+    const int before = w->contacts.count;
     int n = 0;
-    for (int i = 0; i < w->manifold_count; ++i)
+    for (int i = 0; i < w->contacts.count; ++i)
     {
-        if (w->manifold_seen[i] && w->manifold_pool[i].point_count > 0)
+        if (w->contacts.seen[i] && w->contacts.pool[i].point_count > 0)
         {
-            w->manifold_pool[n] = w->manifold_pool[i];
-            w->manifold_meta[n] = w->manifold_meta[i]; /* 锚点必须跟着槽位一起走 */
+            w->contacts.pool[n] = w->contacts.pool[i];
+            w->contacts.meta[n] = w->contacts.meta[i]; /* 锚点必须跟着槽位一起走 */
             n++;
         }
     }
-    w->manifold_count = n;
-    memset(w->manifold_seen, 0, sizeof(w->manifold_seen));
+    w->contacts.count = n;
+    memset(w->contacts.seen, 0, sizeof(w->contacts.seen));
     /* 没有流形被丢弃 => 没有任何槽位前移 => manifold_hash 里的下标仍然全部有效，
        重建纯属白烧（N=4000 时 rebuild_hash 单帧约 12 万 cycles）。
        只清 seen，逐位一致。 */
@@ -273,17 +273,17 @@ static void manifold_compact(PCoreWorld *w)
 static void manifold_remove_body(PCoreWorld *w, int body_idx)
 {
     int n = 0;
-    for (int i = 0; i < w->manifold_count; ++i)
+    for (int i = 0; i < w->contacts.count; ++i)
     {
-        PCoreManifold *m = &w->manifold_pool[i];
+        PCoreManifold *m = &w->contacts.pool[i];
         if (m->body_a == body_idx || m->body_b == body_idx)
             continue;
-        w->manifold_pool[n] = *m;
-        w->manifold_meta[n] = w->manifold_meta[i];
+        w->contacts.pool[n] = *m;
+        w->contacts.meta[n] = w->contacts.meta[i];
         n++;
     }
-    w->manifold_count = n;
-    memset(w->manifold_seen, 0, sizeof(w->manifold_seen));
+    w->contacts.count = n;
+    memset(w->contacts.seen, 0, sizeof(w->contacts.seen));
     manifold_rebuild_hash(w);
 }
 
@@ -293,7 +293,7 @@ static void manifold_mark_seen(PCoreWorld *w, int body_a, int body_b, int plane)
 {
     int slot = manifold_lookup(w, body_a, body_b, plane);
     if (slot >= 0)
-        w->manifold_seen[slot] = 1;
+        w->contacts.seen[slot] = 1;
 }
 
 /* ---------- 窄相分离轴缓存（独立开放寻址表） ----------
@@ -314,7 +314,7 @@ static PCoreSepAxisEntry *sep_cache_lookup(PCoreWorld *w, int a, int b)
     unsigned int h = sep_cache_hash(a, b);
     for (int i = 0; i < PCORE_SEP_CACHE_PROBE; ++i)
     {
-        PCoreSepAxisEntry *e = &w->sep_cache[(h + i) & mask];
+        PCoreSepAxisEntry *e = &w->contacts.sep[(h + i) & mask];
         if (e->body_a == -1)
             return NULL; /* 真空槽：这条探测链后面不可能再有同键 */
         if (e->body_a == PCORE_SEP_CACHE_TOMBSTONE)
@@ -329,10 +329,10 @@ static void sep_cache_store(PCoreWorld *w, int a, int b, Vec3 axis)
 {
     unsigned int mask = PCORE_SEP_CACHE_BUCKETS - 1;
     unsigned int h = sep_cache_hash(a, b);
-    PCoreSepAxisEntry *victim = &w->sep_cache[h & mask];
+    PCoreSepAxisEntry *victim = &w->contacts.sep[h & mask];
     for (int i = 0; i < PCORE_SEP_CACHE_PROBE; ++i)
     {
-        PCoreSepAxisEntry *e = &w->sep_cache[(h + i) & mask];
+        PCoreSepAxisEntry *e = &w->contacts.sep[(h + i) & mask];
         if (e->body_a == a && e->body_b == b)
         {
             victim = e;
@@ -348,15 +348,15 @@ static void sep_cache_store(PCoreWorld *w, int a, int b, Vec3 axis)
     }
     victim->body_a = a;
     victim->body_b = b;
-    victim->stamp = w->sep_stamp;
+    victim->stamp = w->contacts.sep_stamp;
     victim->axis = axis;
 }
 
 static void sep_cache_clear_all(PCoreWorld *w)
 {
     /* 全 0xFF：body_a 变成 -1 就是空槽，axis 的位模式不会被读到 */
-    memset(w->sep_cache, 0xFF, sizeof(w->sep_cache));
-    w->sep_stamp = 0;
+    memset(w->contacts.sep, 0xFF, sizeof(w->contacts.sep));
+    w->contacts.sep_stamp = 0;
 }
 
 static void sep_cache_clear_body(PCoreWorld *w, int body_idx)
@@ -365,10 +365,10 @@ static void sep_cache_clear_body(PCoreWorld *w, int body_idx)
     {
         /* 写墓碑而不是 -1：直接置空会把这之后的所有探测链截断。
            注意 body_b 也要清掉，避免墓碑槽的残留键被误判成"同类键"。 */
-        if (w->sep_cache[i].body_a == body_idx || w->sep_cache[i].body_b == body_idx)
+        if (w->contacts.sep[i].body_a == body_idx || w->contacts.sep[i].body_b == body_idx)
         {
-            w->sep_cache[i].body_a = PCORE_SEP_CACHE_TOMBSTONE;
-            w->sep_cache[i].body_b = -1;
+            w->contacts.sep[i].body_a = PCORE_SEP_CACHE_TOMBSTONE;
+            w->contacts.sep[i].body_b = -1;
         }
     }
 }
@@ -498,63 +498,63 @@ static void build_layers(PCoreWorld *w)
     {
         if (w->bodies[i].active && w->bodies[i].mass <= 0.0)
         {
-            w->layer[i] = 0;
-            w->layer_queue[tail++] = i;
+            w->islands.layer[i] = 0;
+            w->islands.layer_queue[tail++] = i;
         }
         else
         {
-            w->layer[i] = PCORE_INVALID_INDEX;
+            w->islands.layer[i] = PCORE_INVALID_INDEX;
         }
     }
 
     /* 邻接用"流形两端"的线性扫描太慢，这里改成按体索引桶 + 两遍扫描：
        先把每个刚体参与的第一个流形建成链表头，再顺着链表扩展。 */
     for (int i = 0; i <= w->body_count; ++i)
-        w->layer_head[i] = PCORE_INVALID_INDEX;
-    for (int k = 0; k < w->manifold_count; ++k)
+        w->islands.layer_head[i] = PCORE_INVALID_INDEX;
+    for (int k = 0; k < w->contacts.count; ++k)
     {
-        PCoreManifold *m = &w->manifold_pool[k];
+        PCoreManifold *m = &w->contacts.pool[k];
         if (m->body_b < 0)
             continue; /* 平面在下面单独处理 */
-        w->layer_next[k * 2 + 0] = w->layer_head[m->body_a];
-        w->layer_head[m->body_a] = k * 2 + 0;
-        w->layer_next[k * 2 + 1] = w->layer_head[m->body_b];
-        w->layer_head[m->body_b] = k * 2 + 1;
+        w->islands.layer_next[k * 2 + 0] = w->islands.layer_head[m->body_a];
+        w->islands.layer_head[m->body_a] = k * 2 + 0;
+        w->islands.layer_next[k * 2 + 1] = w->islands.layer_head[m->body_b];
+        w->islands.layer_head[m->body_b] = k * 2 + 1;
     }
 
     /* 平面流形：直接给第 1 层 */
-    for (int k = 0; k < w->manifold_count; ++k)
+    for (int k = 0; k < w->contacts.count; ++k)
     {
-        PCoreManifold *m = &w->manifold_pool[k];
-        if (m->body_b < 0 && w->layer[m->body_a] < 0)
+        PCoreManifold *m = &w->contacts.pool[k];
+        if (m->body_b < 0 && w->islands.layer[m->body_a] < 0)
         {
-            w->layer[m->body_a] = 1;
-            w->layer_queue[tail++] = m->body_a;
+            w->islands.layer[m->body_a] = 1;
+            w->islands.layer_queue[tail++] = m->body_a;
         }
     }
 
     while (head < tail && tail < PCORE_MAX_BODIES)
     {
-        int idx = w->layer_queue[head++];
-        int base = w->layer[idx];
-        for (int e = w->layer_head[idx]; e >= 0; e = w->layer_next[e])
+        int idx = w->islands.layer_queue[head++];
+        int base = w->islands.layer[idx];
+        for (int e = w->islands.layer_head[idx]; e >= 0; e = w->islands.layer_next[e])
         {
             int k = e / 2;
-            PCoreManifold *m = &w->manifold_pool[k];
+            PCoreManifold *m = &w->contacts.pool[k];
             int other = (m->body_a == idx) ? m->body_b : m->body_a;
             if (other < 0 || other >= w->body_count)
                 continue;
-            if (w->layer[other] < 0)
+            if (w->islands.layer[other] < 0)
             {
-                w->layer[other] = base + 1;
-                w->layer_queue[tail++] = other;
+                w->islands.layer[other] = base + 1;
+                w->islands.layer_queue[tail++] = other;
             }
         }
     }
 
     for (int i = 0; i < w->body_count; ++i)
-        if (w->bodies[i].active && w->bodies[i].mass > 0.0 && w->layer[i] < 0)
-            w->layer[i] = 1;
+        if (w->bodies[i].active && w->bodies[i].mass > 0.0 && w->islands.layer[i] < 0)
+            w->islands.layer[i] = 1;
 }
 
 /* ---------- 睡眠接地审计：有根支撑可达性 ----------
@@ -570,12 +570,12 @@ static void build_layers(PCoreWorld *w)
    **必须在 build_layers 之后调用**。复杂度 O(V + 流形 + 关节)，预分配队列，零动态分配。 */
 static void build_sleep_support(PCoreWorld *w)
 {
-    unsigned char *rooted = w->sleep_rooted;
-    memset(rooted, 0, sizeof(w->sleep_rooted));
+    unsigned char *rooted = w->islands.sleep_rooted;
+    memset(rooted, 0, sizeof(w->islands.sleep_rooted));
 
     /* 关节邻接（每根关节两端各一个节点，链表头按体索引） */
     for (int i = 0; i <= w->body_count; ++i)
-        w->joint_head[i] = PCORE_INVALID_INDEX;
+        w->islands.joint_head[i] = PCORE_INVALID_INDEX;
     int je = 0;
     for (int j = 0; j < w->joint_count; ++j)
     {
@@ -586,10 +586,10 @@ static void build_sleep_support(PCoreWorld *w)
             continue;
         if (je + 2 > PCORE_MAX_JOINTS * 2)
             break;
-        w->joint_next[je] = w->joint_head[jt->body_a];
-        w->joint_head[jt->body_a] = je++;
-        w->joint_next[je] = w->joint_head[jt->body_b];
-        w->joint_head[jt->body_b] = je++;
+        w->islands.joint_next[je] = w->islands.joint_head[jt->body_a];
+        w->islands.joint_head[jt->body_a] = je++;
+        w->islands.joint_next[je] = w->islands.joint_head[jt->body_b];
+        w->islands.joint_head[jt->body_b] = je++;
     }
 
     int head = 0;
@@ -600,36 +600,36 @@ static void build_sleep_support(PCoreWorld *w)
         if (w->bodies[i].active && w->bodies[i].mass <= 0.0)
         {
             rooted[i] = 1;
-            w->sleep_queue[tail++] = i;
+            w->islands.sleep_queue[tail++] = i;
         }
     }
     /* 根 2：无限平面接触（平面流形的 body_b == -1，不占邻接表槽位） */
-    for (int k = 0; k < w->manifold_count; ++k)
+    for (int k = 0; k < w->contacts.count; ++k)
     {
-        const PCoreManifold *m = &w->manifold_pool[k];
+        const PCoreManifold *m = &w->contacts.pool[k];
         if (m->body_b >= 0)
             continue;
         if (m->body_a >= 0 && m->body_a < w->body_count && !rooted[m->body_a])
         {
             rooted[m->body_a] = 1;
-            w->sleep_queue[tail++] = m->body_a;
+            w->islands.sleep_queue[tail++] = m->body_a;
         }
     }
 
     while (head < tail)
     {
-        int idx = w->sleep_queue[head++];
-        for (int e = w->layer_head[idx]; e >= 0; e = w->layer_next[e])
+        int idx = w->islands.sleep_queue[head++];
+        for (int e = w->islands.layer_head[idx]; e >= 0; e = w->islands.layer_next[e])
         {
-            const PCoreManifold *m = &w->manifold_pool[e / 2];
+            const PCoreManifold *m = &w->contacts.pool[e / 2];
             int other = (m->body_a == idx) ? m->body_b : m->body_a;
             if (other < 0 || other >= w->body_count || rooted[other])
                 continue;
             rooted[other] = 1;
             if (tail < PCORE_MAX_BODIES)
-                w->sleep_queue[tail++] = other;
+                w->islands.sleep_queue[tail++] = other;
         }
-        for (int e = w->joint_head[idx]; e >= 0; e = w->joint_next[e])
+        for (int e = w->islands.joint_head[idx]; e >= 0; e = w->islands.joint_next[e])
         {
             const PCoreJoint *jt = &w->joints[e / 2];
             int other = (jt->body_a == idx) ? jt->body_b : jt->body_a;
@@ -637,7 +637,7 @@ static void build_sleep_support(PCoreWorld *w)
                 continue;
             rooted[other] = 1;
             if (tail < PCORE_MAX_BODIES)
-                w->sleep_queue[tail++] = other;
+                w->islands.sleep_queue[tail++] = other;
         }
     }
 }
@@ -650,7 +650,7 @@ static void sleep_support_wake(PCoreWorld *w)
     for (int i = 0; i < w->body_count; ++i)
     {
         const PCoreBody *b = &w->bodies[i];
-        if (b->active && b->mass > 0.0 && b->sleeping && !w->sleep_rooted[i])
+        if (b->active && b->mass > 0.0 && b->sleeping && !w->islands.sleep_rooted[i])
         {
             any_stranded = true;
             break;
@@ -660,11 +660,11 @@ static void sleep_support_wake(PCoreWorld *w)
         return;
 
     /* 先清冲量：命中的是"两侧都在悬空分量里"的流形（含刚被摘掉支撑的接触） */
-    for (int k = 0; k < w->manifold_count; ++k)
+    for (int k = 0; k < w->contacts.count; ++k)
     {
-        PCoreManifold *m = &w->manifold_pool[k];
-        bool rooted_a = (m->body_a >= 0 && m->body_a < w->body_count && w->sleep_rooted[m->body_a]);
-        bool rooted_b = (m->body_b < 0) ? true : (m->body_b < w->body_count && w->sleep_rooted[m->body_b]);
+        PCoreManifold *m = &w->contacts.pool[k];
+        bool rooted_a = (m->body_a >= 0 && m->body_a < w->body_count && w->islands.sleep_rooted[m->body_a]);
+        bool rooted_b = (m->body_b < 0) ? true : (m->body_b < w->body_count && w->islands.sleep_rooted[m->body_b]);
         if (rooted_a && rooted_b)
             continue;
         for (int p = 0; p < m->point_count; ++p)
@@ -677,7 +677,7 @@ static void sleep_support_wake(PCoreWorld *w)
     for (int i = 0; i < w->body_count; ++i)
     {
         PCoreBody *b = &w->bodies[i];
-        if (!b->active || b->mass <= 0.0 || !b->sleeping || w->sleep_rooted[i])
+        if (!b->active || b->mass <= 0.0 || !b->sleeping || w->islands.sleep_rooted[i])
             continue;
         b->sleeping = false;
         b->sleep_timer = 0.0;
@@ -689,44 +689,44 @@ static void sleep_support_wake(PCoreWorld *w)
 static void sort_manifolds_by_layer(PCoreWorld *w)
 {
     int n = 0;
-    for (int k = 0; k < w->manifold_count; ++k)
+    for (int k = 0; k < w->contacts.count; ++k)
     {
-        const PCoreManifold *m = &w->manifold_pool[k];
+        const PCoreManifold *m = &w->contacts.pool[k];
         /* 整岛同睡：一对流形要么两侧都醒、要么两侧都睡（唤醒在求解器前做过了） */
         if (w->bodies[m->body_a].sleeping)
             continue;
-        w->solve_order[n++] = k;
+        w->islands.solve_order[n++] = k;
     }
-    w->solve_count = n;
+    w->islands.solve_count = n;
     for (int i = 1; i < n; ++i)
     {
-        int k = w->solve_order[i];
-        PCoreManifold *mk = &w->manifold_pool[k];
-        int kk = (mk->body_b < 0) ? 0 : ((w->layer[mk->body_a] < w->layer[mk->body_b]) ? w->layer[mk->body_a]
-                                                                                        : w->layer[mk->body_b]);
+        int k = w->islands.solve_order[i];
+        PCoreManifold *mk = &w->contacts.pool[k];
+        int kk = (mk->body_b < 0) ? 0 : ((w->islands.layer[mk->body_a] < w->islands.layer[mk->body_b]) ? w->islands.layer[mk->body_a]
+                                                                                        : w->islands.layer[mk->body_b]);
         int j = i - 1;
         while (j >= 0)
         {
-            PCoreManifold *mj = &w->manifold_pool[w->solve_order[j]];
+            PCoreManifold *mj = &w->contacts.pool[w->islands.solve_order[j]];
             int jk = (mj->body_b < 0) ? 0
-                                      : ((w->layer[mj->body_a] < w->layer[mj->body_b]) ? w->layer[mj->body_a]
-                                                                                        : w->layer[mj->body_b]);
+                                      : ((w->islands.layer[mj->body_a] < w->islands.layer[mj->body_b]) ? w->islands.layer[mj->body_a]
+                                                                                        : w->islands.layer[mj->body_b]);
             if (jk <= kk)
                 break;
-            w->solve_order[j + 1] = w->solve_order[j];
+            w->islands.solve_order[j + 1] = w->islands.solve_order[j];
             j--;
         }
-        w->solve_order[j + 1] = k;
+        w->islands.solve_order[j + 1] = k;
     }
     /* 迭代轮数、冲击遍数与所属岛根按"该流形所属动态刚体的岛"取，静态一侧不参与决定 */
     for (int i = 0; i < n; ++i)
     {
-        const PCoreManifold *m = &w->manifold_pool[w->solve_order[i]];
+        const PCoreManifold *m = &w->contacts.pool[w->islands.solve_order[i]];
         int owner = (w->bodies[m->body_a].mass > 0.0) ? m->body_a : m->body_b;
-        int root = (owner >= 0) ? w->isl_root[owner] : 0;
-        w->solve_iter[i] = (unsigned char)w->isl_iter_limit[root];
-        w->solve_shock[i] = (unsigned char)w->isl_shock_limit[root];
-        w->solve_root[i] = root;
+        int root = (owner >= 0) ? w->islands.root[owner] : 0;
+        w->islands.solve_iter[i] = (unsigned char)w->islands.iter_limit[root];
+        w->islands.solve_shock[i] = (unsigned char)w->islands.shock_limit[root];
+        w->islands.solve_root[i] = root;
     }
 }
 
@@ -767,31 +767,31 @@ static void build_islands(PCoreWorld *w, int solver_iterations)
 {
     for (int i = 0; i < w->body_count; ++i)
     {
-        w->isl_parent[i] = i;
-        w->isl_rank[i] = 0;
-        w->isl_root[i] = i;
-        w->isl_size[i] = 0;
-        w->isl_max_layer[i] = 0;
-        w->isl_iter_limit[i] = solver_iterations;
-        w->isl_shock_limit[i] = PCORE_SHOCK_PASSES_MIN;
-        w->isl_sleep_ok[i] = 0;
-        w->isl_has_joint[i] = 0;
-        w->isl_has_drive[i] = 0;
-        w->isl_max_delta[i] = 0.0;
-        w->isl_quiet_streak[i] = 0;
-        w->isl_converged[i] = 0;
-        w->isl_max_pen[i] = 0.0;
+        w->islands.parent[i] = i;
+        w->islands.rank[i] = 0;
+        w->islands.root[i] = i;
+        w->islands.size[i] = 0;
+        w->islands.max_layer[i] = 0;
+        w->islands.iter_limit[i] = solver_iterations;
+        w->islands.shock_limit[i] = PCORE_SHOCK_PASSES_MIN;
+        w->islands.sleep_ok[i] = 0;
+        w->islands.has_joint[i] = 0;
+        w->islands.has_drive[i] = 0;
+        w->islands.max_delta[i] = 0.0;
+        w->islands.quiet_streak[i] = 0;
+        w->islands.converged[i] = 0;
+        w->islands.max_pen[i] = 0.0;
     }
     for (int j = 0; j < PCORE_MAX_JOINTS; ++j)
-        w->joint_isl_root[j] = PCORE_INVALID_INDEX;
-    for (int k = 0; k < w->manifold_count; ++k)
+        w->islands.joint_root[j] = PCORE_INVALID_INDEX;
+    for (int k = 0; k < w->contacts.count; ++k)
     {
-        const PCoreManifold *m = &w->manifold_pool[k];
+        const PCoreManifold *m = &w->contacts.pool[k];
         if (m->body_b < 0)
             continue;
         if (w->bodies[m->body_a].mass <= 0.0 || w->bodies[m->body_b].mass <= 0.0)
             continue;
-        uf_union(w->isl_parent, w->isl_rank, m->body_a, m->body_b);
+        uf_union(w->islands.parent, w->islands.rank, m->body_a, m->body_b);
     }
     for (int j = 0; j < w->joint_count; ++j)
     {
@@ -800,26 +800,26 @@ static void build_islands(PCoreWorld *w, int solver_iterations)
             continue;
         if (w->bodies[jt->body_a].mass <= 0.0 || w->bodies[jt->body_b].mass <= 0.0)
             continue;
-        uf_union(w->isl_parent, w->isl_rank, jt->body_a, jt->body_b);
+        uf_union(w->islands.parent, w->islands.rank, jt->body_a, jt->body_b);
     }
-    w->island_count = 0;
-    w->isl_root_count = 0;
+    w->islands.island_count = 0;
+    w->islands.root_count = 0;
     for (int i = 0; i < w->body_count; ++i)
     {
         if (!w->bodies[i].active || w->bodies[i].mass <= 0.0)
             continue;
-        int r = uf_find(w->isl_parent, i);
-        w->isl_root[i] = r;
-        if (w->isl_size[r] == 0)
+        int r = uf_find(w->islands.parent, i);
+        w->islands.root[i] = r;
+        if (w->islands.size[r] == 0)
         {
-            w->island_count++;
+            w->islands.island_count++;
             /* 紧凑根列表：清残差 / 判收敛只遍历这些根 */
-            if (w->isl_root_count < PCORE_MAX_BODIES)
-                w->isl_roots[w->isl_root_count++] = r;
+            if (w->islands.root_count < PCORE_MAX_BODIES)
+                w->islands.roots[w->islands.root_count++] = r;
         }
-        w->isl_size[r]++;
-        if (w->layer[i] > w->isl_max_layer[r])
-            w->isl_max_layer[r] = w->layer[i];
+        w->islands.size[r]++;
+        if (w->islands.layer[i] > w->islands.max_layer[r])
+            w->islands.max_layer[r] = w->islands.layer[i];
     }
     /* ---- 关节 -> 岛归属 ----
        动态↔动态：已在上面 union 过，归属就是 isl_root[body_a]。
@@ -838,36 +838,36 @@ static void build_islands(PCoreWorld *w, int solver_iterations)
         int owner = a_dyn ? jt->body_a : (b_dyn ? jt->body_b : PCORE_INVALID_INDEX);
         if (owner < 0)
             continue; /* 双静态：不归属任何岛 */
-        int root = w->isl_root[owner];
-        w->joint_isl_root[j] = root;
-        w->isl_has_joint[root] = 1;
+        int root = w->islands.root[owner];
+        w->islands.joint_root[j] = root;
+        w->islands.has_joint[root] = 1;
         /* 软弹簧或活跃电机：残差衰减更慢，早退要用更严的阈值 */
         if (jt->frequency_hz > 0.0 || (jt->enable_motor && jt->max_motor_force > 0.0))
-            w->isl_has_drive[root] = 1;
+            w->islands.has_drive[root] = 1;
     }
 
     for (int i = 0; i < w->body_count; ++i)
     {
         if (!w->bodies[i].active || w->bodies[i].mass <= 0.0)
             continue;
-        if (w->isl_root[i] != i)
+        if (w->islands.root[i] != i)
             continue; /* 只处理岛的根 */
-        if (w->isl_size[i] <= 0)
+        if (w->islands.size[i] <= 0)
             continue;
-        int iters = (w->isl_size[i] <= PCORE_ISLAND_SMALL_BODIES) ? PCORE_ISLAND_SMALL_ITERS : solver_iterations;
+        int iters = (w->islands.size[i] <= PCORE_ISLAND_SMALL_BODIES) ? PCORE_ISLAND_SMALL_ITERS : solver_iterations;
         if (iters > solver_iterations)
             iters = solver_iterations;
         if (iters < PCORE_MIN_SOLVER_ITERS)
             iters = PCORE_MIN_SOLVER_ITERS;
-        w->isl_iter_limit[i] = iters;
-        int layers = w->isl_max_layer[i];
+        w->islands.iter_limit[i] = iters;
+        int layers = w->islands.max_layer[i];
         int shock = (layers <= PCORE_ISLAND_DEEP_LAYER) ? PCORE_SHOCK_PASSES_MIN : (layers / 2);
         if (shock < PCORE_SHOCK_PASSES_MIN)
             shock = PCORE_SHOCK_PASSES_MIN;
         if (shock > PCORE_SHOCK_PASSES_MAX)
             shock = PCORE_SHOCK_PASSES_MAX;
-        w->isl_shock_limit[i] = shock;
-        w->isl_sleep_ok[i] = 1;
+        w->islands.shock_limit[i] = shock;
+        w->islands.sleep_ok[i] = 1;
     }
 }
 
@@ -879,7 +879,7 @@ static void build_solver_inertia(PCoreWorld *w)
     for (int i = 0; i < w->body_count; ++i)
     {
         const PCoreBody *b = &w->bodies[i];
-        PCoreSolverInertia *si = &w->solver_inertia[i];
+        PCoreSolverInertia *si = &w->islands.inertia[i];
         if (!b->active || b->sleeping || b->mass <= 0.0)
         {
             memset(si, 0, sizeof(*si));
@@ -909,23 +909,23 @@ static void build_solver_inertia(PCoreWorld *w)
    锁定方向按拓扑层固定：la < lb 锁 A、lb < la 锁 B（与主循环分派一致）。 */
 static void build_contact_cache(PCoreWorld *w)
 {
-    for (int si = 0; si < w->solve_count; ++si)
+    for (int si = 0; si < w->islands.solve_count; ++si)
     {
-        int k = w->solve_order[si];
-        PCoreManifold *m = &w->manifolds[k];
+        int k = w->islands.solve_order[si];
+        PCoreManifold *m = &w->contacts.manifolds[k];
         PCoreBody *a = &w->bodies[m->body_a];
         PCoreBody *b = (m->body_b >= 0) ? &w->bodies[m->body_b] : NULL;
         bool a_dyn = (a->mass > 0.0);
         bool b_dyn = (b && b->mass > 0.0);
-        const PCoreSolverInertia *si_a = a_dyn ? &w->solver_inertia[m->body_a] : NULL;
-        const PCoreSolverInertia *si_b = b_dyn ? &w->solver_inertia[m->body_b] : NULL;
-        int la = (m->body_b < 0) ? 0 : w->layer[m->body_a];
-        int lb = (m->body_b < 0) ? 0 : w->layer[m->body_b];
+        const PCoreSolverInertia *si_a = a_dyn ? &w->islands.inertia[m->body_a] : NULL;
+        const PCoreSolverInertia *si_b = b_dyn ? &w->islands.inertia[m->body_b] : NULL;
+        int la = (m->body_b < 0) ? 0 : w->islands.layer[m->body_a];
+        int lb = (m->body_b < 0) ? 0 : w->islands.layer[m->body_b];
         bool lock_a = (la < lb);
         bool lock_b = (lb < la);
         for (int i = 0; i < m->point_count && i < PCORE_MAX_MANIFOLD_POINTS; ++i)
         {
-            PCoreContactCache *c = &w->contact_cache[(k * PCORE_MAX_MANIFOLD_POINTS) + i];
+            PCoreContactCache *c = &w->contacts.cache[(k * PCORE_MAX_MANIFOLD_POINTS) + i];
             c->r_a = a_dyn ? v3_sub(m->points[i].world_pt, a->pos) : (Vec3){0.0, 0.0, 0.0};
             c->r_b = b_dyn ? v3_sub(m->points[i].world_pt, b->pos) : (Vec3){0.0, 0.0, 0.0};
             const Vec3 dirs[3] = {m->normal, m->tangent1, m->tangent2};
@@ -978,14 +978,14 @@ static void island_wake_pass(PCoreWorld *w)
     {
         if (!w->bodies[i].active || w->bodies[i].mass <= 0.0)
             continue;
-        state[w->isl_root[i]] |= w->bodies[i].sleeping ? 2u : 1u;
+        state[w->islands.root[i]] |= w->bodies[i].sleeping ? 2u : 1u;
     }
     for (int i = 0; i < w->body_count; ++i)
     {
         PCoreBody *b = &w->bodies[i];
         if (!b->active || b->mass <= 0.0 || !b->sleeping)
             continue;
-        if ((state[w->isl_root[i]] & 1u) == 0)
+        if ((state[w->islands.root[i]] & 1u) == 0)
             continue; /* 整岛都睡着，继续保持 */
         b->sleeping = false;
         b->sleep_timer = 0.0;
@@ -1087,36 +1087,36 @@ void pcore_world_init(PCoreWorld *w, double gravity, double medium_density)
     w->plane_count = 0;
     w->joint_count = 0;
     w->free_joint_count = 0;
-    w->manifold_count = 0;
+    w->contacts.count = 0;
     w->gravity = gravity;
     w->medium_density = medium_density;
     pcore_gravity_reset(w);
     /* 持久流形池与持久 SAP 的初始状态 */
-    w->manifolds = w->manifold_pool;
-    w->manifold_count = 0;
-    memset(w->manifold_seen, 0, sizeof(w->manifold_seen));
-    memset(w->manifold_meta, 0, sizeof(w->manifold_meta));
-    memset(w->manifold_hash, 0xFF, sizeof(w->manifold_hash));
+    w->contacts.manifolds = w->contacts.pool;
+    w->contacts.count = 0;
+    memset(w->contacts.seen, 0, sizeof(w->contacts.seen));
+    memset(w->contacts.meta, 0, sizeof(w->contacts.meta));
+    memset(w->contacts.hash, 0xFF, sizeof(w->contacts.hash));
     memset(&w->stats, 0, sizeof(w->stats));
-    memset(w->sap_member, 0, sizeof(w->sap_member));
-    w->sap_count = 0;
+    memset(w->sap.member, 0, sizeof(w->sap.member));
+    w->sap.count = 0;
     /* 分离轴缓存与模拟岛全部失效（槽位会被重新分配） */
     sep_cache_clear_all(w);
-    memset(w->isl_parent, 0, sizeof(w->isl_parent));
-    memset(w->isl_rank, 0, sizeof(w->isl_rank));
-    memset(w->isl_root, 0, sizeof(w->isl_root));
-    memset(w->isl_size, 0, sizeof(w->isl_size));
-    memset(w->isl_max_layer, 0, sizeof(w->isl_max_layer));
-    memset(w->isl_iter_limit, 0, sizeof(w->isl_iter_limit));
-    memset(w->isl_shock_limit, 0, sizeof(w->isl_shock_limit));
-    memset(w->isl_sleep_ok, 0, sizeof(w->isl_sleep_ok));
-    w->island_count = 0;
-    w->solve_count = 0;
+    memset(w->islands.parent, 0, sizeof(w->islands.parent));
+    memset(w->islands.rank, 0, sizeof(w->islands.rank));
+    memset(w->islands.root, 0, sizeof(w->islands.root));
+    memset(w->islands.size, 0, sizeof(w->islands.size));
+    memset(w->islands.max_layer, 0, sizeof(w->islands.max_layer));
+    memset(w->islands.iter_limit, 0, sizeof(w->islands.iter_limit));
+    memset(w->islands.shock_limit, 0, sizeof(w->islands.shock_limit));
+    memset(w->islands.sleep_ok, 0, sizeof(w->islands.sleep_ok));
+    w->islands.island_count = 0;
+    w->islands.solve_count = 0;
     /* 睡眠接地审计状态 */
-    memset(w->sleep_rooted, 0, sizeof(w->sleep_rooted));
-    w->sleep_audit_dirty = true; /* 首次必然要审一次 */
-    w->step_tick = 0;
-    w->sleep_audit_stamp = -1;
+    memset(w->islands.sleep_rooted, 0, sizeof(w->islands.sleep_rooted));
+    w->islands.sleep_audit_dirty = true; /* 首次必然要审一次 */
+    w->islands.step_tick = 0;
+    w->islands.sleep_audit_stamp = -1;
     /* 积分器策略回到默认（匀强重力） */
     pcore_integrator_select(w);
     /* 重置世界时把共享形状与调试棱表也放掉，否则反复切场景会把 128 个形状槽位漏光。
@@ -1247,7 +1247,7 @@ bool pcore_world_remove_body(PCoreWorld *w, int body_id)
     manifold_remove_body(w, body_id);
     /* 删掉一个刚体可能正好弄断了某个睡眠岛的唯一接地通路（叠罗汉抽底球），
        置脏让下一帧的接地审计立刻把它唤醒。 */
-    w->sleep_audit_dirty = true;
+    w->islands.sleep_audit_dirty = true;
     /* 分离轴缓存里涉及该刚体的条目同样必须失效 */
     sep_cache_clear_body(w, body_id);
     /* 跟随这个刚体的引力源必须立刻停用：槽位复用后它会变成"幽灵引力"，
@@ -1429,7 +1429,7 @@ bool pcore_world_remove_joint(PCoreWorld *w, int joint_id)
     w->joints[joint_id].active = false;
     w->free_joints[w->free_joint_count++] = joint_id;
     /* 关节是支撑拓扑的一部分：拆掉吊着某个睡眠岛的关节，它就没有根了 */
-    w->sleep_audit_dirty = true;
+    w->islands.sleep_audit_dirty = true;
     return true;
 }
 /* 关节属性被人从外面改了：把还醒着的动态侧唤醒并清零计时器。
@@ -1519,7 +1519,7 @@ void pcore_world_set_mass(PCoreWorld *w, int body_id, double mass)
     b->mass = mass;
     pcore_shape_update_inertia(b);
     /* 静态/动态状态切换会改"谁是根"，整张支撑图都要重审 */
-    w->sleep_audit_dirty = true;
+    w->islands.sleep_audit_dirty = true;
 }
 void pcore_world_set_rotation(PCoreWorld *w, int body_id, Quat rot)
 {
@@ -1539,7 +1539,7 @@ void pcore_world_set_rotation(PCoreWorld *w, int body_id, Quat rot)
     b->sleep_timer = 0.0;
     manifold_remove_body(w, body_id);
     /* 把一块支撑面转走，上面的睡眠岛就失去接地通路了 */
-    w->sleep_audit_dirty = true;
+    w->islands.sleep_audit_dirty = true;
 }
 void pcore_world_set_collision_filter(PCoreWorld *w, int body_id, uint32_t category_bits, uint32_t mask_bits)
 {
@@ -1652,37 +1652,26 @@ static void apply_swept_ccd_clamp(PCoreWorld *w, int body_idx, Vec3 start_pos)
 /* 平方反比引力：把每个源对刚体的吸引力累加到 force 上（每步清空）。
    质量为零的刚体不参与（静态体当锚点用）。 */
 
-void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
+/* 七阶段剖析上下文：拆分后每个阶段函数各自给自己那段打标记。
+   关闭时只多一次结构体传参，开销可以忽略。 */
+typedef struct
 {
-    if (!w || dt <= 0.0)
-        return;
-    if (solver_iterations < PCORE_MIN_SOLVER_ITERS)
-        solver_iterations = PCORE_MIN_SOLVER_ITERS;
+    int enabled;
+    double t;
+} PCoreProfCtx;
 
-    /* 七阶段剖析：关闭时只有一个 if，开销可以忽略 */
-    const int prof = w->stats.enabled;
-    double prof_t = 0.0;
-    if (prof)
-    {
-        w->stats.t_gravity = 0.0;
-        w->stats.t_integrate = 0.0;
-        w->stats.t_broadphase = 0.0;
-        w->stats.t_narrowphase = 0.0;
-        w->stats.t_vel_solver = 0.0;
-        w->stats.t_pos_solver = 0.0;
-        w->stats.t_sleep = 0.0;
-        prof_t = world_now_us(w);
-    }
-#define PCORE_PROF_MARK(field)                        \
-    do                                                \
-    {                                                 \
-        if (prof)                                     \
-        {                                             \
-            double now_ = world_now_us(w);             \
-            w->stats.field = now_ - prof_t;           \
-            prof_t = now_;                            \
-        }                                             \
-    } while (0)
+static void prof_mark(PCoreWorld *w, PCoreProfCtx *pc, double *field)
+{
+    if (!pc->enabled)
+        return;
+    double now = world_now_us(w);
+    *field = now - pc->t;
+    pc->t = now;
+}
+
+/* ---------- step_integrate ---------- */
+static void step_integrate(PCoreWorld *w, double dt, PCoreProfCtx *pc)
+{
 
     /* 当前积分器策略：匀强重力（默认）或平滑保守力场。
        引力子系统增删源时会切换策略表，主循环不再特判 gravity_source_count。 */
@@ -1690,7 +1679,7 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
 
     /* 阶段 A：光滑保守力场单独用四阶辛格式推进（算子分裂）；匀强重力策略是空实现 */
     ops->field_step(w, dt);
-    PCORE_PROF_MARK(t_gravity);
+    prof_mark(w, pc, &w->stats.t_gravity);
     /* 策略查询是循环不变量，提到循环外（每帧只算一次，不在每体上做间接调用） */
     const double uniform_g = ops->uniform_g(w);
     const bool advance_pos = ops->advance_position(w);
@@ -1715,33 +1704,38 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
         }
     }
 
-    PCORE_PROF_MARK(t_integrate);
+    prof_mark(w, pc, &w->stats.t_integrate);
+}
+
+/* ---------- step_broadphase ---------- */
+static void step_broadphase(PCoreWorld *w, PCoreProfCtx *pc)
+{
 
     /* 持久化 SAP 集合：先剔除失效项，再把新激活的追加到尾部。
        上一帧的数组基本有序，所以接下来的插入排序接近 O(N)。 */
     {
         int n = 0;
-        for (int k = 0; k < w->sap_count; ++k)
+        for (int k = 0; k < w->sap.count; ++k)
         {
-            int idx = w->sap_indices[k];
+            int idx = w->sap.indices[k];
             if (idx >= 0 && idx < w->body_count && w->bodies[idx].active)
-                w->sap_indices[n++] = idx;
+                w->sap.indices[n++] = idx;
             else if (idx >= 0 && idx < PCORE_MAX_BODIES)
-                w->sap_member[idx] = false;
+                w->sap.member[idx] = false;
         }
-        w->sap_count = n;
+        w->sap.count = n;
         for (int i = 0; i < w->body_count; ++i)
         {
-            if (!w->bodies[i].active || w->sap_member[i])
+            if (!w->bodies[i].active || w->sap.member[i])
                 continue;
-            if (w->sap_count >= PCORE_MAX_BODIES)
+            if (w->sap.count >= PCORE_MAX_BODIES)
                 break;
-            w->sap_indices[w->sap_count++] = i;
-            w->sap_member[i] = true;
+            w->sap.indices[w->sap.count++] = i;
+            w->sap.member[i] = true;
         }
     }
-    int *sap_indices = w->sap_indices;
-    int sap_count = w->sap_count;
+    int *sap_indices = w->sap.indices;
+    int sap_count = w->sap.count;
     for (int i = 1; i < sap_count; ++i)
     {
         int key_idx = sap_indices[i];
@@ -1754,7 +1748,15 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
         }
         sap_indices[j + 1] = key_idx;
     }
-    PCORE_PROF_MARK(t_broadphase);
+    prof_mark(w, pc, &w->stats.t_broadphase);
+}
+
+/* ---------- step_narrowphase ---------- */
+static void step_narrowphase(PCoreWorld *w, PCoreProfCtx *pc)
+{
+    /* SAP 数组在上一个阶段已经排好序（插入排序吃帧间连贯性），这里只读 */
+    const int *sap_indices = w->sap.indices;
+    const int sap_count = w->sap.count;
 
     /* 窄相不再是"清空重建"：检测结果先进 scratch，再由 manifold_merge 并进持久池 */
     PCoreManifold scratch;
@@ -1777,7 +1779,7 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
                 manifold_merge(w, &scratch);
         }
     }
-    w->sep_stamp++;
+    w->contacts.sep_stamp++;
     const PCoreBody *bodies = w->bodies; /* 循环不变量：别在双层循环里反复算 w->bodies */
     for (int si = 0; si < sap_count; ++si)
     {
@@ -1787,7 +1789,7 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
         const bool a_eligible = sep_cache_eligible(ba);
         for (int sj = si + 1; sj < sap_count; ++sj)
         {
-            if (w->manifold_count >= PCORE_MANIFOLD_POOL_CAP)
+            if (w->contacts.count >= PCORE_MANIFOLD_POOL_CAP)
                 break;
             int idx_b = sap_indices[sj];
             const PCoreBody *bb = &bodies[idx_b];
@@ -1832,7 +1834,12 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
     }
     /* 只保留这一帧被命中的流形；没命中的直接回收，哈希重建 */
     manifold_compact(w);
-    PCORE_PROF_MARK(t_narrowphase);
+    prof_mark(w, pc, &w->stats.t_narrowphase);
+}
+
+/* ---------- step_build_islands ---------- */
+static void step_build_islands(PCoreWorld *w, int solver_iterations)
+{
     /* 关节累计器**不再**每帧清零：累计冲量要跨帧带着走，靠 pcore_joint_warm_start
        衰减后重新施加。限位/电机的边界变化由 set_joint_limit / set_joint_motor 负责清零。 */
 
@@ -1841,7 +1848,7 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
 
     /* ---- 睡眠接地审计的门禁 ----
        常态（没有睡眠体、没有临近入睡的岛、外部无变更）整趟 O(V+E) BFS 直接跳过。 */
-    w->step_tick++;
+    w->islands.step_tick++;
     {
         bool any_sleeping = false;
         bool near_sleep = false;
@@ -1857,14 +1864,14 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
             if (any_sleeping && near_sleep)
                 break;
         }
-        bool need_audit = w->sleep_audit_dirty || near_sleep ||
-                          (any_sleeping && (w->step_tick % PCORE_SLEEP_AUDIT_INTERVAL) == 0);
+        bool need_audit = w->islands.sleep_audit_dirty || near_sleep ||
+                          (any_sleeping && (w->islands.step_tick % PCORE_SLEEP_AUDIT_INTERVAL) == 0);
         if (need_audit)
         {
             build_sleep_support(w); /* 填 sleep_rooted */
             sleep_support_wake(w);  /* 悬空睡眠岛当帧唤醒 + 清掉冻结冲量 */
-            w->sleep_audit_stamp = w->step_tick;
-            w->sleep_audit_dirty = false;
+            w->islands.sleep_audit_stamp = w->islands.step_tick;
+            w->islands.sleep_audit_dirty = false;
         }
     }
 
@@ -1872,31 +1879,37 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
     island_wake_pass(w);
     sort_manifolds_by_layer(w);
 
+}
+
+/* ---------- step_solve_velocity ---------- */
+static void step_solve_velocity(PCoreWorld *w, double dt, int solver_iterations,
+                                       PCoreProfCtx *pc)
+{
     /* 世界逆惯量缓存 + 接触点预计算：速度迭代与冲击传播共用，位置迭代不需要 */
     build_solver_inertia(w);
     build_contact_cache(w);
     /* 步首最大有效穿透：有深穿透的岛不许早退（位置求解还没机会动手） */
-    for (int ri = 0; ri < w->isl_root_count; ++ri)
-        w->isl_max_pen[w->isl_roots[ri]] = 0.0;
-    for (int si = 0; si < w->solve_count; ++si)
+    for (int ri = 0; ri < w->islands.root_count; ++ri)
+        w->islands.max_pen[w->islands.roots[ri]] = 0.0;
+    for (int si = 0; si < w->islands.solve_count; ++si)
     {
-        const PCoreManifold *m = &w->manifolds[w->solve_order[si]];
+        const PCoreManifold *m = &w->contacts.manifolds[w->islands.solve_order[si]];
         int owner = (w->bodies[m->body_a].mass > 0.0) ? m->body_a : m->body_b;
         if (owner < 0)
             continue;
-        int root = w->isl_root[owner];
+        int root = w->islands.root[owner];
         double deep = 0.0;
         for (int i = 0; i < m->point_count; ++i)
             if (m->points[i].penetration > deep)
                 deep = m->points[i].penetration;
-        if (deep > w->isl_max_pen[root])
-            w->isl_max_pen[root] = deep;
+        if (deep > w->islands.max_pen[root])
+            w->islands.max_pen[root] = deep;
     }
-    w->skip_manifold_solves = 0;
+    w->islands.skip_manifold_solves = 0;
     /* 热启动：接触与关节都在速度迭代之前把上帧冲量衰减后施加回去 */
-    for (int si = 0; si < w->solve_count; ++si)
+    for (int si = 0; si < w->islands.solve_count; ++si)
     {
-        pcore_pair_warm_start(w->bodies, &w->manifolds[w->solve_order[si]]);
+        pcore_pair_warm_start(w->bodies, &w->contacts.manifolds[w->islands.solve_order[si]]);
     }
     for (int j = 0; j < w->joint_count; ++j)
     {
@@ -1911,32 +1924,32 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
     for (int iter = 0; iter < solver_iterations; ++iter)
     {
         /* 每轮清零各岛残差，然后接触 + 关节统一归集 */
-        for (int ri = 0; ri < w->isl_root_count; ++ri)
-            w->isl_max_delta[w->isl_roots[ri]] = 0.0;
-        for (int si = 0; si < w->solve_count; ++si)
+        for (int ri = 0; ri < w->islands.root_count; ++ri)
+            w->islands.max_delta[w->islands.roots[ri]] = 0.0;
+        for (int si = 0; si < w->islands.solve_count; ++si)
         {
-            if (iter >= (int)w->solve_iter[si])
+            if (iter >= (int)w->islands.solve_iter[si])
                 continue; /* 小岛降低迭代轮数 */
-            if (w->isl_converged[w->solve_root[si]])
+            if (w->islands.converged[w->islands.solve_root[si]])
             {
-                w->skip_manifold_solves++; /* 该岛已收敛：本步后续轮次全部跳过 */
+                w->islands.skip_manifold_solves++; /* 该岛已收敛：本步后续轮次全部跳过 */
                 continue;
             }
-            double d = pcore_pair_solve_velocity(w->bodies, w->solver_inertia,
-                                                 &w->contact_cache[w->solve_order[si] * PCORE_MAX_MANIFOLD_POINTS],
-                                                 &w->manifolds[w->solve_order[si]], restitution_slop);
-            int root = w->solve_root[si];
-            if (d > w->isl_max_delta[root])
-                w->isl_max_delta[root] = d;
+            double d = pcore_pair_solve_velocity(w->bodies, w->islands.inertia,
+                                                 &w->contacts.cache[w->islands.solve_order[si] * PCORE_MAX_MANIFOLD_POINTS],
+                                                 &w->contacts.manifolds[w->islands.solve_order[si]], restitution_slop);
+            int root = w->islands.solve_root[si];
+            if (d > w->islands.max_delta[root])
+                w->islands.max_delta[root] = d;
         }
         for (int j = 0; j < w->joint_count; ++j)
         {
-            int root = w->joint_isl_root[j];
-            if (root >= 0 && w->isl_converged[root])
+            int root = w->islands.joint_root[j];
+            if (root >= 0 && w->islands.converged[root])
                 continue; /* 已收敛的岛，关节也不动 */
             double d = pcore_joint_solve_velocity(w->bodies, &w->joints[j], dt);
-            if (root >= 0 && d > w->isl_max_delta[root])
-                w->isl_max_delta[root] = d;
+            if (root >= 0 && d > w->islands.max_delta[root])
+                w->islands.max_delta[root] = d;
         }
 
         /* ---- 按岛残差早退的三重门禁（绝不用全局标量） ----
@@ -1946,20 +1959,20 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
               （带软弹簧/活跃电机的岛用更严的阈值）；
            3) 该岛无超过 (系数 × 位置死区) 的残留穿透。
            三条同时满足才置 converged，之后跳过该岛剩余轮次。 */
-        for (int ri = 0; ri < w->isl_root_count; ++ri)
+        for (int ri = 0; ri < w->islands.root_count; ++ri)
         {
-            int root = w->isl_roots[ri];
-            if (w->isl_converged[root])
+            int root = w->islands.roots[ri];
+            if (w->islands.converged[root])
                 continue;
-            double eps = w->isl_has_drive[root] ? (PCORE_SOLVER_EARLY_EXIT_EPS * PCORE_SOLVER_EARLY_EXIT_EPS_DRIVE)
+            double eps = w->islands.has_drive[root] ? (PCORE_SOLVER_EARLY_EXIT_EPS * PCORE_SOLVER_EARLY_EXIT_EPS_DRIVE)
                                                 : PCORE_SOLVER_EARLY_EXIT_EPS;
-            if ((iter + 1) >= PCORE_SOLVER_EARLY_EXIT_MIN_ITER && w->isl_max_delta[root] < eps)
-                w->isl_quiet_streak[root]++;
+            if ((iter + 1) >= PCORE_SOLVER_EARLY_EXIT_MIN_ITER && w->islands.max_delta[root] < eps)
+                w->islands.quiet_streak[root]++;
             else
-                w->isl_quiet_streak[root] = 0;
-            if (w->isl_quiet_streak[root] >= PCORE_SOLVER_EARLY_EXIT_QUIET &&
-                w->isl_max_pen[root] <= PCORE_CONTACT_POS_SLOP * PCORE_SOLVER_EARLY_EXIT_PEN_MULT)
-                w->isl_converged[root] = 1;
+                w->islands.quiet_streak[root] = 0;
+            if (w->islands.quiet_streak[root] >= PCORE_SOLVER_EARLY_EXIT_QUIET &&
+                w->islands.max_pen[root] <= PCORE_CONTACT_POS_SLOP * PCORE_SOLVER_EARLY_EXIT_PEN_MULT)
+                w->islands.converged[root] = 1;
         }
     }
 
@@ -1968,46 +1981,51 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
        遍数按岛的最大拓扑层数自适应：浅岛 2 遍，高层堆叠岛最多 8 遍。 */
     for (int pass = 0; pass < PCORE_SHOCK_PASSES_MAX; ++pass)
     {
-        for (int si = 0; si < w->solve_count; ++si)
+        for (int si = 0; si < w->islands.solve_count; ++si)
         {
-            if (pass >= (int)w->solve_shock[si])
+            if (pass >= (int)w->islands.solve_shock[si])
                 continue;
-            if (w->isl_converged[w->solve_root[si]])
+            if (w->islands.converged[w->islands.solve_root[si]])
             {
-                w->skip_manifold_solves++;
+                w->islands.skip_manifold_solves++;
                 continue;
             }
-            PCoreManifold *m = &w->manifolds[w->solve_order[si]];
-            int la = (m->body_b < 0) ? 0 : w->layer[m->body_a];
-            int lb = (m->body_b < 0) ? 0 : w->layer[m->body_b];
-            const PCoreContactCache *cc = &w->contact_cache[w->solve_order[si] * PCORE_MAX_MANIFOLD_POINTS];
+            PCoreManifold *m = &w->contacts.manifolds[w->islands.solve_order[si]];
+            int la = (m->body_b < 0) ? 0 : w->islands.layer[m->body_a];
+            int lb = (m->body_b < 0) ? 0 : w->islands.layer[m->body_b];
+            const PCoreContactCache *cc = &w->contacts.cache[w->islands.solve_order[si] * PCORE_MAX_MANIFOLD_POINTS];
             double d;
             if (la < lb)
-                d = pcore_pair_solve_velocity_shock(w->bodies, w->solver_inertia, cc, m, restitution_slop, true, false);
+                d = pcore_pair_solve_velocity_shock(w->bodies, w->islands.inertia, cc, m, restitution_slop, true, false);
             else if (lb < la)
-                d = pcore_pair_solve_velocity_shock(w->bodies, w->solver_inertia, cc, m, restitution_slop, false, true);
+                d = pcore_pair_solve_velocity_shock(w->bodies, w->islands.inertia, cc, m, restitution_slop, false, true);
             else
-                d = pcore_pair_solve_velocity(w->bodies, w->solver_inertia, cc, m, restitution_slop);
-            int root = w->solve_root[si];
-            if (d > w->isl_max_delta[root])
-                w->isl_max_delta[root] = d;
+                d = pcore_pair_solve_velocity(w->bodies, w->islands.inertia, cc, m, restitution_slop);
+            int root = w->islands.solve_root[si];
+            if (d > w->islands.max_delta[root])
+                w->islands.max_delta[root] = d;
         }
     }
-    PCORE_PROF_MARK(t_vel_solver);
+    prof_mark(w, pc, &w->stats.t_vel_solver);
+}
+
+/* ---------- step_solve_position ---------- */
+static void step_solve_position(PCoreWorld *w, double dt, PCoreProfCtx *pc)
+{
 
     /* 位置求解：Split Impulse。多轮累加伪速度，最后统一积分一次位姿，
        不再像以前那样每个流形直接改 pos（那会把位置能量直接注入系统）。 */
     for (int it = 0; it < PCORE_POSITION_ITERATIONS; ++it)
     {
-        for (int si = 0; si < w->solve_count; ++si)
+        for (int si = 0; si < w->islands.solve_count; ++si)
         {
             /* 位置层也自底向上单向推开，但只给一半步长：
                单向锁会把"两个刚体分摊"的纠偏全压到上层，等质量的小堆叠
                （3 层塔）会被推开约 2 倍距离而弹起来；乘 0.5 正好还原成
                双体分摊的量级。20 层塔需要这个单向性才能不震荡。 */
-            PCoreManifold *m = &w->manifolds[w->solve_order[si]];
-            int la = (m->body_b < 0) ? 0 : w->layer[m->body_a];
-            int lb = (m->body_b < 0) ? 0 : w->layer[m->body_b];
+            PCoreManifold *m = &w->contacts.manifolds[w->islands.solve_order[si]];
+            int la = (m->body_b < 0) ? 0 : w->islands.layer[m->body_a];
+            int lb = (m->body_b < 0) ? 0 : w->islands.layer[m->body_b];
             if (la < lb)
                 pcore_pair_solve_position_shock(w->bodies, m, 0.5 * dt, true, false);
             else if (lb < la)
@@ -2034,14 +2052,21 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
             pcore_shape_update_aabb(b);
     }
     /* prev_manifolds 已经在步首指向本帧这块缓冲，不需要再整块 memcpy */
-    PCORE_PROF_MARK(t_pos_solver);
+    prof_mark(w, pc, &w->stats.t_pos_solver);
+}
 
-    bool *has_support = w->has_support;
-    memset(has_support, 0, sizeof(w->has_support));
-    for (int m = 0; m < w->manifold_count; ++m)
+/* ---------- step_update_sleep ---------- */
+static void step_update_sleep(PCoreWorld *w, double dt, PCoreProfCtx *pc)
+{
+    /* allow_sleep 是积分器策略标记（轨道运动不许睡），只在这一段用到 */
+    const PCoreIntegratorOps *ops = w->integration ? w->integration : &pcore_integrator_uniform_ops;
+
+    bool *has_support = w->islands.has_support;
+    memset(has_support, 0, sizeof(w->islands.has_support));
+    for (int m = 0; m < w->contacts.count; ++m)
     {
-        int ia = w->manifolds[m].body_a;
-        int ib = w->manifolds[m].body_b;
+        int ia = w->contacts.manifolds[m].body_a;
+        int ib = w->contacts.manifolds[m].body_b;
         has_support[ia] = true;
         if (ib >= 0)
             has_support[ib] = true;
@@ -2060,19 +2085,19 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
         PCoreBody *b = &w->bodies[i];
         if (!b->active || b->mass <= 0.0 || b->sleeping)
             continue;
-        int root = w->isl_root[i];
+        int root = w->islands.root[i];
         if (!has_support[i])
         {
             b->sleep_timer = 0.0;
-            w->isl_sleep_ok[root] = 0;
+            w->islands.sleep_ok[root] = 0;
             continue;
         }
         /* 不接地的悬空岛严禁入睡。只在"本帧做过审计"时用 sleep_rooted 判，
            否则会死锁：审计不跑 → 标志陈旧 → 复位计时器 → 永远 near_sleep 不到 → 审计永不跑。 */
-        if (w->sleep_audit_stamp == w->step_tick && !w->sleep_rooted[i])
+        if (w->islands.sleep_audit_stamp == w->islands.step_tick && !w->islands.sleep_rooted[i])
         {
             b->sleep_timer = 0.0;
-            w->isl_sleep_ok[root] = 0;
+            w->islands.sleep_ok[root] = 0;
             continue;
         }
         Vec3 axes[AX_DIM];
@@ -2085,12 +2110,12 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
         {
             b->sleep_timer += dt;
             if (b->sleep_timer <= PCORE_SLEEP_TIME_THRESH)
-                w->isl_sleep_ok[root] = 0; /* 还没攒够，整岛继续等 */
+                w->islands.sleep_ok[root] = 0; /* 还没攒够，整岛继续等 */
         }
         else
         {
             b->sleep_timer = 0.0;
-            w->isl_sleep_ok[root] = 0;
+            w->islands.sleep_ok[root] = 0;
         }
     }
     /* 整岛同步入睡：岛内全体都达标才一起睡。
@@ -2101,14 +2126,60 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
         PCoreBody *b = &w->bodies[i];
         if (!b->active || b->mass <= 0.0 || b->sleeping)
             continue;
-        int root = w->isl_root[i];
-        if (!w->isl_sleep_ok[root] || b->sleep_timer <= PCORE_SLEEP_TIME_THRESH)
+        int root = w->islands.root[i];
+        if (!w->islands.sleep_ok[root] || b->sleep_timer <= PCORE_SLEEP_TIME_THRESH)
             continue;
         b->sleeping = true;
         b->mom = (Vec3){0.0, 0.0, 0.0};
         b->ang_mom = (Vec3){0.0, 0.0, 0.0};
     }
-    PCORE_PROF_MARK(t_sleep);
-#undef PCORE_PROF_MARK
+    prof_mark(w, pc, &w->stats.t_sleep);
+    /* 外力/力矩每步清零（原先这行在 #undef PCORE_PROF_MARK 之后，
+       拆函数时差点被一起删掉——analytic 套件立刻用"恒力矩转角大 670 倍"抓到了）。 */
     pcore_world_clear_forces(w);
+}
+
+/* ============================================================================
+   单步主流程：按职责拆成七个 static 子函数（原先是 460 行的上帝函数）。
+   执行顺序与拆分前逐条等价，所以物理轨迹必须逐位一致（§5.4 的 traj --check 卡这条）。
+
+     1 step_integrate      阶段 A 光滑保守力场（四阶辛）+ 阶段 B 单刚体闭式积分 / CCD / AABB
+     2 step_broadphase     持久化 SAP 维护与配对筛选
+     3 step_narrowphase    窄相检测 + 持久流形刷新/剪枝/压实
+     4 step_build_islands  睡眠接地审计 -> 建层 -> 建岛 -> 整岛唤醒 -> 求解顺序
+     5 step_solve_velocity 逆惯量/接触分母缓存 -> 热启动 -> 迭代 -> 冲击传播
+     6 step_solve_position Split Impulse 位置迭代 + 关节位置 + 伪速度积分
+     7 step_update_sleep   支撑图 -> 睡眠门禁 -> 整岛入睡 -> 清外力
+
+   剖析器的七段耗时标记仍分别落在对应子函数里（prof_mark），所以分段账不变。
+   ============================================================================ */
+void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
+{
+    if (!w || dt <= 0.0)
+        return;
+    if (solver_iterations < PCORE_MIN_SOLVER_ITERS)
+        solver_iterations = PCORE_MIN_SOLVER_ITERS;
+
+    PCoreProfCtx pc;
+    pc.enabled = w->stats.enabled;
+    pc.t = 0.0;
+    if (pc.enabled)
+    {
+        w->stats.t_gravity = 0.0;
+        w->stats.t_integrate = 0.0;
+        w->stats.t_broadphase = 0.0;
+        w->stats.t_narrowphase = 0.0;
+        w->stats.t_vel_solver = 0.0;
+        w->stats.t_pos_solver = 0.0;
+        w->stats.t_sleep = 0.0;
+        pc.t = world_now_us(w);
+    }
+
+    step_integrate(w, dt, &pc);
+    step_broadphase(w, &pc);
+    step_narrowphase(w, &pc);
+    step_build_islands(w, solver_iterations);
+    step_solve_velocity(w, dt, solver_iterations, &pc);
+    step_solve_position(w, dt, &pc);
+    step_update_sleep(w, dt, &pc);
 }

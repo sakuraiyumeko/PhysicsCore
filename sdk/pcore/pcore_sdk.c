@@ -324,14 +324,14 @@ PCORE_API bool pcore_sdk_get_body_aabb(const PCoreWorld *w, int body_id, PCoreAA
 
 PCORE_API int pcore_sdk_get_contact_count(const PCoreWorld *w)
 {
-    return w ? w->manifold_count : 0;
+    return w ? w->contacts.count : 0;
 }
 
 PCORE_API bool pcore_sdk_get_contact(const PCoreWorld *w, int index, PCoreContactInfo *out_info)
 {
-    if (!w || !out_info || index < 0 || index >= w->manifold_count)
+    if (!w || !out_info || index < 0 || index >= w->contacts.count)
         return false;
-    const PCoreManifold *m = &w->manifolds[index];
+    const PCoreManifold *m = &w->contacts.manifolds[index];
     out_info->body_a = m->body_a;
     out_info->body_b = m->body_b;
     out_info->plane_idx = m->plane_idx;

@@ -1375,9 +1375,9 @@ static void test_twenty_layer_tower(void)
 
     double mx = 0.0, mz = 0.0, mdy = 0.0;
     int asleep = 0;
-    int island_size = w->isl_size[0];
-    int island_layer = w->isl_max_layer[0];
-    int shocks = w->isl_shock_limit[0];
+    int island_size = w->islands.size[0];
+    int island_layer = w->islands.max_layer[0];
+    int shocks = w->islands.shock_limit[0];
     for (int i = 0; i < layers; ++i)
     {
         PCoreVec3 p;
@@ -1421,11 +1421,11 @@ static void test_island_adaptive(void)
         pcore_sdk_step(w, 1.0 / 120.0, 1, 14);
     char buf[192];
     snprintf(buf, sizeof(buf), "单体岛 %d 次（期望 %d），4 体岛 %d 次（期望 14）",
-             w->isl_iter_limit[w->isl_root[solo]], PCORE_ISLAND_SMALL_ITERS,
-             w->isl_iter_limit[w->isl_root[stack[0]]]);
+             w->islands.iter_limit[w->islands.root[solo]], PCORE_ISLAND_SMALL_ITERS,
+             w->islands.iter_limit[w->islands.root[stack[0]]]);
     check("模拟岛：小岛降迭代、大岛保默认",
-          w->isl_iter_limit[w->isl_root[solo]] == PCORE_ISLAND_SMALL_ITERS &&
-              w->isl_iter_limit[w->isl_root[stack[0]]] == 14,
+          w->islands.iter_limit[w->islands.root[solo]] == PCORE_ISLAND_SMALL_ITERS &&
+              w->islands.iter_limit[w->islands.root[stack[0]]] == 14,
           buf);
 
     /* 让它睡下去，再用一个刚体撞醒，检查整岛同时醒来 */
@@ -1648,14 +1648,14 @@ static void test_state_lifecycle(void)
         int b = pcore_sdk_add_box(w, v3(0, 0.3, 0), v3(0.3, 0.3, 0.3), 1.0, 0);
         for (int s = 0; s < 60; ++s)
             pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
-        int before = w->manifold_count;
+        int before = w->contacts.count;
         pcore_sdk_set_rotation(w, b, (PCoreQuat){0.7071, 0.7071, 0.0, 0.0});
-        int after = w->manifold_count;
+        int after = w->contacts.count;
         /* 重建一帧后必须仍有接触（没被误删）且锦点已按新朝向重建 */
         for (int s = 0; s < 5; ++s)
             pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
-        snprintf(buf, sizeof(buf), "改朝向前流形 %d，立即 %d，5 帧后 %d", before, after, w->manifold_count);
-        check("改朝向后旧流形被摘掉且正常重建", before > 0 && after == 0 && w->manifold_count > 0, buf);
+        snprintf(buf, sizeof(buf), "改朝向前流形 %d，立即 %d，5 帧后 %d", before, after, w->contacts.count);
+        check("改朝向后旧流形被摘掉且正常重建", before > 0 && after == 0 && w->contacts.count > 0, buf);
         pcore_sdk_destroy_world(w);
     }
 
@@ -1765,9 +1765,9 @@ static void test_state_lifecycle(void)
         for (int s = 0; s < 300; ++s)
             pcore_sdk_step(w, 1.0 / 120.0, 1, 14);
         double pen_ball = 0.0;
-        for (int m = 0; m < w->manifold_count; ++m)
+        for (int m = 0; m < w->contacts.count; ++m)
         {
-            const PCoreManifold *mf = &w->manifolds[m];
+            const PCoreManifold *mf = &w->contacts.manifolds[m];
             if (mf->body_b < 0)
                 continue;
             for (int p = 0; p < mf->point_count; ++p)
@@ -1788,9 +1788,9 @@ static void test_state_lifecycle(void)
         for (int s = 0; s < 600; ++s)
             pcore_sdk_step(w, 1.0 / 120.0, 1, 14);
         double pen_face = 0.0;
-        for (int m = 0; m < w->manifold_count; ++m)
+        for (int m = 0; m < w->contacts.count; ++m)
         {
-            const PCoreManifold *mf = &w->manifolds[m];
+            const PCoreManifold *mf = &w->contacts.manifolds[m];
             for (int p = 0; p < mf->point_count; ++p)
                 if (mf->points[p].penetration > pen_face)
                     pen_face = mf->points[p].penetration;
@@ -1811,10 +1811,10 @@ static void test_state_lifecycle(void)
         pcore_sdk_set_joint_softness(w, j, 2.0, 0.9, false);
         for (int s = 0; s < 200; ++s)
             pcore_sdk_step(w, 1.0 / 120.0, 1, 10);
-        int rooted = w->sleep_rooted[bob];
+        int rooted = w->islands.sleep_rooted[bob];
         int manifolds = 0;
-        for (int m = 0; m < w->manifold_count; ++m)
-            if (w->manifolds[m].body_a == bob || w->manifolds[m].body_b == bob)
+        for (int m = 0; m < w->contacts.count; ++m)
+            if (w->contacts.manifolds[m].body_a == bob || w->contacts.manifolds[m].body_b == bob)
                 manifolds++;
         snprintf(buf, sizeof(buf), "吊摆与外界 0 条接触流形，但关节连到静态锚点：rooted=%d", rooted);
         check("关节拓扑算接地根（吊挂结构不被判成悬空）", rooted == 1 && manifolds == 0, buf);

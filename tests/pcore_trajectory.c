@@ -71,9 +71,9 @@ static PCoreWorld *mk_world(double g)
 static int body_manifold_count(const PCoreWorld *w, int id)
 {
     int c = 0;
-    for (int m = 0; m < w->manifold_count; ++m)
+    for (int m = 0; m < w->contacts.count; ++m)
     {
-        const PCoreManifold *mf = &w->manifolds[m];
+        const PCoreManifold *mf = &w->contacts.manifolds[m];
         if (mf->body_a == id || mf->body_b == id)
             c++;
     }
@@ -217,9 +217,9 @@ static void body_impulse(const PCoreWorld *w, int id, double dt, double *out_jn,
 {
     double jn = 0.0, jt = 0.0, fy = 0.0;
     int pts = 0;
-    for (int m = 0; m < w->manifold_count; ++m)
+    for (int m = 0; m < w->contacts.count; ++m)
     {
-        const PCoreManifold *mf = &w->manifolds[m];
+        const PCoreManifold *mf = &w->contacts.manifolds[m];
         double sign;
         if (mf->body_a == id)
             sign = -1.0;
@@ -249,7 +249,7 @@ static void human_header(const char *scene, int frame, const PCoreWorld *w, cons
         return;
     double ke = total_kinetic(w, ids, n), pe = total_potential(w, ids, n);
     printf("\n=== %s | frame %d | manifolds %d | bodies %d | KE %.6f PE %.3f E %.6f ===\n", scene, frame,
-           w->manifold_count, n, ke, pe, ke + pe);
+           w->contacts.count, n, ke, pe, ke + pe);
     if (g_show_impulse)
         printf("  id  slp man        pos(x,y,z)                  |mom|    |w|    mom_hat(u)      Fy(N)  m*g    Jn    |Jt|  pts\n");
     else
@@ -292,7 +292,7 @@ static void human_body(const PCoreWorld *w, int id)
 static void sample(const char *scene, int frame, PCoreWorld *w, const int *ids, int n)
 {
     human_header(scene, frame, w, ids, n);
-    emit("S %s F %d MAN %d N %d", scene, frame, w->manifold_count, n);
+    emit("S %s F %d MAN %d N %d", scene, frame, w->contacts.count, n);
     for (int k = 0; k < n; ++k)
     {
         int id = ids[k];
@@ -323,7 +323,7 @@ static void summary(const char *scene, const PCoreWorld *w, const int *ids, int 
             asleep++;
     }
     printf("  >> %s 汇总：入睡 %d/%d  max|xz| %.5f  max|mom| %.5f  KE %.6g  skip_solves %d\n", scene, asleep, n,
-           max_xz, max_pm, total_kinetic(w, ids, n), w->skip_manifold_solves);
+           max_xz, max_pm, total_kinetic(w, ids, n), w->islands.skip_manifold_solves);
 }
 
 /* ---------- 场景 1：20 层塔 ---------- */
@@ -444,9 +444,9 @@ static void scene_chain(void)
 static double body_worst_tilt_deg(const PCoreWorld *w, int id)
 {
     double best_jn = -1.0, tilt = 0.0;
-    for (int m = 0; m < w->manifold_count; ++m)
+    for (int m = 0; m < w->contacts.count; ++m)
     {
-        const PCoreManifold *mf = &w->manifolds[m];
+        const PCoreManifold *mf = &w->contacts.manifolds[m];
         if (mf->body_a != id && mf->body_b != id)
             continue;
         double jn = 0.0;
@@ -471,9 +471,9 @@ static void print_contacts(const PCoreWorld *w)
     if (g_mode != VIEW_HUMAN)
         return;
     printf("    contacts(bodies: a-b) jn / jt / pen(mm):");
-    for (int m = 0; m < w->manifold_count; ++m)
+    for (int m = 0; m < w->contacts.count; ++m)
     {
-        const PCoreManifold *mf = &w->manifolds[m];
+        const PCoreManifold *mf = &w->contacts.manifolds[m];
         double jn = 0.0, jt = 0.0, pen = 0.0;
         for (int p = 0; p < mf->point_count; ++p)
         {
@@ -518,8 +518,8 @@ static void column_sample(const char *tag, int s, PCoreWorld *w, const int *ids,
         printf("    tilt(deg):");
         for (int i = 0; i < n; ++i)
             printf(" %4.1f", body_worst_tilt_deg(w, ids[i]));
-        printf("\n    island: size=%d layer=%d shock=%d iter=%d  asleep=%d/%d\n", w->isl_size[0], w->isl_max_layer[0],
-               w->isl_shock_limit[0], w->isl_iter_limit[0], count_asleep(w, ids, n), n);
+        printf("\n    island: size=%d layer=%d shock=%d iter=%d  asleep=%d/%d\n", w->islands.size[0], w->islands.max_layer[0],
+               w->islands.shock_limit[0], w->islands.iter_limit[0], count_asleep(w, ids, n), n);
         print_contacts(w);
     }
 }
