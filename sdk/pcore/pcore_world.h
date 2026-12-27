@@ -101,6 +101,42 @@ typedef struct
     int joint_next[PCORE_MAX_JOINTS * 2]; /* 关节邻接链表：每根关节两端各一个节点 */
 } PCoreIslandSolver;
 
+/* 动态包围盒树（DBVT），**只服务全局空间查询**（射线 / 球重叠 / AABB 重叠）。
+   宽相仍然是上面的持久化 SAP —— 不动宽相的枚举顺序，才能守住流形求解次序与
+   逐位可复现基线；DBVT 只是把查询从 O(N) 线性扫描降到 O(log N)。
+
+   全部内存值内嵌在 PCoreWorld 里（2N 个节点 + 每个刚体一个叶下标），
+   空闲链表管理，步进与查询全程零 malloc/free。
+
+   节点约定：parent/left/right 一律是**节点下标**（-1 = 无），刚体下标单独放 body。
+   以前把"叶的刚体号"塞进 right_or_body 复用，结果旋转时很容易把体号当子节点下标去重排
+   （多个叶指向同一个刚体那种串味），宁可多花 4 字节也要把两者分开。
+     body >= 0  -> 叶节点，对应刚体下标
+     body == -1 -> 内部节点（left/right 都指向子节点）
+     height     -> AVL 式平衡用（叶为 0）
+     fat        -> 带 PCORE_DBVT_FAT_MARGIN 外扩的胖包围盒；真实 AABB 越出它才重插 */
+typedef struct
+{
+    PCoreAABB fat;
+    int parent;
+    int left;
+    int right;
+    int body;
+    int height;
+} PCoreDBVTNode;
+
+typedef struct
+{
+    PCoreDBVTNode nodes[2 * PCORE_MAX_BODIES];
+    int leaf_of[PCORE_MAX_BODIES]; /* 每个刚体的叶节点下标，-1 = 不在树里 */
+    int free_head;                 /* 空闲链表头，-1 = 空 */
+    int root;
+    int live_nodes;
+    /* 节点池满了（刚体数超过 PCORE_MAX_BODIES 的 2N 约束）：置位后所有查询
+       无条件退回线性扫描，宁可慢也绝不漏结果。 */
+    bool overflowed;
+} PCoreWorldDBVT;
+
 /* 宽相：持久化 SAP。索引数组跨帧复用，靠插入排序吃到帧间连贯性。 */
 typedef struct
 {
@@ -133,7 +169,8 @@ typedef struct PCoreWorld
     /* ---- 三个高内聚子状态（值内嵌，单次整块分配，零额外访存） ---- */
     PCoreContactPool contacts;      /* 接触池 */
     PCoreIslandSolver islands;      /* 岛求解器 + 睡眠审计 */
-    PCoreBroadphaseSAP sap;         /* 持久化 SAP */
+    PCoreBroadphaseSAP sap;         /* 持久化 SAP（宽相，保持枚举顺序） */
+    PCoreWorldDBVT dbvt;            /* 查询加速树（只读路径用，不参与宽相） */
     /* 单步性能剖析（默认关闭，关闭时代价只有一个 if） */
     PCoreStepStats stats;
     /* 平方反比引力源（可选，与标量 gravity 叠加使用） */
@@ -197,6 +234,16 @@ void pcore_world_set_gravity_source_mu(PCoreWorld *w, int idx, double mu);
 void pcore_world_set_gravity_softening(PCoreWorld *w, double softening);
 void pcore_world_set_circular_orbit(PCoreWorld *w, int body_id, int source_idx);
 
+// 动态包围盒树（只服务空间查询，不参与宽相配对）
+void pcore_world_dbvt_reset(PCoreWorld *w);
+void pcore_world_dbvt_sync(PCoreWorld *w); /* 每步末：真实 AABB 越出胖盒的重插 */
+void pcore_world_dbvt_remove_body_hook(PCoreWorld *w, int body_id); /* remove_body 时摘叶 */
+bool pcore_world_dbvt_usable(const PCoreWorld *w);
+bool pcore_world_dbvt_raycast(const PCoreWorld *w, Vec3 origin, Vec3 dir, double max_dist, uint32_t layer_mask,
+                              int *out_body, double *out_t, Vec3 *out_n);
+int pcore_world_dbvt_overlap_sphere(const PCoreWorld *w, Vec3 center, double radius, uint32_t layer_mask, int *out_ids,
+                                    int max_results);
+int pcore_world_dbvt_overlap_aabb(const PCoreWorld *w, PCoreAABB box, uint32_t layer_mask, int *out_ids, int max_results);
 // 单步性能剖析开关（默认关闭）
 void pcore_world_set_profiling(PCoreWorld *w, bool enable);
 void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations);

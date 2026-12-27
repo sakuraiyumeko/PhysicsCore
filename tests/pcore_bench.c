@@ -2,6 +2,8 @@
    编译：见 tests/README.md 的 bench 一节
 */
 #include "pcore_api.h"
+#include "pcore_shape.h"
+#include "pcore_world.h"
 #include "pcore_world.h"
 #include <math.h>
 #include <stdio.h>
@@ -171,11 +173,89 @@ static Row run_scale(int n_bodies, int frames)
     return r;
 }
 
+static inline Vec3 iv3(double x, double y, double z)
+{
+    Vec3 v = {x, y, z};
+    return v;
+}
+
+/* 查询基准：同一批射线，DBVT 遍历 vs 暴力全表扫描。
+   跑法：./bench --queries --n 2000 --frames 20000（frames 复用成"射线条数"） */
+static void bench_queries(int n_bodies, int n_rays)
+{
+    PCoreWorld *w = build_scene(n_bodies);
+    for (int s = 0; s < 60; ++s)
+        pcore_sdk_step(w, 1.0 / 120.0, 1, 8); /* 让树建好、刚体静止 */
+
+    double t0 = now_ms();
+    int hits_tree = 0;
+    unsigned seed = 7u;
+    for (int k = 0; k < n_rays; ++k)
+    {
+        seed = seed * 1664525u + 1013904223u;
+        double a = ((double)((seed >> 8) & 0xFFFF) / 65535.0) * 6.283185307179586;
+        seed = seed * 1664525u + 1013904223u;
+        double h = ((double)((seed >> 8) & 0xFFFF) / 65535.0) * 2.0 - 1.0;
+        PCoreVec3 o = v3(20.0 * cos(a) * sqrt(1.0 - h * h), 12.0 + 6.0 * h, 20.0 * sin(a) * sqrt(1.0 - h * h));
+        PCoreVec3 d = v3(-o.x, -o.y, -o.z);
+        PCoreRayHitInfo hit;
+        if (pcore_sdk_raycast(w, o, d, 60.0, 0xFFFFFFFFu, &hit) && hit.body_id >= 0)
+            hits_tree++;
+    }
+    double ms_tree = now_ms() - t0;
+
+    /* 暴力参照：同样的射线，逐刚体调形状射线 */
+    t0 = now_ms();
+    int hits_brute = 0;
+    seed = 7u;
+    for (int k = 0; k < n_rays; ++k)
+    {
+        seed = seed * 1664525u + 1013904223u;
+        double a = ((double)((seed >> 8) & 0xFFFF) / 65535.0) * 6.283185307179586;
+        seed = seed * 1664525u + 1013904223u;
+        double h = ((double)((seed >> 8) & 0xFFFF) / 65535.0) * 2.0 - 1.0;
+        Vec3 o = iv3(20.0 * cos(a) * sqrt(1.0 - h * h), 12.0 + 6.0 * h, 20.0 * sin(a) * sqrt(1.0 - h * h));
+        Vec3 dv = iv3(-o.x, -o.y, -o.z);
+        double dl = sqrt(dv.x * dv.x + dv.y * dv.y + dv.z * dv.z);
+        /* 必须与 pcore_world_raycast 采用**同一种**归一化（乘倒数，不是除），
+           否则射线正好穿过网格三角形棱时，1 ulp 的差别就能让命中翻转。 */
+        double inv_dl = 1.0 / dl;
+        Vec3 nd = iv3(dv.x * inv_dl, dv.y * inv_dl, dv.z * inv_dl);
+        double best = 60.0;
+        int found = 0;
+        for (int i = 0; i < w->body_count; ++i)
+        {
+            const PCoreBody *b = &w->bodies[i];
+            if (!b->active)
+                continue;
+            double t = 0.0;
+            Vec3 nn = iv3(0, 1, 0);
+            if (pcore_shape_raycast(b, o, nd, best, &t, &nn) && t < best)
+            {
+                best = t;
+                found = 1;
+            }
+        }
+        if (found)
+            hits_brute++;
+    }
+    double ms_brute = now_ms() - t0;
+
+    printf("DBVT      %8.2f ms  (%.2f us/ray)  hits %d\n", ms_tree,
+           ms_tree * 1000.0 / (double)n_rays, hits_tree);
+    printf("brute     %8.2f ms  (%.2f us/ray)  hits %d\n", ms_brute,
+           ms_brute * 1000.0 / (double)n_rays, hits_brute);
+    printf("speedup   %.2fx   hits match %s\n", ms_brute / (ms_tree > 1e-9 ? ms_tree : 1e-9),
+           (hits_tree == hits_brute) ? "yes" : "NO(!)");
+    pcore_sdk_destroy_world(w);
+}
+
 int main(int argc, char **argv)
 {
     int scales[16] = {100, 200, 500, 1000, 1500, 2000, 3000, 4000};
     int n_scales = 8;
     int FRAMES = 120;
+    int queries_mode = 0;
     /* 可选参数：--n <规模列表...> --frames <帧数>
        大规模压测噪声很大（同源码 5 轮能差 20%），做 A/B 对比时
        最好固定少数几个规模多跑几轮取最小值。 */
@@ -187,6 +267,8 @@ int main(int argc, char **argv)
             if (FRAMES < 1)
                 FRAMES = 1;
         }
+        else if (!strcmp(argv[a], "--queries"))
+            queries_mode = 1;
         else if (!strcmp(argv[a], "--n"))
         {
             n_scales = 0;
@@ -203,6 +285,13 @@ int main(int argc, char **argv)
             printf("用法：%s [--n 1000 1500 ...] [--frames 120]\n", argv[0]);
             return 1;
         }
+    }
+
+    if (queries_mode)
+    {
+        /* --queries：frames 复用成"射线条数"，n 只取第一个规模 */
+        bench_queries(scales[0], FRAMES);
+        return 0;
     }
 
     printf("==== pcore 极限吞吐量剖面（-O2, %d 帧/规模, 2048 三角形 BVH 地形 + 混装堆叠）====\n\n", FRAMES);

@@ -16,6 +16,9 @@
 #define PCORE_TRI_INDICES 3
 #define PCORE_AXIS_ALIGN_THRESH 0.7 /* 构造参考轴时的平行判定 (无量纲) */
 #define PCORE_AABB_MARGIN 0.005        /* 包围盒外扩，防漏检 m */
+/* DBVT 的胖包围盒外扩量：刚体真实 AABB 只要还在胖盒里就不重插，
+   静止/微动的刚体因此零树重构开销。太小会频繁重插，太大会让查询多走几层。 */
+#define PCORE_DBVT_FAT_MARGIN 0.05
 #define PCORE_SLEEP_LIN_VEL_THRESH 0.05 /* 入睡线速度阈值 m/s */
 #define PCORE_SLEEP_ANG_VEL_THRESH 0.05 /* 入睡角速度阈值 rad/s */
 #define PCORE_SLEEP_TIME_THRESH 0.5     /* 连续低速多久后入睡 s */

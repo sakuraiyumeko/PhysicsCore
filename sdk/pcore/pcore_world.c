@@ -1095,6 +1095,8 @@ void pcore_world_init(PCoreWorld *w, double gravity, double medium_density)
     w->sap.count = 0;
     /* 分离轴缓存与模拟岛全部失效（槽位会被重新分配） */
     sep_cache_clear_all(w);
+    /* DBVT 整棵树清空（刚体槽位会被重新分配，叶下标全部作废） */
+    pcore_world_dbvt_reset(w);
     memset(w->islands.parent, 0, sizeof(w->islands.parent));
     memset(w->islands.rank, 0, sizeof(w->islands.rank));
     memset(w->islands.root, 0, sizeof(w->islands.root));
@@ -1236,6 +1238,8 @@ bool pcore_world_remove_body(PCoreWorld *w, int body_id)
             pcore_world_remove_joint(w, j);
         }
     }
+    /* 从查询树里摘掉（异步到下一步也行，但这里是 O(log N)，不值得延后） */
+    pcore_world_dbvt_remove_body_hook(w, body_id);
     /* 摘掉所有涉及该刚体的持久流形：不然槽位被复用时会带着旧冲量串号 */
     manifold_remove_body(w, body_id);
     /* 删掉一个刚体可能正好弄断了某个睡眠岛的唯一接地通路（叠罗汉抽底球），
@@ -2078,6 +2082,8 @@ static void step_solve_position(PCoreWorld *w, double dt, PCoreProfCtx *pc)
             pcore_shape_update_aabb(b);
     }
     /* prev_manifolds 已经在步首指向本帧这块缓冲，不需要再整块 memcpy */
+    /* 位姿已定，把越出胖盒的刚体增量重插。静止/微动刚体在这里只花 6 次比较。 */
+    pcore_world_dbvt_sync(w);
     prof_mark(w, pc, &w->stats.t_pos_solver);
 }
 

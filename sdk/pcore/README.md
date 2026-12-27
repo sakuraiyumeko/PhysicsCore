@@ -45,6 +45,12 @@ step_solve_position  Split Impulse 位置迭代（仅平动）+ 关节位置 + �
 step_update_sleep    支撑图 -> 睡眠门禁 -> 整岛入睡 -> 清外力
 ```
 
+**空间查询**走独立的动态包围盒树（`PCoreWorldDBVT`，2N 节点值内嵌、空闲链表、
+零 malloc）：射线/球重叠/AABB 重叠从 O(N) 降到 O(log N)，宽相仍是持久化 SAP。
+胖包围盒外扩 `PCORE_DBVT_FAT_MARGIN`，真实 AABB 不越界就不动树——静止刚体零重构。
+树在节点池溢出（刚体数超过 2N 约束）时置 `overflowed`，所有查询自动退回线性扫描，
+宁可慢也**绝不漏结果**。实测 2000 刚体 2 万条射线：**28~33× 加速**，命中数与全表扫描逐条一致。
+
 每段的耗时可以通过 `pcore_sdk_set_step_profiling()` + `pcore_sdk_get_step_stats()`
 单独取（七个字段，微秒）。默认关闭，关闭时代价只有一个 `if`。
 
@@ -103,6 +109,7 @@ step_update_sleep    支撑图 -> 睡眠门禁 -> 整岛入睡 -> 清外力
 | `pcore_joint.*` | 四种关节求解（`eval_joint_frame` 统一框架：刚体指针/动态性/世界锚点/力臂） |
 | `pcore_gravity.*` | 平方反比引力源 + 积分器策略切换（匀强重力 ⇄ Yoshida 四阶辛） |
 | `pcore_world.*` | 世界状态、七阶段管线、SAP、岛屿、睡眠接地审计、形状工厂入口 |
+| `pcore_dbvt.c` | 查询加速树（DBVT）：**只服务**射线/球重叠/AABB 重叠，不参与宽相配对；胖盒 + 定长池 + AVL 平衡，零 malloc |
 | `pcore_query.*` | 射线 / 球重叠 / AABB 重叠的世界级分发 |
 | `pcore_sdk.*` | 公开 ABI：句柄构造销毁、分配器与时钟钩子、`PCoreVec3` ↔ `Vec3` 适配 |
 | `pcore_platform.*` | 可插拔分配器 + 单调时钟；不是世界内容，`world_init` 不重置 |

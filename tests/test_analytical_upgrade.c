@@ -1216,6 +1216,213 @@ static void test_normal_block2(void)
     }
 }
 
+/* ============================================================================
+   提交 C 专项：DBVT 查询树（只服务空间查询，宽相仍是 SAP）
+   ============================================================================ */
+
+/* 暴力参照：与 pcore_query 的线性扫描旧实现逐字等价 */
+static int brute_raycast(const PCoreWorld *w, Vec3 origin, Vec3 dir, double max_dist, uint32_t mask)
+{
+    double dl = v3_len(dir);
+    if (dl <= 1e-12)
+        return -1;
+    Vec3 nd = v3_scale(dir, 1.0 / dl);
+    double best = max_dist;
+    int best_id = -1;
+    for (int i = 0; i < w->body_count; ++i)
+    {
+        const PCoreBody *b = &w->bodies[i];
+        if (!b->active || (b->category_bits & mask) == 0)
+            continue;
+        double t = 0.0;
+        Vec3 n = {0.0, 1.0, 0.0};
+        if (pcore_shape_raycast(b, origin, nd, best, &t, &n) && t < best)
+        {
+            best = t;
+            best_id = i;
+        }
+    }
+    return best_id;
+}
+
+static int brute_overlap_sphere(const PCoreWorld *w, Vec3 c, double r, uint32_t mask, int *out, int max_out)
+{
+    int n = 0;
+    for (int i = 0; i < w->body_count && n < max_out; ++i)
+    {
+        const PCoreBody *b = &w->bodies[i];
+        if (!b->active || (b->category_bits & mask) == 0)
+            continue;
+        if (pcore_shape_overlap_sphere(b, c, r))
+            out[n++] = i;
+    }
+    return n;
+}
+
+static int brute_overlap_aabb(const PCoreWorld *w, PCoreAABB box, uint32_t mask, int *out, int max_out)
+{
+    int n = 0;
+    for (int i = 0; i < w->body_count && n < max_out; ++i)
+    {
+        const PCoreBody *b = &w->bodies[i];
+        if (!b->active || (b->category_bits & mask) == 0)
+            continue;
+        if (b->aabb.min.x <= box.max.x && b->aabb.max.x >= box.min.x && b->aabb.min.y <= box.max.y &&
+            b->aabb.max.y >= box.min.y && b->aabb.min.z <= box.max.z && b->aabb.max.z >= box.min.z)
+            out[n++] = i;
+    }
+    return n;
+}
+
+/* 一棵树有多高：沿最长路径递归下去（测试用，节点数很小） */
+static inline int dbvt_leaf_like(const PCoreDBVTNode *n) { return n->body >= 0; }
+
+static int dbvt_depth(const PCoreWorld *w, int idx)
+{
+    if (idx < 0)
+        return 0;
+    const PCoreDBVTNode *n = &w->dbvt.nodes[idx];
+    if (dbvt_leaf_like(n))
+        return 1;
+    int a = dbvt_depth(w, n->left);
+    int b = dbvt_depth(w, n->right);
+    return 1 + ((a > b) ? a : b);
+}
+
+static void test_dbvt_queries(void)
+{
+    char buf[256];
+    PCoreWorld *w = mk_world(9.8, 0.0);
+    pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+    /* 一列 60 个体（X/Z 投影全重叠：这正是 SAP 会退化、而 DBVT 该赢的形态），
+       再撒 40 个散落的球 */
+    int n_col = 60, n_ball = 40;
+    int total = 0;
+    for (int i = 0; i < n_col; ++i)
+    {
+        pcore_sdk_add_box(w, v3(0, 0.3 + (double)i * 0.62, 0), v3(0.3, 0.3, 0.3), 1.0, 0);
+        total++;
+    }
+    for (int i = 0; i < n_ball; ++i)
+    {
+        double a = (double)i * 0.7, r = 1.5 + 0.4 * (double)(i % 9);
+        pcore_sdk_add_sphere(w, v3(r * cos(a), 1.0 + 0.3 * (double)(i % 17), r * sin(a)), 0.2, 1.0, 0);
+        total++;
+    }
+    for (int s = 0; s < 5; ++s)
+        pcore_sdk_step(w, 1.0 / 120.0, 1, 10); /* 让树的同步跑起来 */
+
+    snprintf(buf, sizeof(buf), "%d 个刚体，树深 %d，节点 %d（活跃 2N-1=%d）", total, dbvt_depth(w, w->dbvt.root),
+             w->dbvt.live_nodes, 2 * total - 1);
+    check("DBVT：建树成功且节点数与活跃刚体匹配", pcore_world_dbvt_usable(w) && w->dbvt.live_nodes == 2 * total - 1,
+          buf);
+
+    /* 树不能退化成链表：60 个同轴堆叠 + 40 个散球，深度必须是 O(log N) */
+    snprintf(buf, sizeof(buf), "树深 %d（完全二叉树理论 %.1f，允许 2 倍）", dbvt_depth(w, w->dbvt.root),
+             1.0 + log2((double)total));
+    check("DBVT：一列垂直堆叠也不会退化成链表（AVL 平衡生效）",
+          (double)dbvt_depth(w, w->dbvt.root) <= 2.0 * (1.0 + log2((double)total)), buf);
+
+    /* ---- 射线：DBVT vs 暴力，逐条对拍 ---- */
+    {
+        int mismatch = 0;
+        unsigned seed = 12345u;
+        for (int k = 0; k < 400; ++k)
+        {
+            seed = seed * 1664525u + 1013904223u;
+            double a = ((double)((seed >> 8) & 0xFFFF) / 65535.0) * 6.283185307179586;
+            seed = seed * 1664525u + 1013904223u;
+            double h = ((double)((seed >> 8) & 0xFFFF) / 65535.0) * 2.0 - 1.0;
+            Vec3 o = {6.0 * cos(a) * sqrt(1.0 - h * h), 20.0, 6.0 * sin(a) * sqrt(1.0 - h * h)};
+            Vec3 d = {-o.x, 30.0 * h - 20.0, -o.z};
+            PCoreRayHitInfo hit;
+            int h_ok = pcore_sdk_raycast(w, (PCoreVec3){o.x, o.y, o.z}, (PCoreVec3){d.x, d.y, d.z}, 60.0, 0xFFFFFFFFu,
+                                         &hit);
+            int brute = brute_raycast(w, o, d, 60.0, 0xFFFFFFFFu);
+            int got = (h_ok && hit.body_id >= 0) ? hit.body_id : -1;
+            if (got != brute)
+                mismatch++;
+        }
+        snprintf(buf, sizeof(buf), "400 条随机射线，命中体不一致 %d 条", mismatch);
+        check("DBVT 射线：与线性扫描逐条命中一致", mismatch == 0, buf);
+    }
+
+    /* ---- 球重叠 / AABB 重叠：集合逐项对拍 ---- */
+    {
+        int mismatch = 0;
+        unsigned seed = 999u;
+        for (int k = 0; k < 200; ++k)
+        {
+            seed = seed * 1664525u + 1013904223u;
+            double x = ((double)((seed >> 8) & 0xFFFF) / 65535.0) * 8.0 - 4.0;
+            seed = seed * 1664525u + 1013904223u;
+            double y = ((double)((seed >> 8) & 0xFFFF) / 65535.0) * 30.0;
+            seed = seed * 1664525u + 1013904223u;
+            double z = ((double)((seed >> 8) & 0xFFFF) / 65535.0) * 8.0 - 4.0;
+            seed = seed * 1664525u + 1013904223u;
+            double rad = 0.3 + ((double)((seed >> 8) & 0xFFFF) / 65535.0) * 2.0;
+            int a[128], b[128];
+            int na = pcore_sdk_overlap_sphere(w, (PCoreVec3){x, y, z}, rad, 0xFFFFFFFFu, a, 128);
+            int nb = brute_overlap_sphere(w, (Vec3){x, y, z}, rad, 0xFFFFFFFFu, b, 128);
+            if (na != nb)
+                mismatch++;
+            else
+                for (int i = 0; i < na; ++i)
+                    if (a[i] != b[i])
+                        mismatch++;
+            PCoreAABBInfo box = {{x - rad, y - rad, z - rad}, {x + rad, y + rad, z + rad}};
+            int cb = pcore_sdk_overlap_aabb(w, box, 0xFFFFFFFFu, a, 128);
+            PCoreAABB iab;
+            iab.min = (Vec3){box.min.x, box.min.y, box.min.z};
+            iab.max = (Vec3){box.max.x, box.max.y, box.max.z};
+            int db = brute_overlap_aabb(w, iab, 0xFFFFFFFFu, b, 128);
+            if (cb != db)
+                mismatch++;
+            else
+                for (int i = 0; i < cb; ++i)
+                    if (a[i] != b[i])
+                        mismatch++;
+        }
+        snprintf(buf, sizeof(buf), "200 组随机构型，球重叠/AABB 重叠集合不一致 %d 处", mismatch);
+        check("DBVT 重叠查询：与线性扫描集合逐项一致（含顺序）", mismatch == 0, buf);
+    }
+
+    /* ---- 动态增删 + 越出胖盒的增量重插 ---- */
+    {
+        int before = w->dbvt.live_nodes;
+        int extra = pcore_sdk_add_sphere(w, v3(0, 40, 0), 0.2, 1.0, 0);
+        pcore_sdk_step(w, 1.0 / 120.0, 1, 10);
+        int after_add = w->dbvt.live_nodes;
+        /* 把它挪走：真实 AABB 越出胖盒 -> 必须重插，而不是留在原地 */
+        pcore_sdk_set_rotation(w, extra, (PCoreQuat){1, 0, 0, 0});
+        w->bodies[extra].pos = (Vec3){20.0, 40.0, 20.0};
+        pcore_shape_update_aabb(&w->bodies[extra]);
+        pcore_sdk_step(w, 1.0 / 120.0, 1, 10);
+        int buf1[4];
+        int at_old = pcore_sdk_overlap_sphere(w, (PCoreVec3){0, 40, 0}, 1.0, 0xFFFFFFFFu, buf1, 4);
+        int at_new = pcore_sdk_overlap_sphere(w, (PCoreVec3){20, 40, 20}, 1.0, 0xFFFFFFFFu, buf1, 4);
+        snprintf(buf, sizeof(buf), "加体后节点 %d->%d；挪到 (20,40,20) 后：原点命中 %d、新点命中 %d", before, after_add,
+                 at_old, at_new);
+        check("DBVT：动态新增入树、越出胖盒后增量重插", after_add == before + 2 && at_old == 0 && at_new >= 1, buf);
+
+        int removed_ok = pcore_sdk_remove_body(w, extra);
+        pcore_sdk_step(w, 1.0 / 120.0, 1, 10);
+        snprintf(buf, sizeof(buf), "删体后节点 %d（应为 %d）", w->dbvt.live_nodes, 2 * total - 1 + 0);
+        check("DBVT：删刚体后叶节点与内部节点一起回收", removed_ok && w->dbvt.live_nodes == 2 * total - 1, buf);
+    }
+
+    /* ---- 池满时不许漏结果：折回线性扫描 ---- */
+    {
+        bool saved = w->dbvt.overflowed;
+        w->dbvt.overflowed = true; /* 伪造"池满" */
+        snprintf(buf, sizeof(buf), "overflowed=1 时 usable=%d", (int)pcore_world_dbvt_usable(w));
+        check("DBVT：池满标志置位后查询退回线性扫描（usable=false）", !pcore_world_dbvt_usable(w), buf);
+        w->dbvt.overflowed = saved;
+    }
+
+    pcore_sdk_destroy_world(w);
+}
+
 /* ============================ 4. 回归 ============================ */
 
 static void regress_free_fall(void)
@@ -2397,6 +2604,8 @@ int main(void)
     test_quadratic_drag_closed_form();
     printf("\n======== 10. 提交 B 专项（2×2 块求解）========\n");
     test_normal_block2();
+    printf("\n======== 11. 提交 C 专项（DBVT 查询树）========\n");
+    test_dbvt_queries();
     section_leak_check("[泄漏] 状态变更段落", base_blocks, base_bytes);
 
     /* ---- 5. 显式走一遍 clear_shapes 的账 ----

@@ -41,23 +41,46 @@ bool pcore_world_raycast(const PCoreWorld *w, Vec3 origin, Vec3 dir, double max_
         }
     }
 
-    for (int i = 0; i < w->body_count; ++i)
+    /* 刚体部分走 DBVT（O(log N) + 精确形状求交）。
+       DBVT 与线性扫描给出**完全等价**的结果：胖盒只剪枝，t 的比较语义
+       （更近才换、相等时保留下标更小者）与线性扫描一致；树不可用时退回全表扫。 */
+    int hit_body = -1;
+    double t_hit = 0.0;
+    Vec3 n_hit = {0.0, 1.0, 0.0};
+    if (pcore_world_dbvt_raycast(w, origin, ndir, best_t, layer_mask, &hit_body, &t_hit, &n_hit))
     {
-        const PCoreBody *b = &w->bodies[i];
-        if (!b->active || (b->category_bits & layer_mask) == 0)
-            continue;
-
-        double t = 0.0;
-        Vec3 n = {0.0, 1.0, 0.0};
-        if (pcore_shape_raycast(b, origin, ndir, best_t, &t, &n) && t < best_t)
+        if (t_hit < best_t || (t_hit == best_t && (out_hit->body_id < 0 || hit_body < out_hit->body_id)))
         {
-            best_t = t;
+            best_t = t_hit;
             out_hit->hit = true;
-            out_hit->body_id = i;
+            out_hit->body_id = hit_body;
             out_hit->plane_id = -1;
-            out_hit->distance = t;
-            out_hit->point = v3_add(origin, v3_scale(ndir, t));
-            out_hit->normal = n;
+            out_hit->distance = t_hit;
+            out_hit->point = v3_add(origin, v3_scale(ndir, t_hit));
+            out_hit->normal = n_hit;
+        }
+    }
+    else if (!pcore_world_dbvt_usable(w))
+    {
+        /* 树不可用（节点池溢出 / 空树）：退回原来的线性扫描，语义逐项一致 */
+        for (int i = 0; i < w->body_count; ++i)
+        {
+            const PCoreBody *b = &w->bodies[i];
+            if (!b->active || (b->category_bits & layer_mask) == 0)
+                continue;
+
+            double t = 0.0;
+            Vec3 n = {0.0, 1.0, 0.0};
+            if (pcore_shape_raycast(b, origin, ndir, best_t, &t, &n) && t < best_t)
+            {
+                best_t = t;
+                out_hit->hit = true;
+                out_hit->body_id = i;
+                out_hit->plane_id = -1;
+                out_hit->distance = t;
+                out_hit->point = v3_add(origin, v3_scale(ndir, t));
+                out_hit->normal = n;
+            }
         }
     }
 
@@ -68,6 +91,8 @@ int pcore_world_overlap_sphere(const PCoreWorld *w, Vec3 center, double radius, 
 {
     if (!w || !out_body_ids || max_results <= 0 || radius < 0.0)
         return 0;
+    if (pcore_world_dbvt_usable(w))
+        return pcore_world_dbvt_overlap_sphere(w, center, radius, layer_mask, out_body_ids, max_results);
     int count = 0;
     for (int i = 0; i < w->body_count && count < max_results; ++i)
     {
@@ -85,6 +110,8 @@ int pcore_world_overlap_aabb(const PCoreWorld *w, PCoreAABB box, uint32_t layer_
 {
     if (!w || !out_body_ids || max_results <= 0)
         return 0;
+    if (pcore_world_dbvt_usable(w))
+        return pcore_world_dbvt_overlap_aabb(w, box, layer_mask, out_body_ids, max_results);
     int count = 0;
     for (int i = 0; i < w->body_count && count < max_results; ++i)
     {
