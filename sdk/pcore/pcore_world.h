@@ -91,6 +91,17 @@ typedef struct PCoreWorld
     /* 支撑图标记：每帧重置后由流形/关节填。放世界结构体里是为了省掉栈上
        每帧一次 memset + 保证大刚体数下不爆线程栈。 */
     bool has_support[PCORE_MAX_BODIES];
+    /* ---------- 睡眠接地审计（有根支撑可达性） ----------
+       只有沿接触/关节能连到接地点（静态刚体或无限平面）的岛才允许睡。
+       sleep_rooted 每帧重算，sleep_audit_dirty 由外部变更（删刚体/删关节/
+       改质量/改朝向）置位，让悬空岛在下一帧的首个求解阶段之前就被叫醒。 */
+    unsigned char sleep_rooted[PCORE_MAX_BODIES];
+    bool sleep_audit_dirty;
+    long step_tick;          /* 步计数，用于周期巡检与“本帧是否审计过”戳 */
+    long sleep_audit_stamp;  /* 最近一次审计的 step_tick，-1 表示从未审计 */
+    int sleep_queue[PCORE_MAX_BODIES];        /* 审计 BFS 队列（预分配，零动态分配） */
+    int joint_head[PCORE_MAX_BODIES];         /* 关节邻接链表头（按体索引） */
+    int joint_next[PCORE_MAX_JOINTS * 2];     /* 关节邻接链表：每根关节两端各一个节点 */
     /* 速度求解器的世界逆惯量缓存（1:1 直接索引，和 PCoreBody 同下标） */
     PCoreSolverInertia solver_inertia[PCORE_MAX_BODIES];
     /* 接触点预计算块：按 [流形池槽位 * 4 + 点下标] 1:1 对应 manifold_pool，

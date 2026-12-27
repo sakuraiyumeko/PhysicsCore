@@ -1721,6 +1721,105 @@ static void test_state_lifecycle(void)
         check("单端关节改属性叫醒动态侧", slept && woke, buf);
         pcore_sdk_destroy_world(w);
     }
+
+    /* 7.8 睡眠接地审计：把一摞球的底球删掉，上面悬空的睡眠体必须当帧醒来。
+       这就是"抽掉支撑后整串球悬在半空 5 秒"那个 bug 的守卫：
+       睡眠阶段原来对已睡刚体直接 continue，has_support 从不重算，
+       而 has_support 本身也只是"参与了某条接触"，不看能不能连到地面。 */
+    {
+        PCoreWorld *w = mk_world(9.8, 0.0);
+        pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+        pcore_sdk_add_plane(w, v3(0, 0, 0), v3(0, 1, 0), 0);
+        int ids[4];
+        for (int i = 0; i < 4; ++i)
+            ids[i] = pcore_sdk_add_sphere(w, v3(0, 0.2 + (double)i * 0.3995, 0), 0.2, 1.0, 0);
+        for (int s = 0; s < 300; ++s)
+            pcore_sdk_step(w, 1.0 / 120.0, 1, 10);
+        int slept = 0;
+        for (int i = 0; i < 4; ++i)
+            slept += w->bodies[ids[i]].sleeping;
+        double y_before = w->bodies[ids[1]].pos.y;
+        pcore_sdk_remove_body(w, ids[0]);
+        for (int s = 0; s < 3; ++s)
+            pcore_sdk_step(w, 1.0 / 120.0, 1, 10);
+        int awake = 0;
+        for (int i = 1; i < 4; ++i)
+            awake += w->bodies[ids[i]].sleeping ? 0 : 1;
+        double y_after = w->bodies[ids[1]].pos.y;
+        snprintf(buf, sizeof(buf), "删底球前入睡 %d/4；3 帧后醒 %d/3，y %.5f -> %.5f（应下降）", slept, awake, y_before,
+                 y_after);
+        check("睡眠接地审计：删掉唯一支撑后悬空睡眠岛当帧唤醒", slept == 4 && awake == 3 && y_after < y_before - 1e-4,
+              buf);
+        pcore_sdk_destroy_world(w);
+    }
+
+    /* 7.9 单点曲率接触的静置穿透必须被压紧，面接触的 2 mm 死区必须不动。
+       球-球残余穿透 pen 会直接换成 sqrt(2·(2r)·pen) 的横向套筒余量：
+       pen = 2.8 mm、r = 0.2 m 时是 4.6 cm，一串球就能当刚性斜杆用。 */
+    {
+        PCoreWorld *w = mk_world(9.8, 0.0);
+        pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+        pcore_sdk_add_plane(w, v3(0, 0, 0), v3(0, 1, 0), 0);
+        for (int i = 0; i < 8; ++i)
+            pcore_sdk_add_sphere(w, v3(0, 0.2 + (double)i * 0.3995, 0), 0.2, 1.0, 0);
+        for (int s = 0; s < 300; ++s)
+            pcore_sdk_step(w, 1.0 / 120.0, 1, 14);
+        double pen_ball = 0.0;
+        for (int m = 0; m < w->manifold_count; ++m)
+        {
+            const PCoreManifold *mf = &w->manifolds[m];
+            if (mf->body_b < 0)
+                continue;
+            for (int p = 0; p < mf->point_count; ++p)
+                if (mf->points[p].penetration > pen_ball)
+                    pen_ball = mf->points[p].penetration;
+        }
+        snprintf(buf, sizeof(buf), "球-球静置穿透 %.3f mm（改前 2.7~2.9 mm；理论下限 = 死区 0.2 + ½g·dt² 0.34）",
+                 pen_ball * 1000.0);
+        check("单点曲率接触：球-球静置穿透压到 1 mm 以内", pen_ball > 0.0 && pen_ball < 0.001, buf);
+        pcore_sdk_destroy_world(w);
+
+        /* 同一份代码里，面接触（20 层塔）必须仍然吃 2 mm 死区，否则塔的防抖标定就被顺手改了 */
+        w = mk_world(9.8, 0.0);
+        pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+        pcore_sdk_add_plane(w, v3(0, 0, 0), v3(0, 1, 0), 0);
+        for (int i = 0; i < 10; ++i)
+            pcore_sdk_add_box(w, v3(0, 0.3 + i * 0.6, 0), v3(0.3, 0.3, 0.3), 1.0, 0);
+        for (int s = 0; s < 600; ++s)
+            pcore_sdk_step(w, 1.0 / 120.0, 1, 14);
+        double pen_face = 0.0;
+        for (int m = 0; m < w->manifold_count; ++m)
+        {
+            const PCoreManifold *mf = &w->manifolds[m];
+            for (int p = 0; p < mf->point_count; ++p)
+                if (mf->points[p].penetration > pen_face)
+                    pen_face = mf->points[p].penetration;
+        }
+        snprintf(buf, sizeof(buf), "面接触静置穿透 %.3f mm（应当仍 > 1.5 mm：2 mm 死区未动）", pen_face * 1000.0);
+        check("面接触死区未被顺手改动（20 层塔防抖标定）", pen_face > 0.0015, buf);
+        pcore_sdk_destroy_world(w);
+    }
+
+    /* 7.10 关节拓扑也是接地根：吊在静态锚点上的刚体不能因为"没有任何接触流形"
+       被判成悬空（否则吊挂结构永远睡不着，而且每 15 帧被唤醒一次白烧 CPU）。 */
+    {
+        PCoreWorld *w = mk_world(9.8, 0.0);
+        pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+        int anchor = pcore_sdk_add_box(w, v3(0, 3, 0), v3(0.1, 0.1, 0.1), 0.0, 0);
+        int bob = pcore_sdk_add_box(w, v3(0, 2.5, 0), v3(0.1, 0.1, 0.1), 1.0, 0);
+        int j = pcore_sdk_add_ball_joint(w, anchor, bob, v3(0, 0, 0), v3(0, 0.5, 0));
+        pcore_sdk_set_joint_softness(w, j, 2.0, 0.9, false);
+        for (int s = 0; s < 200; ++s)
+            pcore_sdk_step(w, 1.0 / 120.0, 1, 10);
+        int rooted = w->sleep_rooted[bob];
+        int manifolds = 0;
+        for (int m = 0; m < w->manifold_count; ++m)
+            if (w->manifolds[m].body_a == bob || w->manifolds[m].body_b == bob)
+                manifolds++;
+        snprintf(buf, sizeof(buf), "吊摆与外界 0 条接触流形，但关节连到静态锚点：rooted=%d", rooted);
+        check("关节拓扑算接地根（吊挂结构不被判成悬空）", rooted == 1 && manifolds == 0, buf);
+        pcore_sdk_destroy_world(w);
+    }
 }
 
 /* ---- 5.3 策略表完整性与越界保护 ---- */

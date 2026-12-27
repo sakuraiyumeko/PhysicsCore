@@ -488,18 +488,17 @@ static void print_contacts(const PCoreWorld *w)
     printf("\n");
 }
 
-static PCoreWorld *mk_column(int ids[8], double *r_out, double *gap_out)
+static PCoreWorld *mk_column(int ids[8], double lateral_step)
 {
     const double r = 0.2, gap = 0.3995; /* 间距比 2r 小 0.5 mm：上来就有接触 */
     PCoreWorld *w = mk_world(9.8);
     pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
     pcore_sdk_add_plane(w, v3(0, 0, 0), v3(0, 1, 0), 0);
+    /* lateral_step：每层一个极小的横向台阶。真实球不会完美对中，
+       而完美对中的列在触地后也会完美重列——看不出"散开"，所以只给
+       col_knock 加 0.4 mm 台阶（远小于半径 r=0.2 m，仍是"几乎对中"）。 */
     for (int i = 0; i < 8; ++i)
-        ids[i] = pcore_sdk_add_sphere(w, v3(0, r + (double)i * gap, 0), r, 1.0, 0);
-    if (r_out)
-        *r_out = r;
-    if (gap_out)
-        *gap_out = gap;
+        ids[i] = pcore_sdk_add_sphere(w, v3((double)i * lateral_step, r + (double)i * gap, 0), r, 1.0, 0);
     return w;
 }
 
@@ -530,7 +529,7 @@ static void scene_column_knock(void)
 {
     const int N = 8, settle = 600, after = 600;
     int ids[8];
-    PCoreWorld *w = mk_column(ids, NULL, NULL);
+    PCoreWorld *w = mk_column(ids, 0.0004);
 
     g_show_impulse = 1;
     for (int s = 1; s <= settle + after; ++s)
@@ -556,7 +555,7 @@ static void scene_column(void)
 {
     const int N = 8, steps = 300, iter = 14;
     int ids[8];
-    PCoreWorld *w = mk_column(ids, NULL, NULL);
+    PCoreWorld *w = mk_column(ids, 0.0);
     pcore_sdk_set_momentum(w, ids[N - 1], v3(0.15, 0.0, 0.0));
 
     g_show_impulse = 1;

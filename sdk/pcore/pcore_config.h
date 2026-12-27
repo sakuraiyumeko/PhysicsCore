@@ -23,6 +23,20 @@
 #define PCORE_MIN_SOLVER_ITERS 1        /* 速度求解最少迭代次数 */
 #define PCORE_CONTACT_POS_SLOP 0.002      /* 位置纠偏死区，避免抖动 m */
 #define PCORE_CONTACT_BAUMGARTE_BETA 0.45 /* 位置纠偏比例 (无量纲) */
+/* 单点曲率接触（球/胶囊/尖角，point_count == 1）的专用死区与增益。
+   为什么不能直接改全局 slop：2 mm 死区是 20 层盒子塔防抖的标定基准（面接触会互锁）；
+   但球-球这种点接触不一样——2.8 mm 残余穿透经球面几何放大后，每对球能横向错开
+   sqrt(2·d·pen) = 4.6 cm 而接触不断，一串球就能当刚性斜杆用（§5.4 的糖葫芦现象）。
+   实测：20 层塔与链条的流形全是 4 点面接触，这条规则对它们一条都不命中。 */
+#define PCORE_CONTACT_POS_SLOP_POINT_REL 0.1 /* 单点接触死区 = 0.1 * 面接触死区 (无量纲) */
+#define PCORE_CONTACT_POS_SLOP_POINT (PCORE_CONTACT_POS_SLOP * PCORE_CONTACT_POS_SLOP_POINT_REL) /* 0.2 mm */
+#ifndef PCORE_POSITION_BETA_POINT
+#define PCORE_POSITION_BETA_POINT 0.45 /* 单点接触的纠偏增益（收敛更快，仍 < 1 不发散） */
+#endif
+/* 睡眠接地审计：有睡眠体时每隔这么多帧做一次有根支撑巡检（应对底层纯滑脱） */
+#ifndef PCORE_SLEEP_AUDIT_INTERVAL
+#define PCORE_SLEEP_AUDIT_INTERVAL 15
+#endif
 #ifndef PCORE_POSITION_ITERATIONS
 #define PCORE_POSITION_ITERATIONS 8       /* Split Impulse 的伪速度迭代轮数 */
 #endif

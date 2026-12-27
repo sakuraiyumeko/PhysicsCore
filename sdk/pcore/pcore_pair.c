@@ -892,10 +892,18 @@ static void solve_position_impl(PCoreBody *bodies, PCoreManifold *m, double dt,
     /* 目标法向伪速度：负值表示"应该互相分离"（单位 m/s，下面还要乘 dt） */
     Vec3 n = m->normal;
 
+    /* 单点流形 = 曲率接触（球/胶囊/尖角）。它的残余穿透会被球面几何放大：
+       两个半径 r 的球拉开 d 后，中心距 sqrt(d² + 横向²)，只要还 < 2r 接触就不算断，
+       所以穿透 pen 直接换来 sqrt(2·(2r)·pen) 的横向"套筒"余量：
+       pen = 2.8 mm、r = 0.2 m 时是 4.6 cm，一串球就能当刚性斜杆用（糖葫芦）。
+       面接触（多点）没有这个放大，依旧用 2 mm 死区保 20 层塔的防抖标定。 */
+    const double pos_slop = (m->point_count == 1) ? PCORE_CONTACT_POS_SLOP_POINT : PCORE_CONTACT_POS_SLOP;
+    const double pos_beta = (m->point_count == 1) ? PCORE_POSITION_BETA_POINT : PCORE_POSITION_BETA;
+
     for (int i = 0; i < m->point_count; ++i)
     {
         PCoreContactPoint *cp = &m->points[i];
-        double pen = cp->penetration - PCORE_CONTACT_POS_SLOP;
+        double pen = cp->penetration - pos_slop;
         if (pen <= 0.0)
         {
             cp->acc_push = 0.0;
@@ -904,7 +912,7 @@ static void solve_position_impl(PCoreBody *bodies, PCoreManifold *m, double dt,
         /* 法线 n 由 A 指向 B，分离意味着 A 沿 -n、B 沿 +n 运动，
            即"B 相对 A 沿 n 的速度"为正。所以目标伪速度取正值：
            本步要消掉 beta*pen 的穿透量，换算成速度就是 beta*pen/dt。 */
-        double corr = PCORE_POSITION_BETA * pen;
+        double corr = pos_beta * pen;
         if (corr > PCORE_POSITION_MAX_CORRECTION)
             corr = PCORE_POSITION_MAX_CORRECTION;
         double target = corr / dt;

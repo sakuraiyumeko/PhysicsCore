@@ -557,6 +557,133 @@ static void build_layers(PCoreWorld *w)
             w->layer[i] = 1;
 }
 
+/* ---------- 睡眠接地审计：有根支撑可达性 ----------
+
+   规则：只有沿当前活跃流形 / 有效关节能连到**接地点**的岛才允许入睡。
+   接地点 = 静态刚体（mass <= 0，含三角网格地形）、无限平面接触（body_b < 0 的流形）、
+   以及关节另一端是静态刚体的那类拓扑。走不到的动态刚体 sleep_rooted = 0。
+
+   为什么必须沿关节也走：吊在静态锚点上的链/摆根本没有任何接触流形，
+   只看接触的话它们会被当成"悬空"，从此永远睡不着。
+
+   复用 build_layers 已经建好的接触邻接表（layer_head / layer_next），所以本函数
+   **必须在 build_layers 之后调用**。复杂度 O(V + 流形 + 关节)，预分配队列，零动态分配。 */
+static void build_sleep_support(PCoreWorld *w)
+{
+    unsigned char *rooted = w->sleep_rooted;
+    memset(rooted, 0, sizeof(w->sleep_rooted));
+
+    /* 关节邻接（每根关节两端各一个节点，链表头按体索引） */
+    for (int i = 0; i <= w->body_count; ++i)
+        w->joint_head[i] = PCORE_INVALID_INDEX;
+    int je = 0;
+    for (int j = 0; j < w->joint_count; ++j)
+    {
+        const PCoreJoint *jt = &w->joints[j];
+        if (!jt->active || jt->body_a < 0 || jt->body_b < 0)
+            continue;
+        if (jt->body_a >= w->body_count || jt->body_b >= w->body_count)
+            continue;
+        if (je + 2 > PCORE_MAX_JOINTS * 2)
+            break;
+        w->joint_next[je] = w->joint_head[jt->body_a];
+        w->joint_head[jt->body_a] = je++;
+        w->joint_next[je] = w->joint_head[jt->body_b];
+        w->joint_head[jt->body_b] = je++;
+    }
+
+    int head = 0;
+    int tail = 0;
+    /* 根 1：静态刚体 */
+    for (int i = 0; i < w->body_count; ++i)
+    {
+        if (w->bodies[i].active && w->bodies[i].mass <= 0.0)
+        {
+            rooted[i] = 1;
+            w->sleep_queue[tail++] = i;
+        }
+    }
+    /* 根 2：无限平面接触（平面流形的 body_b == -1，不占邻接表槽位） */
+    for (int k = 0; k < w->manifold_count; ++k)
+    {
+        const PCoreManifold *m = &w->manifold_pool[k];
+        if (m->body_b >= 0)
+            continue;
+        if (m->body_a >= 0 && m->body_a < w->body_count && !rooted[m->body_a])
+        {
+            rooted[m->body_a] = 1;
+            w->sleep_queue[tail++] = m->body_a;
+        }
+    }
+
+    while (head < tail)
+    {
+        int idx = w->sleep_queue[head++];
+        for (int e = w->layer_head[idx]; e >= 0; e = w->layer_next[e])
+        {
+            const PCoreManifold *m = &w->manifold_pool[e / 2];
+            int other = (m->body_a == idx) ? m->body_b : m->body_a;
+            if (other < 0 || other >= w->body_count || rooted[other])
+                continue;
+            rooted[other] = 1;
+            if (tail < PCORE_MAX_BODIES)
+                w->sleep_queue[tail++] = other;
+        }
+        for (int e = w->joint_head[idx]; e >= 0; e = w->joint_next[e])
+        {
+            const PCoreJoint *jt = &w->joints[e / 2];
+            int other = (jt->body_a == idx) ? jt->body_b : jt->body_a;
+            if (other < 0 || other >= w->body_count || rooted[other])
+                continue;
+            rooted[other] = 1;
+            if (tail < PCORE_MAX_BODIES)
+                w->sleep_queue[tail++] = other;
+        }
+    }
+}
+
+/* 悬空睡眠岛：当帧全岛唤醒 + 清掉悬空期间冻住的热启动冲量。
+   不先清冲量就直接醒，醒来第一帧会吃到悬空时那份假载荷，整串球会向上弹一下。 */
+static void sleep_support_wake(PCoreWorld *w)
+{
+    bool any_stranded = false;
+    for (int i = 0; i < w->body_count; ++i)
+    {
+        const PCoreBody *b = &w->bodies[i];
+        if (b->active && b->mass > 0.0 && b->sleeping && !w->sleep_rooted[i])
+        {
+            any_stranded = true;
+            break;
+        }
+    }
+    if (!any_stranded)
+        return;
+
+    /* 先清冲量：命中的是"两侧都在悬空分量里"的流形（含刚被摘掉支撑的接触） */
+    for (int k = 0; k < w->manifold_count; ++k)
+    {
+        PCoreManifold *m = &w->manifold_pool[k];
+        bool rooted_a = (m->body_a >= 0 && m->body_a < w->body_count && w->sleep_rooted[m->body_a]);
+        bool rooted_b = (m->body_b < 0) ? true : (m->body_b < w->body_count && w->sleep_rooted[m->body_b]);
+        if (rooted_a && rooted_b)
+            continue;
+        for (int p = 0; p < m->point_count; ++p)
+        {
+            m->points[p].acc_jn = 0.0;
+            m->points[p].acc_jt1 = 0.0;
+            m->points[p].acc_jt2 = 0.0;
+        }
+    }
+    for (int i = 0; i < w->body_count; ++i)
+    {
+        PCoreBody *b = &w->bodies[i];
+        if (!b->active || b->mass <= 0.0 || !b->sleeping || w->sleep_rooted[i])
+            continue;
+        b->sleeping = false;
+        b->sleep_timer = 0.0;
+    }
+}
+
 /* 按"接触双方的较低层级"给流形排序（低层先解，支撑才能自下而上传递）。
    同时只保留"至少一侧清醒"的流形，并按所属岛填好迭代上限与冲击遍数。 */
 static void sort_manifolds_by_layer(PCoreWorld *w)
@@ -985,6 +1112,11 @@ void pcore_world_init(PCoreWorld *w, double gravity, double medium_density)
     memset(w->isl_sleep_ok, 0, sizeof(w->isl_sleep_ok));
     w->island_count = 0;
     w->solve_count = 0;
+    /* 睡眠接地审计状态 */
+    memset(w->sleep_rooted, 0, sizeof(w->sleep_rooted));
+    w->sleep_audit_dirty = true; /* 首次必然要审一次 */
+    w->step_tick = 0;
+    w->sleep_audit_stamp = -1;
     /* 积分器策略回到默认（匀强重力） */
     pcore_integrator_select(w);
     /* 重置世界时把共享形状与调试棱表也放掉，否则反复切场景会把 128 个形状槽位漏光。
@@ -1113,6 +1245,9 @@ bool pcore_world_remove_body(PCoreWorld *w, int body_id)
     }
     /* 摘掉所有涉及该刚体的持久流形：不然槽位被复用时会带着旧冲量串号 */
     manifold_remove_body(w, body_id);
+    /* 删掉一个刚体可能正好弄断了某个睡眠岛的唯一接地通路（叠罗汉抽底球），
+       置脏让下一帧的接地审计立刻把它唤醒。 */
+    w->sleep_audit_dirty = true;
     /* 分离轴缓存里涉及该刚体的条目同样必须失效 */
     sep_cache_clear_body(w, body_id);
     /* 跟随这个刚体的引力源必须立刻停用：槽位复用后它会变成"幽灵引力"，
@@ -1293,6 +1428,8 @@ bool pcore_world_remove_joint(PCoreWorld *w, int joint_id)
         return false;
     w->joints[joint_id].active = false;
     w->free_joints[w->free_joint_count++] = joint_id;
+    /* 关节是支撑拓扑的一部分：拆掉吊着某个睡眠岛的关节，它就没有根了 */
+    w->sleep_audit_dirty = true;
     return true;
 }
 /* 关节属性被人从外面改了：把还醒着的动态侧唤醒并清零计时器。
@@ -1381,6 +1518,8 @@ void pcore_world_set_mass(PCoreWorld *w, int body_id, double mass)
     }
     b->mass = mass;
     pcore_shape_update_inertia(b);
+    /* 静态/动态状态切换会改"谁是根"，整张支撑图都要重审 */
+    w->sleep_audit_dirty = true;
 }
 void pcore_world_set_rotation(PCoreWorld *w, int body_id, Quat rot)
 {
@@ -1399,6 +1538,8 @@ void pcore_world_set_rotation(PCoreWorld *w, int body_id, Quat rot)
     b->sleeping = false;
     b->sleep_timer = 0.0;
     manifold_remove_body(w, body_id);
+    /* 把一块支撑面转走，上面的睡眠岛就失去接地通路了 */
+    w->sleep_audit_dirty = true;
 }
 void pcore_world_set_collision_filter(PCoreWorld *w, int body_id, uint32_t category_bits, uint32_t mask_bits)
 {
@@ -1697,6 +1838,36 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
 
     /* 建层 -> 建岛 -> 整岛唤醒 -> 求解顺序（低层优先，只含清醒流形） */
     build_layers(w);
+
+    /* ---- 睡眠接地审计的门禁 ----
+       常态（没有睡眠体、没有临近入睡的岛、外部无变更）整趟 O(V+E) BFS 直接跳过。 */
+    w->step_tick++;
+    {
+        bool any_sleeping = false;
+        bool near_sleep = false;
+        for (int i = 0; i < w->body_count; ++i)
+        {
+            const PCoreBody *b = &w->bodies[i];
+            if (!b->active || b->mass <= 0.0)
+                continue;
+            if (b->sleeping)
+                any_sleeping = true;
+            else if (b->sleep_timer >= 0.5 * PCORE_SLEEP_TIME_THRESH)
+                near_sleep = true;
+            if (any_sleeping && near_sleep)
+                break;
+        }
+        bool need_audit = w->sleep_audit_dirty || near_sleep ||
+                          (any_sleeping && (w->step_tick % PCORE_SLEEP_AUDIT_INTERVAL) == 0);
+        if (need_audit)
+        {
+            build_sleep_support(w); /* 填 sleep_rooted */
+            sleep_support_wake(w);  /* 悬空睡眠岛当帧唤醒 + 清掉冻结冲量 */
+            w->sleep_audit_stamp = w->step_tick;
+            w->sleep_audit_dirty = false;
+        }
+    }
+
     build_islands(w, solver_iterations);
     island_wake_pass(w);
     sort_manifolds_by_layer(w);
@@ -1891,6 +2062,14 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
             continue;
         int root = w->isl_root[i];
         if (!has_support[i])
+        {
+            b->sleep_timer = 0.0;
+            w->isl_sleep_ok[root] = 0;
+            continue;
+        }
+        /* 不接地的悬空岛严禁入睡。只在"本帧做过审计"时用 sleep_rooted 判，
+           否则会死锁：审计不跑 → 标志陈旧 → 复位计时器 → 永远 near_sleep 不到 → 审计永不跑。 */
+        if (w->sleep_audit_stamp == w->step_tick && !w->sleep_rooted[i])
         {
             b->sleep_timer = 0.0;
             w->isl_sleep_ok[root] = 0;
