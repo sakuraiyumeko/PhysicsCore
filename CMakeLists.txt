@@ -73,6 +73,11 @@ foreach(PLUGIN_NAME ${PLUGIN_SUBDIRS})
                 target_compile_definitions(${TARGET_NAME} PRIVATE PCORE_USE_DLL)
                 target_link_libraries(${TARGET_NAME} PRIVATE pcore_sdk)
             endif()
+            # 渲染桥插件要用纯函数式的线框棱表生成器（pcore_debug_build_convex_edges），
+            # 它声明在 sdk/pcore 里，所以只有这个插件需要那条 include 路径。
+            if(PLUGIN_NAME STREQUAL "pcore")
+                target_include_directories(${TARGET_NAME} PRIVATE "${CMAKE_SOURCE_DIR}/sdk/pcore")
+            endif()
         endif()
     endif()
 endforeach()

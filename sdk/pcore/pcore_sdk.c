@@ -1,5 +1,4 @@
 #include "pcore_api.h"
-#include "pcore_debug_draw.h"
 #include "pcore_platform.h"
 #include "pcore_query.h"
 #include "pcore_world.h"
@@ -247,12 +246,12 @@ static Vec3 display_half_ext(PCoreShape type, double radius, Vec3 half_ext)
     return half_ext;
 }
 
-/* 填一个可绘制部件。棱表不再是形状资产的一部分：它由 pcore_debug_draw 按 shape_id
-   惰性生成并缓存在世界里，返回的指针归世界分配器管，调用方不需要也不允许 free。
-   这里对 const PCoreWorld* 做显式去 const 转型是因为"惰性建缓存"必然要写世界；
-   公开签名保持 const 是为了不破坏既有 C ABI。 */
-static void fill_render_part(PCoreWorld *w, PCoreRenderPart *p, PCoreShape type, Vec3 half_ext, Vec3 local_pos,
-                             const PCoreShapeAsset *asset, int shape_id)
+/* 填一个可绘制部件。提交 3 起**视图棱表彻底离开内核**：
+   这里只交出顶点流（碰撞数据本身），edges / edge_count 恒为 NULL / 0。
+   想画线框的调用方自己用 pcore_debug_build_convex_edges() 往自己的缓冲区里生成。
+   所以本函数是只读的：不再需要为"惰性建缓存"去写世界。 */
+static void fill_render_part(PCoreRenderPart *p, PCoreShape type, Vec3 half_ext, Vec3 local_pos,
+                             const PCoreShapeAsset *asset)
 {
     Vec3 disp = display_half_ext(type, asset ? asset->radius : 0.0, half_ext);
     p->shape = (int)type;
@@ -264,16 +263,9 @@ static void fill_render_part(PCoreWorld *w, PCoreRenderPart *p, PCoreShape type,
     p->edge_count = 0;
     if (type == PCORE_SHAPE_CONVEX && asset && asset->convex_verts)
     {
-        /* Vec3 就是三个连续的 double，直接交出去给渲染层用 */
+        /* Vec3 就是三个连续的 double，直接交出去给渲染层用（只读，生命周期跟形状资产一致） */
         p->points = (const double *)asset->convex_verts;
         p->point_count = asset->convex_vert_count;
-        const int *edges = NULL;
-        int edge_count = 0;
-        if (shape_id >= 0 && pcore_debug_draw_convex_edges(w, shape_id, &edges, &edge_count))
-        {
-            p->edges = edges;
-            p->edge_count = edge_count;
-        }
     }
 }
 
@@ -284,8 +276,6 @@ PCORE_API int pcore_sdk_get_body_render_parts(const PCoreWorld *w, int body_id, 
     if (body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
         return 0;
     const PCoreBody *b = &w->bodies[body_id];
-    /* 惰性棱表缓存要写世界，公开签名是 const 的（历史 ABI），这里显式转型 */
-    PCoreWorld *mw = (PCoreWorld *)w;
 
     if (b->shape == PCORE_SHAPE_COMPOUND && b->shape_asset)
     {
@@ -295,15 +285,14 @@ PCORE_API int pcore_sdk_get_body_render_parts(const PCoreWorld *w, int body_id, 
             const PCoreCompoundChild *ch = &b->shape_asset->children[c];
             if (!ch->child_asset)
                 continue;
-            fill_render_part(mw, &out_parts[n], ch->child_asset->type, ch->child_asset->half_extents,
-                             ch->local_pos, ch->child_asset, ch->child_shape_id);
+            fill_render_part(&out_parts[n], ch->child_asset->type, ch->child_asset->half_extents, ch->local_pos,
+                             ch->child_asset);
             n++;
         }
         return n;
     }
 
-    fill_render_part(mw, &out_parts[0], b->shape, b->half_extents, (Vec3){0.0, 0.0, 0.0}, b->shape_asset,
-                     b->shape_id);
+    fill_render_part(&out_parts[0], b->shape, b->half_extents, (Vec3){0.0, 0.0, 0.0}, b->shape_asset);
     /* 裸形体没有 shape_asset，只能从刚体自己的 radius 拿尺寸 */
     Vec3 disp = display_half_ext(b->shape, b->radius, b->half_extents);
     out_parts[0].half_ext = (PCoreVec3){disp.x, disp.y, disp.z};

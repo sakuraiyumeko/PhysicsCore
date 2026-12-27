@@ -5,7 +5,6 @@
 #include <string.h>
 
 #include "pcore_convex.h"
-#include "pcore_debug_draw.h"
 #include "pcore_math.h"
 #include "pcore_mesh.h"
 #include "pcore_single.h"
@@ -814,7 +813,8 @@ int pcore_world_create_mesh_shape(PCoreWorld *w, const Vec3 *vertices, int verte
 /* 凸包的半空间平面表（Cyrus-Beck 射线裁剪用）：三点定面 + 全点同侧，再按法线去重。
    平面约定：n_local 指向凸包外部，n_local·x_local <= offset。
    顶点数超过 PCORE_CONVEX_FACET_MAX_VERTS 时直接放弃（碰撞不受影响，射线走 GJK 回退）。
-   注意：凸包的**棱表**已经搬去 pcore_debug_draw.c，内核不再持有视图拓扑。 */
+   注意：凸包的**棱表**是纯视图数据，由 pcore_debug_build_convex_edges() 在调用方
+   的缓冲区里现算，内核不持有、不分配任何视图拓扑。 */
 static void build_convex_planes(PCoreWorld *w, const Vec3 *verts, int n,
                                 PCoreConvexPlane **out_planes, int *out_plane_count)
 {
@@ -1071,7 +1071,6 @@ bool pcore_world_destroy_shape(PCoreWorld *w, int shape_id)
     s->convex_vert_count = 0;
     s->convex_plane_count = 0;
     /* 渲染棱表属于视图层缓存，形状没了它也得跟着走 */
-    pcore_debug_draw_drop_shape(w, shape_id);
     if (s->type == PCORE_SHAPE_COMPOUND)
     {
         for (int c = 0; c < s->child_count && c < PCORE_MAX_COMPOUND_CHILDREN; ++c)
@@ -1120,7 +1119,6 @@ void pcore_world_clear_shapes(PCoreWorld *w)
         w->shapes[i].active = false;
         w->shapes[i].ref_count = 0;
         /* 视图棱表跟着形状一起走（内存归世界分配器） */
-        pcore_debug_draw_drop_shape(w, i);
     }
 }
 

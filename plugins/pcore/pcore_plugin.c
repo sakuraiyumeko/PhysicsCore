@@ -1,9 +1,61 @@
 #include "base_api.h"
 #include "pcore_api.h"
+#include "pcore_debug_draw.h" /* 纯函数线框棱表：不碰世界、不分配 */
 #include <math.h>
 #include <stddef.h>
+#include <string.h>
 
 #define PCORE_RENDER_MAX_PARTS 16
+
+/* ---------------------------------------------------------------------------
+   视图线框棱表缓存（**在渲染桥这一侧**，内核里一份都没有）
+   提交 3 之前棱表缓存在 PCoreWorld.debug_edges[] 里，渲染查询会反向写世界；
+   现在 pcore_debug_build_convex_edges() 是纯函数，这里按"顶点流指针"做一张小表：
+   同一个形状资产的顶点指针是稳定的，所以指针即键，命中就不必重算 O(n^4) 的面枚举。
+   --------------------------------------------------------------------------- */
+#define EDGE_CACHE_SLOTS 64
+#define EDGE_MAX_PER_PART 128 /* 凸包顶点上限 24，棱最多 3F-6，128 足够 */
+
+typedef struct
+{
+    const double *points;
+    int point_count;
+    int edge_count;
+    int edges[2 * EDGE_MAX_PER_PART];
+} EdgeCacheSlot;
+
+static EdgeCacheSlot g_edge_cache[EDGE_CACHE_SLOTS];
+
+static const int *render_edges_for(const PCoreRenderPart *pr, int *out_edge_count)
+{
+    *out_edge_count = 0;
+    if (!pr || !pr->points || pr->point_count < 4)
+        return NULL;
+    for (int i = 0; i < EDGE_CACHE_SLOTS; ++i)
+    {
+        if (g_edge_cache[i].points == pr->points)
+        {
+            *out_edge_count = g_edge_cache[i].edge_count;
+            return g_edge_cache[i].edge_count > 0 ? g_edge_cache[i].edges : NULL;
+        }
+    }
+    /* 找空槽（首次遇到这个形状）；满了就覆盖第 0 槽，最坏只是多算一次 */
+    int slot = 0;
+    for (int i = 0; i < EDGE_CACHE_SLOTS; ++i)
+    {
+        if (!g_edge_cache[i].points)
+        {
+            slot = i;
+            break;
+        }
+    }
+    EdgeCacheSlot *dst = &g_edge_cache[slot];
+    dst->points = pr->points;
+    dst->point_count = pr->point_count;
+    dst->edge_count = pcore_debug_build_convex_edges(pr->points, pr->point_count, dst->edges, EDGE_MAX_PER_PART);
+    *out_edge_count = dst->edge_count;
+    return dst->edge_count > 0 ? dst->edges : NULL;
+}
 
 static BaseHost *g_host = NULL;
 
@@ -93,8 +145,7 @@ static int srv_get_render_bodies(RenderBodyDesc *out_buf, int max_count)
             dst->half_ext = (BaseVec3){pr->half_ext.x, pr->half_ext.y, pr->half_ext.z};
             dst->points = pr->points;
             dst->point_count = pr->point_count;
-            dst->edges = pr->edges;
-            dst->edge_count = pr->edge_count;
+            dst->edges = render_edges_for(pr, &dst->edge_count); /* 内核不再提供，这里现算 */
 
             if (is_compound)
             {

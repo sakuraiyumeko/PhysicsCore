@@ -315,15 +315,8 @@ typedef struct
     PCoreContactPointMeta points[PCORE_MAX_MANIFOLD_POINTS];
 } PCoreManifoldMeta;
 
-/* 调试/渲染棱表缓存条目：索引就是 shape_id，由 pcore_debug_draw.c 惰性填充。
-   built=1 表示"已经尝试过"（哪怕枚举失败），避免每帧重试 O(n^4) 的面枚举。
-   内存归世界分配器管，形状销毁时回收。 */
-typedef struct
-{
-    int *edges;
-    int edge_count;
-    unsigned char built;
-} PCoreDebugEdgeCache;
+/* （提交 3 起）视图棱表不再由世界持有：pcore_debug_build_convex_edges() 是纯函数，
+   调用方自带缓冲区；PCoreRenderPart.edges 恒为 NULL / 0（向后兼容）。 */
 
 /* 窄相分离轴缓存条目（独立的开放寻址表，不占 manifold_pool 的计数）。
    只缓存 BOX/BOX 与含 CONVEX 的刚体对上一次的最小穿透轴：

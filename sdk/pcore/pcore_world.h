@@ -117,8 +117,6 @@ typedef struct PCoreWorld
     void *clock_ctx;
     /* 当前积分器策略（匀强重力 / 平滑保守力场），由引力子系统切换 */
     const PCoreIntegratorOps *integration;
-    /* 渲染棱表缓存（惰性填充，不占形状资产）。提交 3 会把它从这里剥掉。 */
-    PCoreDebugEdgeCache debug_edges[PCORE_MAX_SHAPES];
     PCoreMaterial materials[PCORE_MAX_MATERIALS];
     PCorePairProp pair_table[PCORE_PAIR_TABLE_SIZE];
     PCoreShapeAsset shapes[PCORE_MAX_SHAPES];

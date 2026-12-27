@@ -1,5 +1,6 @@
 /* demo 两个新场景的无头版：只验物理，不验渲染 */
 #include "pcore_api.h"
+#include "pcore_debug_draw.h"
 #include <math.h>
 #include <stdio.h>
 
@@ -177,20 +178,40 @@ static void render_parts_sanity(void)
     PCoreRenderPart parts[16];
     int np = pcore_sdk_get_body_render_parts(w, ramp, parts, 16);
     char buf[192];
-    snprintf(buf, sizeof(buf), "parts=%d points=%d edges=%d", np, parts[0].point_count, parts[0].edge_count);
-    check("凸包体给出 1 个部件且有棱表", np == 1 && parts[0].shape == 4 && parts[0].points != NULL &&
-                                             parts[0].point_count == 6 && parts[0].edge_count > 0,
+    snprintf(buf, sizeof(buf), "parts=%d points=%d edges=%d（内核不再持有视图数据）", np, parts[0].point_count,
+             parts[0].edge_count);
+    /* 提交 3：内核只交顶点流，edges 恒为 NULL / 0（字段保留，向后兼容） */
+    check("凸包体给出 1 个部件，且内核不再附带棱表", np == 1 && parts[0].shape == 4 && parts[0].points != NULL &&
+                                                          parts[0].point_count == 6 && parts[0].edges == NULL &&
+                                                          parts[0].edge_count == 0,
           buf);
 
-    int idx_ok = 1;
-    for (int e = 0; e < parts[0].edge_count; ++e)
+    /* 线框改由调用方用纯函数现算：顶点流进、索引对出，不碰世界也不分配 */
     {
-        int a = parts[0].edges[e * 2 + 0];
-        int b = parts[0].edges[e * 2 + 1];
-        if (a < 0 || a >= parts[0].point_count || b < 0 || b >= parts[0].point_count || a == b)
-            idx_ok = 0;
+        int edges[64];
+        int ne = pcore_debug_build_convex_edges(parts[0].points, parts[0].point_count, edges, 32);
+        int idx_ok = (ne > 0);
+        for (int e = 0; e < ne; ++e)
+        {
+            int a = edges[e * 2 + 0], b = edges[e * 2 + 1];
+            if (a < 0 || a >= parts[0].point_count || b < 0 || b >= parts[0].point_count || a == b)
+                idx_ok = 0;
+        }
+        snprintf(buf, sizeof(buf), "楔块 6 顶点 -> %d 条棱，索引全部合法", ne);
+        check("纯函数棱表生成器：顶点流 -> 合法索引对", idx_ok, buf);
+
+        /* 反向验证：缓冲区不够时不许写越界，返回值就是实际写入的条数 */
+        int tiny[2];
+        int nt = pcore_debug_build_convex_edges(parts[0].points, parts[0].point_count, tiny, 1);
+        snprintf(buf, sizeof(buf), "容量 1 条时返回 %d", nt);
+        check("纯函数棱表生成器：调用方缓冲区容量生效", nt <= 1, buf);
+
+        /* 退化输入必须安全返回 0，不是野指针 */
+        int n0 = pcore_debug_build_convex_edges(NULL, 6, edges, 32);
+        int n1 = pcore_debug_build_convex_edges(parts[0].points, 3, edges, 32);
+        snprintf(buf, sizeof(buf), "NULL->%d, 顶点数 3->%d", n0, n1);
+        check("纯函数棱表生成器：退化输入安全返回 0", n0 == 0 && n1 == 0, buf);
     }
-    check("棱表索引都在顶点范围内", idx_ok, NULL);
 
     int finite = 1;
     for (int i = 0; i < parts[0].point_count * 3; ++i)
@@ -210,8 +231,8 @@ static void render_parts_sanity(void)
 
     check("非凸包部件不带顶点", parts[0].points == NULL && parts[0].point_count == 0, NULL);
 
-    /* 复合体里的凸包子形状也必须拿到棱表：棱表是按 child_shape_id 惰性建的，
-       这里就是防"复合体路径忘了传 shape_id"那条退化。 */
+    /* 复合体里的凸包子形状：内核同样只给顶点流，棱表由调用方现算。
+       这里防的是"复合体路径忘了把 points 交出来"那条退化。 */
     {
         int kids2[2] = {ramp_shape, ball};
         PCoreVec3 lp2[2] = {{0, 0, 0}, {0, 1.2, 0}};
@@ -219,9 +240,15 @@ static void render_parts_sanity(void)
         int comp2 = pcore_sdk_create_compound_shape(w, kids2, lp2, wt2, 2);
         int cb = pcore_sdk_add_body_with_shape(w, comp2, (PCoreVec3){5, 2, 0}, 2.0, 0);
         np = pcore_sdk_get_body_render_parts(w, cb, parts, 16);
-        snprintf(buf, sizeof(buf), "parts=%d shape0=%d edges=%d", np, parts[0].shape, parts[0].edge_count);
-        check("复合体里的凸包部件带棱表", np == 2 && parts[0].shape == 4 && parts[0].points != NULL &&
-                                                 parts[0].edges != NULL && parts[0].edge_count > 0,
+        int cedges[64];
+        int cne = (np > 0 && parts[0].points)
+                      ? pcore_debug_build_convex_edges(parts[0].points, parts[0].point_count, cedges, 32)
+                      : 0;
+        snprintf(buf, sizeof(buf), "parts=%d shape0=%d 顶点=%d 现算棱=%d", np, parts[0].shape, parts[0].point_count,
+                 cne);
+        check("复合体里的凸包部件给出顶点流（棱表由调用方现算）",
+              np == 2 && parts[0].shape == 4 && parts[0].points != NULL && parts[0].point_count > 0 &&
+                  parts[0].edges == NULL && cne > 0,
               buf);
         pcore_sdk_remove_body(w, cb);
         pcore_sdk_destroy_shape(w, comp2);

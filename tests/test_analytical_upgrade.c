@@ -1527,18 +1527,18 @@ static void test_custom_allocator(void)
     int body = pcore_sdk_add_body_with_shape(w, hull, v3(0, 2, 0), 1.0, 0);
     check("自定义分配器：形状内存走钩子", hull >= 0 && g_hook_live > sizeof(PCoreWorld), NULL);
 
-    /* 惰性调试棱表：没问过就不该分配，问了才分配，再问一次必须命中缓存 */
+    /* 提交 3：渲染查询是**纯只读**的——内核不再为视图数据分配任何内存，也不再写世界
+       （所以能对 const PCoreWorld* 严格守约）。这里连查 100 次，分配计数必须一动不动。 */
     long before = g_hook_allocs;
     PCoreRenderPart parts[4];
-    int np = pcore_sdk_get_body_render_parts(w, body, parts, 4);
-    long after_first = g_hook_allocs;
-    int edge0 = parts[0].edge_count;
-    pcore_sdk_get_body_render_parts(w, body, parts, 4);
-    long after_second = g_hook_allocs;
-    snprintf(buf, sizeof(buf), "部件 %d，棱 %d 条，首次分配 %ld 块，再查 %ld 块", np, edge0,
-             after_first - before, after_second - after_first);
-    check("惰性调试棱表：按需分配且只建一次", np == 1 && edge0 > 0 && after_first == before + 1 &&
-                                                  after_second == after_first,
+    int np = 0;
+    for (int k = 0; k < 100; ++k)
+        np = pcore_sdk_get_body_render_parts(w, body, parts, 4);
+    long after = g_hook_allocs;
+    snprintf(buf, sizeof(buf), "部件 %d，顶点 %d，edges=%p/%d，100 次查询分配 %ld 块", np, parts[0].point_count,
+             (const void *)parts[0].edges, parts[0].edge_count, after - before);
+    check("渲染查询纯只读：不分配、不附加视图数据", np == 1 && parts[0].point_count == 12 && parts[0].edges == NULL &&
+                                                        parts[0].edge_count == 0 && after == before,
           buf);
 
     /* world_init 必须保留 allocator：重置后仍然走钩子，棱表与形状内存全回收 */
@@ -1547,7 +1547,7 @@ static void test_custom_allocator(void)
     pcore_sdk_world_init(w, 9.8, 0.0);
     snprintf(buf, sizeof(buf), "重置后释放 %ld 块，活字节 %lu（世界自身 %lu）", g_hook_frees - frees_before_reset,
              (unsigned long)g_hook_live, (unsigned long)sizeof(PCoreWorld));
-    check("world_init 保留分配器：形状与调试缓存全回收",
+    check("world_init 保留分配器：形状内存全回收",
           g_hook_live == sizeof(PCoreWorld) && g_hook_frees > frees_before_reset &&
               g_hook_allocs == allocs_before_reset,
           buf);
