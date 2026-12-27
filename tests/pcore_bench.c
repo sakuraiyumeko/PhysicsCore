@@ -99,6 +99,8 @@ typedef struct
     int contact_bodies;
     int manifolds;
     int islands;
+    int solve_count;
+    long skips;
 } Row;
 
 static Row run_scale(int n_bodies, int frames)
@@ -163,6 +165,8 @@ static Row run_scale(int n_bodies, int frames)
     r.contact_bodies = cnt;
     r.manifolds = w->manifold_count;
     r.islands = w->island_count;
+    r.solve_count = w->solve_count;
+    r.skips = w->skip_manifold_solves;
     pcore_sdk_destroy_world(w);
     return r;
 }
@@ -202,13 +206,16 @@ int main(int argc, char **argv)
     }
 
     printf("==== pcore 极限吞吐量剖面（-O2, %d 帧/规模, 2048 三角形 BVH 地形 + 混装堆叠）====\n\n", FRAMES);
-    printf("%6s %10s %9s %8s %12s %8s %7s\n", "N", "ms/frame", "FPS", "接触体", "活跃占比", "流形", "岛");
+    printf("%6s %10s %9s %8s %12s %8s %7s %7s %8s\n", "N", "ms/frame", "FPS", "接触体", "活跃占比",
+           "流形", "岛", "求解数", "早退%");
     Row rows[16];
     for (int i = 0; i < n_scales; ++i)
     {
         rows[i] = run_scale(scales[i], FRAMES);
-        printf("%6d %10.3f %9.2f %8d %11.1f%% %8d %7d\n", rows[i].n, rows[i].avg_ms, rows[i].fps,
-               rows[i].contact_bodies, 100.0 * rows[i].contact_bodies / rows[i].n, rows[i].manifolds, rows[i].islands);
+        printf("%6d %10.3f %9.2f %8d %11.1f%% %8d %7d %7d %7.1f%%\n", rows[i].n, rows[i].avg_ms,
+               rows[i].fps, rows[i].contact_bodies, 100.0 * rows[i].contact_bodies / rows[i].n,
+               rows[i].manifolds, rows[i].islands, rows[i].solve_count,
+               (rows[i].solve_count > 0) ? (100.0 * (double)rows[i].skips / (double)rows[i].solve_count) : 0.0);
     }
 
     printf("\n==== 7 个子阶段耗时分解（µs/帧）====\n\n");

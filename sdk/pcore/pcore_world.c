@@ -1666,6 +1666,11 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
         {
             if (iter >= (int)w->solve_iter[si])
                 continue; /* 小岛降低迭代轮数 */
+            if (w->isl_converged[w->solve_root[si]])
+            {
+                w->skip_manifold_solves++; /* 该岛已收敛：本步后续轮次全部跳过 */
+                continue;
+            }
             double d = pcore_pair_solve_velocity(w->bodies, w->solver_inertia,
                                                  &w->contact_cache[w->solve_order[si] * PCORE_MAX_MANIFOLD_POINTS],
                                                  &w->manifolds[w->solve_order[si]], restitution_slop);
@@ -1675,10 +1680,35 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
         }
         for (int j = 0; j < w->joint_count; ++j)
         {
-            double d = pcore_joint_solve_velocity(w->bodies, &w->joints[j], dt);
             int root = w->joint_isl_root[j];
+            if (root >= 0 && w->isl_converged[root])
+                continue; /* 已收敛的岛，关节也不动 */
+            double d = pcore_joint_solve_velocity(w->bodies, &w->joints[j], dt);
             if (root >= 0 && d > w->isl_max_delta[root])
                 w->isl_max_delta[root] = d;
+        }
+
+        /* ---- 按岛残差早退的三重门禁（绝不用全局标量） ----
+           1) 最低轮数：至少完整跑满 PCORE_SOLVER_EARLY_EXIT_MIN_ITER 轮，
+              让热启动冲量有时间在多体链条与高塔里传开；
+           2) 连续 PCORE_SOLVER_EARLY_EXIT_QUIET 轮 max|Δimpulse| 低于阈值
+              （带软弹簧/活跃电机的岛用更严的阈值）；
+           3) 该岛无超过 (系数 × 位置死区) 的残留穿透。
+           三条同时满足才置 converged，之后跳过该岛剩余轮次。 */
+        for (int ri = 0; ri < w->isl_root_count; ++ri)
+        {
+            int root = w->isl_roots[ri];
+            if (w->isl_converged[root])
+                continue;
+            double eps = w->isl_has_drive[root] ? (PCORE_SOLVER_EARLY_EXIT_EPS * PCORE_SOLVER_EARLY_EXIT_EPS_DRIVE)
+                                                : PCORE_SOLVER_EARLY_EXIT_EPS;
+            if ((iter + 1) >= PCORE_SOLVER_EARLY_EXIT_MIN_ITER && w->isl_max_delta[root] < eps)
+                w->isl_quiet_streak[root]++;
+            else
+                w->isl_quiet_streak[root] = 0;
+            if (w->isl_quiet_streak[root] >= PCORE_SOLVER_EARLY_EXIT_QUIET &&
+                w->isl_max_pen[root] <= PCORE_CONTACT_POS_SLOP * PCORE_SOLVER_EARLY_EXIT_PEN_MULT)
+                w->isl_converged[root] = 1;
         }
     }
 
@@ -1691,6 +1721,11 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
         {
             if (pass >= (int)w->solve_shock[si])
                 continue;
+            if (w->isl_converged[w->solve_root[si]])
+            {
+                w->skip_manifold_solves++;
+                continue;
+            }
             PCoreManifold *m = &w->manifolds[w->solve_order[si]];
             int la = (m->body_b < 0) ? 0 : w->layer[m->body_a];
             int lb = (m->body_b < 0) ? 0 : w->layer[m->body_b];

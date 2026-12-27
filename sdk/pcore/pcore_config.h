@@ -59,7 +59,12 @@
    三重门禁：最低轮数 + 连续安静轮数 + 无显著残留穿透。
    阈值由五场景联合标定（见 HANDOFF 与提交信息），改动前必须重跑那五组。 */
 #ifndef PCORE_SOLVER_EARLY_EXIT_EPS
-#define PCORE_SOLVER_EARLY_EXIT_EPS 1e-5 /* 单轮冲量修正残差阈值（动量单位 kg·m/s） */
+/* 单轮冲量修正残差阈值（动量单位 kg·m/s）。五场景联合标定结果：
+   1e-5 / 1e-4：护栏全绿，但几乎不触发（承重接触每轮仍要修正 ~1e-2）；
+   3e-3：链条拉长仍 5.0%、20 层塔 20/20、布娃娃不变 —— 合法上限，取它；
+   1e-2：链条 5.1%（触及 5.0% 红线，弃）；
+   3e-2：链条 8.6%（明显退化，弃）。 */
+#define PCORE_SOLVER_EARLY_EXIT_EPS 3e-3
 #endif
 #ifndef PCORE_SOLVER_EARLY_EXIT_MIN_ITER
 #define PCORE_SOLVER_EARLY_EXIT_MIN_ITER 2 /* 至少跑满这么多轮才允许判收敛 */
