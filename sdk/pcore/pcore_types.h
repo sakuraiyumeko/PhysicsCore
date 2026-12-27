@@ -225,6 +225,8 @@ typedef struct
     } data;
 } PCoreJoint;
 
+/* 接触点的**热**数据：每个速度/位置迭代轮都要读写，必须紧凑。
+   6 个 double = 48 B，一点不多。 */
 typedef struct
 {
     Vec3 world_pt;
@@ -233,14 +235,20 @@ typedef struct
     double acc_jt1;
     double acc_jt2;
     double acc_push; /* Split Impulse 的伪冲量累计（非负钳位，不参与真实动量） */
+} PCoreContactPoint;
+
+/* 接触点的**冷**数据：只在窄相合并时（一帧一次）用到，绝不进求解器热循环。
+   按流形槽位平行存放（PCoreManifoldMeta），压缩槽位时必须同步搬移。 */
+typedef struct
+{
     /* 跨帧持久化用的局部锚点：
        刚体对 -> 两侧体坐标；无限平面 -> local_pt_b 存世界坐标。
        下一帧把它们变换回世界系，就能判断接触点是否还成立。 */
     Vec3 local_pt_a;
     Vec3 local_pt_b;
-    int feature_id; /* 预留的特征编号（-1 表示按距离匹配） */
+    int feature_id;  /* 预留的特征编号（-1 表示按距离匹配） */
     int life_frames; /* 存活帧数，用于调试与老化统计 */
-} PCoreContactPoint;
+} PCoreContactPointMeta;
 
 typedef struct
 {
@@ -254,6 +262,12 @@ typedef struct
     PCoreContactPoint points[PCORE_MAX_MANIFOLD_POINTS];
     int point_count;
 } PCoreManifold;
+
+/* 与 PCoreManifold 一一对应的冷数据槽位：不参与求解器遍历。 */
+typedef struct
+{
+    PCoreContactPointMeta points[PCORE_MAX_MANIFOLD_POINTS];
+} PCoreManifoldMeta;
 
 /* 调试/渲染棱表缓存条目：索引就是 shape_id，由 pcore_debug_draw.c 惰性填充。
    built=1 表示"已经尝试过"（哪怕枚举失败），避免每帧重试 O(n^4) 的面枚举。
