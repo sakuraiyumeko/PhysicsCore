@@ -575,7 +575,7 @@ static void sort_manifolds_by_layer(PCoreWorld *w)
         }
         w->solve_order[j + 1] = k;
     }
-    /* 迭代轮数与冲击遍数按"该流形所属动态刚体的岛"取，静态一侧不参与决定 */
+    /* 迭代轮数、冲击遍数与所属岛根按"该流形所属动态刚体的岛"取，静态一侧不参与决定 */
     for (int i = 0; i < n; ++i)
     {
         const PCoreManifold *m = &w->manifold_pool[w->solve_order[i]];
@@ -583,6 +583,7 @@ static void sort_manifolds_by_layer(PCoreWorld *w)
         int root = (owner >= 0) ? w->isl_root[owner] : 0;
         w->solve_iter[i] = (unsigned char)w->isl_iter_limit[root];
         w->solve_shock[i] = (unsigned char)w->isl_shock_limit[root];
+        w->solve_root[i] = root;
     }
 }
 
@@ -631,7 +632,15 @@ static void build_islands(PCoreWorld *w, int solver_iterations)
         w->isl_iter_limit[i] = solver_iterations;
         w->isl_shock_limit[i] = PCORE_SHOCK_PASSES_MIN;
         w->isl_sleep_ok[i] = 0;
+        w->isl_has_joint[i] = 0;
+        w->isl_has_drive[i] = 0;
+        w->isl_max_delta[i] = 0.0;
+        w->isl_quiet_streak[i] = 0;
+        w->isl_converged[i] = 0;
+        w->isl_max_pen[i] = 0.0;
     }
+    for (int j = 0; j < PCORE_MAX_JOINTS; ++j)
+        w->joint_isl_root[j] = PCORE_INVALID_INDEX;
     for (int k = 0; k < w->manifold_count; ++k)
     {
         const PCoreManifold *m = &w->manifold_pool[k];
@@ -651,6 +660,7 @@ static void build_islands(PCoreWorld *w, int solver_iterations)
         uf_union(w->isl_parent, w->isl_rank, jt->body_a, jt->body_b);
     }
     w->island_count = 0;
+    w->isl_root_count = 0;
     for (int i = 0; i < w->body_count; ++i)
     {
         if (!w->bodies[i].active || w->bodies[i].mass <= 0.0)
@@ -658,11 +668,41 @@ static void build_islands(PCoreWorld *w, int solver_iterations)
         int r = uf_find(w->isl_parent, i);
         w->isl_root[i] = r;
         if (w->isl_size[r] == 0)
+        {
             w->island_count++;
+            /* 紧凑根列表：清残差 / 判收敛只遍历这些根 */
+            if (w->isl_root_count < PCORE_MAX_BODIES)
+                w->isl_roots[w->isl_root_count++] = r;
+        }
         w->isl_size[r]++;
         if (w->layer[i] > w->isl_max_layer[r])
             w->isl_max_layer[r] = w->layer[i];
     }
+    /* ---- 关节 -> 岛归属 ----
+       动态↔动态：已在上面 union 过，归属就是 isl_root[body_a]。
+       动态↔静态锚点（单端）：**绝不 union 静态体**（一块共享地面会把整世界粘成一个岛），
+       只把归属记到动态那一端。
+       双静态：PCORE_INVALID_INDEX，求解时直接跳过。 */
+    for (int j = 0; j < w->joint_count; ++j)
+    {
+        const PCoreJoint *jt = &w->joints[j];
+        if (!jt->active)
+            continue;
+        bool a_dyn = (jt->body_a >= 0 && jt->body_a < w->body_count && w->bodies[jt->body_a].active &&
+                      w->bodies[jt->body_a].mass > 0.0);
+        bool b_dyn = (jt->body_b >= 0 && jt->body_b < w->body_count && w->bodies[jt->body_b].active &&
+                      w->bodies[jt->body_b].mass > 0.0);
+        int owner = a_dyn ? jt->body_a : (b_dyn ? jt->body_b : PCORE_INVALID_INDEX);
+        if (owner < 0)
+            continue; /* 双静态：不归属任何岛 */
+        int root = w->isl_root[owner];
+        w->joint_isl_root[j] = root;
+        w->isl_has_joint[root] = 1;
+        /* 软弹簧或活跃电机：残差衰减更慢，早退要用更严的阈值 */
+        if (jt->frequency_hz > 0.0 || (jt->enable_motor && jt->max_motor_force > 0.0))
+            w->isl_has_drive[root] = 1;
+    }
+
     for (int i = 0; i < w->body_count; ++i)
     {
         if (!w->bodies[i].active || w->bodies[i].mass <= 0.0)
@@ -1584,6 +1624,24 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
     /* 世界逆惯量缓存 + 接触点预计算：速度迭代与冲击传播共用，位置迭代不需要 */
     build_solver_inertia(w);
     build_contact_cache(w);
+    /* 步首最大有效穿透：有深穿透的岛不许早退（位置求解还没机会动手） */
+    for (int ri = 0; ri < w->isl_root_count; ++ri)
+        w->isl_max_pen[w->isl_roots[ri]] = 0.0;
+    for (int si = 0; si < w->solve_count; ++si)
+    {
+        const PCoreManifold *m = &w->manifolds[w->solve_order[si]];
+        int owner = (w->bodies[m->body_a].mass > 0.0) ? m->body_a : m->body_b;
+        if (owner < 0)
+            continue;
+        int root = w->isl_root[owner];
+        double deep = 0.0;
+        for (int i = 0; i < m->point_count; ++i)
+            if (m->points[i].penetration > deep)
+                deep = m->points[i].penetration;
+        if (deep > w->isl_max_pen[root])
+            w->isl_max_pen[root] = deep;
+    }
+    w->skip_manifold_solves = 0;
     /* 热启动：接触与关节都在速度迭代之前把上帧冲量衰减后施加回去 */
     for (int si = 0; si < w->solve_count; ++si)
     {
@@ -1601,17 +1659,26 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
 
     for (int iter = 0; iter < solver_iterations; ++iter)
     {
+        /* 每轮清零各岛残差，然后接触 + 关节统一归集 */
+        for (int ri = 0; ri < w->isl_root_count; ++ri)
+            w->isl_max_delta[w->isl_roots[ri]] = 0.0;
         for (int si = 0; si < w->solve_count; ++si)
         {
             if (iter >= (int)w->solve_iter[si])
                 continue; /* 小岛降低迭代轮数 */
-            pcore_pair_solve_velocity(w->bodies, w->solver_inertia,
-                                      &w->contact_cache[w->solve_order[si] * PCORE_MAX_MANIFOLD_POINTS],
-                                      &w->manifolds[w->solve_order[si]], restitution_slop);
+            double d = pcore_pair_solve_velocity(w->bodies, w->solver_inertia,
+                                                 &w->contact_cache[w->solve_order[si] * PCORE_MAX_MANIFOLD_POINTS],
+                                                 &w->manifolds[w->solve_order[si]], restitution_slop);
+            int root = w->solve_root[si];
+            if (d > w->isl_max_delta[root])
+                w->isl_max_delta[root] = d;
         }
         for (int j = 0; j < w->joint_count; ++j)
         {
-            pcore_joint_solve_velocity(w->bodies, &w->joints[j], dt);
+            double d = pcore_joint_solve_velocity(w->bodies, &w->joints[j], dt);
+            int root = w->joint_isl_root[j];
+            if (root >= 0 && d > w->isl_max_delta[root])
+                w->isl_max_delta[root] = d;
         }
     }
 
@@ -1628,12 +1695,16 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
             int la = (m->body_b < 0) ? 0 : w->layer[m->body_a];
             int lb = (m->body_b < 0) ? 0 : w->layer[m->body_b];
             const PCoreContactCache *cc = &w->contact_cache[w->solve_order[si] * PCORE_MAX_MANIFOLD_POINTS];
+            double d;
             if (la < lb)
-                pcore_pair_solve_velocity_shock(w->bodies, w->solver_inertia, cc, m, restitution_slop, true, false);
+                d = pcore_pair_solve_velocity_shock(w->bodies, w->solver_inertia, cc, m, restitution_slop, true, false);
             else if (lb < la)
-                pcore_pair_solve_velocity_shock(w->bodies, w->solver_inertia, cc, m, restitution_slop, false, true);
+                d = pcore_pair_solve_velocity_shock(w->bodies, w->solver_inertia, cc, m, restitution_slop, false, true);
             else
-                pcore_pair_solve_velocity(w->bodies, w->solver_inertia, cc, m, restitution_slop);
+                d = pcore_pair_solve_velocity(w->bodies, w->solver_inertia, cc, m, restitution_slop);
+            int root = w->solve_root[si];
+            if (d > w->isl_max_delta[root])
+                w->isl_max_delta[root] = d;
         }
     }
     PCORE_PROF_MARK(t_vel_solver);

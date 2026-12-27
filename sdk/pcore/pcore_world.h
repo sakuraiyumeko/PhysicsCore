@@ -58,6 +58,7 @@ typedef struct PCoreWorld
     int solve_count;                           /* solve_order 的有效长度 */
     unsigned char solve_iter[PCORE_MANIFOLD_POOL_CAP];  /* 该流形参与的迭代轮数（按岛） */
     unsigned char solve_shock[PCORE_MANIFOLD_POOL_CAP]; /* 该流形参与的冲击传播遍数（按岛） */
+    int solve_root[PCORE_MANIFOLD_POOL_CAP];            /* 该流形所属岛的根（残差归集用） */
     /* 并查集模拟岛：1~3 刚体的小岛降迭代，大岛保默认；整岛同睡同醒。
        parent/rank 是并查集本体（按体索引），其余按压实后的根索引。 */
     int isl_parent[PCORE_MAX_BODIES];
@@ -69,6 +70,21 @@ typedef struct PCoreWorld
     int isl_shock_limit[PCORE_MAX_BODIES]; /* 每个根的冲击传播遍数 */
     unsigned char isl_sleep_ok[PCORE_MAX_BODIES]; /* 每个根：成员是否都达到入睡条件 */
     int island_count;
+    /* ---------- 关节岛归属与全约束残差统计（阶段 A/B） ---------- */
+    /* 每个活跃关节归属的岛根（-1 = 双静态，求解时直接跳过）。
+       单端（动态↔静态锚点）关节不对静态体做 union，只把归属记到动态那一端，
+       否则一块共享地面会把整世界粘成一个岛。 */
+    int joint_isl_root[PCORE_MAX_JOINTS];
+    /* 紧凑的岛根列表：清残差/统计收敛只遍历这些根，不扫全体刚体 */
+    int isl_roots[PCORE_MAX_BODIES];
+    int isl_root_count;
+    int isl_has_joint[PCORE_MAX_BODIES];   /* 岛内有活跃关节约束 */
+    int isl_has_drive[PCORE_MAX_BODIES];   /* 岛内有软弹簧或活跃电机（早退要更严） */
+    double isl_max_delta[PCORE_MAX_BODIES];/* 本轮所有约束冲量修正的最大绝对值 */
+    int isl_quiet_streak[PCORE_MAX_BODIES];/* 连续安静轮数 */
+    unsigned char isl_converged[PCORE_MAX_BODIES]; /* 本步已收敛，可跳过剩余轮次 */
+    double isl_max_pen[PCORE_MAX_BODIES];  /* 步首最大有效穿透 */
+    int skip_manifold_solves;              /* 统计：本步因早退跳过的流形求解次数 */
     /* 支撑图标记：每帧重置后由流形/关节填。放世界结构体里是为了省掉栈上
        每帧一次 memset + 保证大刚体数下不爆线程栈。 */
     bool has_support[PCORE_MAX_BODIES];

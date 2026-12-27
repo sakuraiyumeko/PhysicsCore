@@ -778,8 +778,8 @@ void pcore_pair_warm_start(PCoreBody *bodies, PCoreManifold *m)
         }
     }
 }
-static void solve_velocity_impl(PCoreBody *bodies, const PCoreSolverInertia *iner, const PCoreContactCache *cc,
-                                PCoreManifold *m, double restitution_slop, bool lock_a, bool lock_b)
+static double solve_velocity_impl(PCoreBody *bodies, const PCoreSolverInertia *iner, const PCoreContactCache *cc,
+                                  PCoreManifold *m, double restitution_slop, bool lock_a, bool lock_b)
 {
     PCoreBody *a = &bodies[m->body_a];
     PCoreBody *b = (m->body_b >= 0) ? &bodies[m->body_b] : NULL;
@@ -787,7 +787,9 @@ static void solve_velocity_impl(PCoreBody *bodies, const PCoreSolverInertia *ine
     bool a_dyn = (a && a->mass > 0.0 && !lock_a);
     bool b_dyn = (b && b->mass > 0.0 && !lock_b);
     if (!a_dyn && !b_dyn)
-        return;
+        return 0.0;
+    /* 本调用产生的最大冲量修正，供按岛残差早退统计 */
+    double max_d = 0.0;
     /* 世界逆惯量从缓存取（1:1 下标），不再每轮调 pcore_single_quat_axes。
        注意这里的取值条件是"是否为动态体"，**不含 lock**：锁定只决定冲量施加给谁，
        不改变 denom 的双体口径（锁定侧在 denom 里仍然按动态算，这是原有行为，
@@ -810,6 +812,8 @@ static void solve_velocity_impl(PCoreBody *bodies, const PCoreSolverInertia *ine
         double old_jn = cp->acc_jn;
         cp->acc_jn = (old_jn + d_jn > 0.0) ? (old_jn + d_jn) : 0.0;
         d_jn = cp->acc_jn - old_jn;
+        if (fabs(d_jn) > max_d)
+            max_d = fabs(d_jn);
         Vec3 imp_n = v3_scale(m->normal, d_jn);
         if (a_dyn)
         {
@@ -846,6 +850,10 @@ static void solve_velocity_impl(PCoreBody *bodies, const PCoreSolverInertia *ine
         }
         double d_jt1 = new_jt1 - cp->acc_jt1;
         double d_jt2 = new_jt2 - cp->acc_jt2;
+        if (fabs(d_jt1) > max_d)
+            max_d = fabs(d_jt1);
+        if (fabs(d_jt2) > max_d)
+            max_d = fabs(d_jt2);
         cp->acc_jt1 = new_jt1;
         cp->acc_jt2 = new_jt2;
         Vec3 imp_t = v3_add(v3_scale(m->tangent1, d_jt1), v3_scale(m->tangent2, d_jt2));
@@ -860,6 +868,7 @@ static void solve_velocity_impl(PCoreBody *bodies, const PCoreSolverInertia *ine
             b->ang_mom = v3_add(b->ang_mom, v3_cross(r_b, imp_t));
         }
     }
+    return max_d;
 }
 /* Split Impulse（伪速度法）位置求解。
    不再直接改 pos 注入位置能量，而是把穿透深度转成"法向伪速度目标"，
@@ -944,18 +953,18 @@ void pcore_pair_apply_pseudo(PCoreBody *b, double dt)
     b->pseudo_vel = (Vec3){0.0, 0.0, 0.0};
 }
 
-void pcore_pair_solve_velocity(PCoreBody *bodies, const PCoreSolverInertia *iner, const PCoreContactCache *cc,
-                               PCoreManifold *m, double restitution_slop)
+double pcore_pair_solve_velocity(PCoreBody *bodies, const PCoreSolverInertia *iner, const PCoreContactCache *cc,
+                                 PCoreManifold *m, double restitution_slop)
 {
-    solve_velocity_impl(bodies, iner, cc, m, restitution_slop, false, false);
+    return solve_velocity_impl(bodies, iner, cc, m, restitution_slop, false, false);
 }
 
 /* 冲击传播用：把某一侧临时视作静态支撑 */
-void pcore_pair_solve_velocity_shock(PCoreBody *bodies, const PCoreSolverInertia *iner,
-                                     const PCoreContactCache *cc, PCoreManifold *m, double restitution_slop,
-                                     bool lock_a, bool lock_b)
+double pcore_pair_solve_velocity_shock(PCoreBody *bodies, const PCoreSolverInertia *iner,
+                                       const PCoreContactCache *cc, PCoreManifold *m, double restitution_slop,
+                                       bool lock_a, bool lock_b)
 {
-    solve_velocity_impl(bodies, iner, cc, m, restitution_slop, lock_a, lock_b);
+    return solve_velocity_impl(bodies, iner, cc, m, restitution_slop, lock_a, lock_b);
 }
 
 void pcore_pair_solve_position(PCoreBody *bodies, PCoreManifold *m, double dt)

@@ -31,12 +31,13 @@ int pcore_pair_prune_points(PCoreContactPoint *pts, int count);
 /* iner 是 1:1 对应 bodies 的世界逆惯量缓存（见 PCoreSolverInertia）。
    动量空间求解只读它，不再每轮重算体轴系投影。 */
 /* cc 指向该流形自己的 4 个预计算块（PCoreContactCache[PCORE_MAX_MANIFOLD_POINTS]）。 */
-void pcore_pair_solve_velocity(PCoreBody *bodies, const PCoreSolverInertia *iner, const PCoreContactCache *cc,
-                               PCoreManifold *m, double restitution_slop);
+/* 返回本次调用产生的最大冲量修正绝对值（按岛残差早退用）。 */
+double pcore_pair_solve_velocity(PCoreBody *bodies, const PCoreSolverInertia *iner, const PCoreContactCache *cc,
+                                 PCoreManifold *m, double restitution_slop);
 void pcore_pair_solve_position(PCoreBody *bodies, PCoreManifold *m, double dt);
-void pcore_pair_solve_velocity_shock(PCoreBody *bodies, const PCoreSolverInertia *iner,
-                                     const PCoreContactCache *cc, PCoreManifold *m, double restitution_slop,
-                                     bool lock_a, bool lock_b);
+double pcore_pair_solve_velocity_shock(PCoreBody *bodies, const PCoreSolverInertia *iner,
+                                       const PCoreContactCache *cc, PCoreManifold *m, double restitution_slop,
+                                       bool lock_a, bool lock_b);
 void pcore_pair_solve_position_shock(PCoreBody *bodies, PCoreManifold *m, double dt, bool lock_a, bool lock_b);
 /* 把伪速度积分成位姿（位置 + 指数映射姿态）并把伪速度清零 */
 void pcore_pair_apply_pseudo(PCoreBody *b, double dt);

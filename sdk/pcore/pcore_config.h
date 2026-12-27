@@ -55,6 +55,27 @@
 /* 窄相分离轴缓存：独立开放寻址表，容量取 2 的幂，键是刚体对（升序） */
 #define PCORE_SEP_CACHE_BUCKETS (1u << 14)
 #define PCORE_SEP_CACHE_PROBE 8 /* 线性探测上限，满了就抢最老的槽位 */
+/* ---------- 按岛残差早退（阶段 B） ----------
+   三重门禁：最低轮数 + 连续安静轮数 + 无显著残留穿透。
+   阈值由五场景联合标定（见 HANDOFF 与提交信息），改动前必须重跑那五组。 */
+#ifndef PCORE_SOLVER_EARLY_EXIT_EPS
+#define PCORE_SOLVER_EARLY_EXIT_EPS 1e-5 /* 单轮冲量修正残差阈值（动量单位 kg·m/s） */
+#endif
+#ifndef PCORE_SOLVER_EARLY_EXIT_MIN_ITER
+#define PCORE_SOLVER_EARLY_EXIT_MIN_ITER 2 /* 至少跑满这么多轮才允许判收敛 */
+#endif
+#ifndef PCORE_SOLVER_EARLY_EXIT_QUIET
+#define PCORE_SOLVER_EARLY_EXIT_QUIET 2 /* 连续这么多轮安静才算收敛 */
+#endif
+#ifndef PCORE_SOLVER_EARLY_EXIT_PEN_MULT
+/* 残留穿透门禁 = 该系数 * PCORE_CONTACT_POS_SLOP：
+   有深穿透的岛必须先让位置求解有机会动手，不许提前退。 */
+#define PCORE_SOLVER_EARLY_EXIT_PEN_MULT 1.5
+#endif
+#ifndef PCORE_SOLVER_EARLY_EXIT_EPS_DRIVE
+/* 带软弹簧或活跃电机的岛用更严的阈值（驱动约束的残差衰减更慢） */
+#define PCORE_SOLVER_EARLY_EXIT_EPS_DRIVE 0.25
+#endif
 #define PCORE_WARM_START_FACTOR 0.85      /* 跨帧热启动冲量保留比例 (无量纲) */
 #define PCORE_WARM_MATCH_DIST 0.04        /* 热启动接触点匹配距离 m */
 #define PCORE_RESTITUTION_SLOP_G_MULT 2.0 /* 弹性阈值 = 该系数 * |g| * dt m/s */

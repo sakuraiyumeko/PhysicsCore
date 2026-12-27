@@ -148,7 +148,7 @@ static double compute_hinge_angle(const PCoreBody *b, const Vec3 ax_a[AX_DIM], c
     return atan2(sin_a, cos_a);
 }
 
-static void solve_distance_1d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
+static double solve_distance_1d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
                               const Vec3 ax_a[AX_DIM], const Vec3 ax_b[AX_DIM],
                               Vec3 r_a, Vec3 r_b, Vec3 world_a, Vec3 world_b,
                               PCoreJoint *j, double dt)
@@ -156,13 +156,13 @@ static void solve_distance_1d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn
     Vec3 diff = v3_sub(world_b, world_a);
     double cur_len = v3_len(diff);
     if (cur_len <= 0.0)
-        return;
+        return 0.0;
 
     double stretch = cur_len - j->data.dist.rest_length;
     if (j->tension_only && stretch <= 0.0 && j->data.dist.acc_j >= 0.0)
     {
         j->data.dist.acc_j = 0.0;
-        return;
+        return 0.0;
     }
 
     Vec3 dir = v3_scale(diff, 1.0 / cur_len);
@@ -173,15 +173,17 @@ static void solve_distance_1d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn
                                        j->frequency_hz, j->damping, dt,
                                        &j->data.dist.acc_j, j->tension_only);
     apply_joint_impulse(a, b, a_dyn, b_dyn, r_a, r_b, v3_scale(dir, d_j));
+    return fabs(d_j);
 }
 
-static void solve_ball_3d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
+static double solve_ball_3d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
                           const Vec3 ax_a[AX_DIM], const Vec3 ax_b[AX_DIM],
                           Vec3 r_a, Vec3 r_b, Vec3 diff,
                           double freq_hz, double damping, double *acc_j3, double dt)
 {
     Vec3 basis[3] = {{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}};
     double err[3] = {diff.x, diff.y, diff.z};
+    double max_d = 0.0;
     for (int k = 0; k < 3; ++k)
     {
         double vrel, inv_m;
@@ -189,16 +191,19 @@ static void solve_ball_3d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
         double d_j = compute_1d_impulse_si(vrel, inv_m, err[k],
                                            freq_hz, damping, dt, &acc_j3[k], false);
         apply_joint_impulse(a, b, a_dyn, b_dyn, r_a, r_b, v3_scale(basis[k], d_j));
+        if (fabs(d_j) > max_d)
+            max_d = fabs(d_j);
     }
+    return max_d;
 }
 
-static void solve_hinge_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
+static double solve_hinge_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
                            const Vec3 ax_a[AX_DIM], const Vec3 ax_b[AX_DIM],
                            Vec3 r_a, Vec3 r_b, Vec3 diff,
                            PCoreJoint *j, double dt)
 {
-    solve_ball_3d(a, b, a_dyn, b_dyn, ax_a, ax_b, r_a, r_b, diff,
-                  j->frequency_hz, j->damping, j->data.hinge.acc_j, dt);
+    double max_d = solve_ball_3d(a, b, a_dyn, b_dyn, ax_a, ax_b, r_a, r_b, diff,
+                                 j->frequency_hz, j->damping, j->data.hinge.acc_j, dt);
 
     Vec3 ha = v3_norm(dir_local_to_world(ax_a, j->data.hinge.local_axis_a));
     Vec3 t1, t2;
@@ -217,13 +222,15 @@ static void solve_hinge_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
         {
             double ang_j = -rel_w / inv_i;
             apply_angular_impulse(a, b, a_dyn, b_dyn, v3_scale(tangents[k], ang_j));
+            if (fabs(ang_j) > max_d)
+                max_d = fabs(ang_j);
         }
     }
 
     double axial_inv_i = (a_dyn ? angular_inv_inertia_along_dir(a, ax_a, ha) : 0.0) +
                          (b_dyn ? angular_inv_inertia_along_dir(b, ax_b, ha) : 0.0);
     if (axial_inv_i <= 1e-12)
-        return;
+        return max_d;
 
     // 2. 铰链旋转电机（Motor）
     if (j->enable_motor && j->max_motor_force > 0.0)
@@ -237,6 +244,8 @@ static void solve_hinge_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
         double new_imp = clamp_d(old_imp + d_imp, -max_imp, max_imp);
         j->data.hinge.acc_motor_j = new_imp;
         apply_angular_impulse(a, b, a_dyn, b_dyn, v3_scale(ha, new_imp - old_imp));
+        if (fabs(new_imp - old_imp) > max_d)
+            max_d = fabs(new_imp - old_imp);
     }
 
     // 3. 铰链角度限位（Angular Limit）
@@ -255,6 +264,8 @@ static void solve_hinge_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
             double new_imp = (old_imp + d_imp > 0.0) ? (old_imp + d_imp) : 0.0;
             j->data.hinge.acc_limit_j = new_imp;
             apply_angular_impulse(a, b, a_dyn, b_dyn, v3_scale(ha, new_imp - old_imp));
+            if (fabs(new_imp - old_imp) > max_d)
+                max_d = fabs(new_imp - old_imp);
         }
         else if (angle >= j->upper_limit)
         {
@@ -263,19 +274,23 @@ static void solve_hinge_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
             double new_imp = (old_imp + d_imp < 0.0) ? (old_imp + d_imp) : 0.0;
             j->data.hinge.acc_limit_j = new_imp;
             apply_angular_impulse(a, b, a_dyn, b_dyn, v3_scale(ha, new_imp - old_imp));
+            if (fabs(new_imp - old_imp) > max_d)
+                max_d = fabs(new_imp - old_imp);
         }
         else
         {
             j->data.hinge.acc_limit_j = 0.0;
         }
     }
+    return max_d;
 }
-static void solve_slider_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
+static double solve_slider_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
                             const Vec3 ax_a[AX_DIM], const Vec3 ax_b[AX_DIM],
                             Vec3 r_a, Vec3 r_b, Vec3 diff,
                             PCoreJoint *j, double dt)
 {
     // 1. 锁定 3 个旋转自由度
+    double max_d = 0.0;
     Vec3 rot_basis[3] = {{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}};
     for (int k = 0; k < 3; ++k)
     {
@@ -288,6 +303,8 @@ static void solve_slider_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
         {
             double ang_j = -rel_w / inv_i;
             apply_angular_impulse(a, b, a_dyn, b_dyn, v3_scale(rot_basis[k], ang_j));
+            if (fabs(ang_j) > max_d)
+                max_d = fabs(ang_j);
         }
     }
     // 2. 锁定垂直于导轨的 2 个平移自由度
@@ -304,6 +321,8 @@ static void solve_slider_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
         {
             double d_j = -vrel / inv_m;
             apply_joint_impulse(a, b, a_dyn, b_dyn, r_a, r_b, v3_scale(perp[k], d_j));
+            if (fabs(d_j) > max_d)
+                max_d = fabs(d_j);
         }
     }
     double cur_offset = v3_dot(diff, rail);
@@ -323,6 +342,8 @@ static void solve_slider_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
                                                j->frequency_hz, j->damping, dt,
                                                &j->data.slider.acc_j[2], j->tension_only);
             apply_joint_impulse(a, b, a_dyn, b_dyn, r_a, r_b, v3_scale(rail, d_j));
+            if (fabs(d_j) > max_d)
+                max_d = fabs(d_j);
         }
     }
     // 4. 滑块直线电机（Linear Motor）
@@ -338,6 +359,8 @@ static void solve_slider_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
             double new_imp = clamp_d(old_imp + d_imp, -max_imp, max_imp);
             j->data.slider.acc_motor_j = new_imp;
             apply_joint_impulse(a, b, a_dyn, b_dyn, r_a, r_b, v3_scale(rail, new_imp - old_imp));
+            if (fabs(new_imp - old_imp) > max_d)
+                max_d = fabs(new_imp - old_imp);
         }
     }
     // 5. 滑块行程限位（Linear Limit）
@@ -354,6 +377,8 @@ static void solve_slider_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
                 double new_imp = (old_imp + d_imp > 0.0) ? (old_imp + d_imp) : 0.0;
                 j->data.slider.acc_limit_j = new_imp;
                 apply_joint_impulse(a, b, a_dyn, b_dyn, r_a, r_b, v3_scale(rail, new_imp - old_imp));
+                if (fabs(new_imp - old_imp) > max_d)
+                    max_d = fabs(new_imp - old_imp);
             }
             else if (cur_offset >= j->upper_limit)
             {
@@ -362,6 +387,8 @@ static void solve_slider_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
                 double new_imp = (old_imp + d_imp < 0.0) ? (old_imp + d_imp) : 0.0;
                 j->data.slider.acc_limit_j = new_imp;
                 apply_joint_impulse(a, b, a_dyn, b_dyn, r_a, r_b, v3_scale(rail, new_imp - old_imp));
+                if (fabs(new_imp - old_imp) > max_d)
+                    max_d = fabs(new_imp - old_imp);
             }
             else
             {
@@ -369,6 +396,7 @@ static void solve_slider_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
             }
         }
     }
+    return max_d;
 }
 /* 关节姿态纠偏：世界系左乘增量，走精确指数映射。
    原来的一阶增量在大角度纠偏时会掉模长、偏方向（一阶误差 O(|dθ|²)），
@@ -502,20 +530,20 @@ void pcore_joint_warm_start(PCoreBody *bodies, PCoreJoint *j, double dt)
     }
 }
 
-void pcore_joint_solve_velocity(PCoreBody *bodies, PCoreJoint *j, double dt)
+double pcore_joint_solve_velocity(PCoreBody *bodies, PCoreJoint *j, double dt)
 {
     if (!j || !j->active || dt <= 1e-12)
-        return;
+        return 0.0;
     PCoreBody *a = &bodies[j->body_a];
     PCoreBody *b = (j->body_b >= 0) ? &bodies[j->body_b] : NULL;
     bool a_dyn = (a && a->active && a->mass > 0.0);
     bool b_dyn = (b && b->active && b->mass > 0.0);
     if (!a_dyn && !b_dyn)
-        return;
+        return 0.0;
     /* 两侧都是"静态或已休眠"就整条关节跳过：休眠岛的唤醒由 island_wake_pass 在
        求解器之前统一处理，关节不能再把睡着的一侧拉起来。 */
     if ((!a_dyn || a->sleeping) && (!b_dyn || b->sleeping))
-        return;
+        return 0.0;
     Vec3 ax_a[AX_DIM], ax_b[AX_DIM];
     Vec3 r_a = {0, 0, 0}, r_b = {0, 0, 0};
     Vec3 world_a, world_b;
@@ -550,18 +578,16 @@ void pcore_joint_solve_velocity(PCoreBody *bodies, PCoreJoint *j, double dt)
     switch (j->type)
     {
     case PCORE_JOINT_DISTANCE:
-        solve_distance_1d(a, b, a_dyn, b_dyn, ax_a, ax_b, r_a, r_b, world_a, world_b, j, dt);
-        break;
+        return solve_distance_1d(a, b, a_dyn, b_dyn, ax_a, ax_b, r_a, r_b, world_a, world_b, j, dt);
     case PCORE_JOINT_BALL:
-        solve_ball_3d(a, b, a_dyn, b_dyn, ax_a, ax_b, r_a, r_b, diff, j->frequency_hz, j->damping, j->data.ball.acc_j, dt);
-        break;
+        return solve_ball_3d(a, b, a_dyn, b_dyn, ax_a, ax_b, r_a, r_b, diff, j->frequency_hz, j->damping,
+                             j->data.ball.acc_j, dt);
     case PCORE_JOINT_HINGE:
-        solve_hinge_5d(a, b, a_dyn, b_dyn, ax_a, ax_b, r_a, r_b, diff, j, dt);
-        break;
+        return solve_hinge_5d(a, b, a_dyn, b_dyn, ax_a, ax_b, r_a, r_b, diff, j, dt);
     case PCORE_JOINT_SLIDER:
-        solve_slider_5d(a, b, a_dyn, b_dyn, ax_a, ax_b, r_a, r_b, diff, j, dt);
-        break;
+        return solve_slider_5d(a, b, a_dyn, b_dyn, ax_a, ax_b, r_a, r_b, diff, j, dt);
     }
+    return 0.0;
 }
 void pcore_joint_solve_position(PCoreBody *bodies, const PCoreJoint *j)
 {
