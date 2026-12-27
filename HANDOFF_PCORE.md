@@ -1,8 +1,9 @@
 # PCORE 交接文档（Handoff）
 
-> **基线提交：`5708b4f`**（流形压实短路）。上一条基线 `7e0856f`（真实 bug 组 9 项）。
-> **状态**：单核性能攻坚四阶段（1→4.2→A→B）全部完成并提交；真实 bug 组已落地；
-> 下一轮从「Cyrus-Beck 射线语义」开始，按 §4 的 5 个提交顺序推进。
+> **基线提交：`6132f27`**（凸包射线语义 + 自适应步进 + EPA 去重/回退）。
+> 在此之前的链：`6b5729a`（§5.4 轨迹探针 + 逐位基线）、`5708b4f`（流形压实短路）、`7e0856f`（真实 bug 组 9 项）。
+> **状态**：单核性能攻坚四阶段（1→4.2→A→B）全部完成；真实 bug 组已落地；
+> **提交 1（Cyrus-Beck 射线语义）已完成**。下一轮从 §4 的 **提交 2**（拆 `pcore_world_step`）开始。
 > 本文件只描述**已实测**的现状、负面经验与剩余工作，不含未验证结论。
 
 ---
@@ -10,7 +11,9 @@
 ## 0. 新对话开工前必读（3 条）
 
 1. **先跑 §5.1 的六套回归 + §5.4 物理轨迹自检**，确认基线绿且轨迹符合物理直觉，再动手改。
-   `test_analytical_upgrade` 现在是 **66 项**（不是 42 / 57 / 60）。
+   `test_analytical_upgrade` 现在是 **74 项**（不是 42 / 57 / 60 / 66）。
+   轨迹自检一条命令：`./build/traj.exe --check tests/baselines/trajectory_baseline.txt`，
+   期望 `ZERO-DRIFT PASS（逐位一致）`。
 2. **本机噪声很大**：同一二进制同一场景，5 轮之间整帧耗时能差 20%。做 A/B 必须
    **同一 `--frames`、≥4 轮交叉跑、取中位数**，并且用 `git archive <commit>` 建对照树。
 3. **`-ffast-math` 是禁用项**（破坏 `isnan` 语义与泰勒极小量保护）；但
@@ -72,12 +75,14 @@ A/B：N=1000 −2.5%，N=2000 −3.9%，N=4000 +4.0% —— 在本密集场景�
 ### 1.4 当前审计状态
 
 ```
-六套测试 -O2：      test_analytical_upgrade 66 项全绿；其余五套 0 失败
+六套测试 -O2：      test_analytical_upgrade 74 项全绿；其余五套 0 失败
+-O3 -march=native： 六套同样全绿、零告警
 内存账本（--wrap）：alloc == free，净字节 0，未知释放 0
-UBSan trap 全套：   上一轮（65426eb 时）六套 exit=0；**7e0856f/5708b4f 后未重跑，开工先补**
+UBSan trap 全套：   6/6 exit=0（**命令必须带 -Wl,--wrap=...**，见 §5.2 的坑）
 全量 CMake 构建：   零错误零告警（-Wall -Wextra），SDK + base + 5 插件全过
 引擎内 printf：     0
 20 层塔：           1000 步 / 14 迭代 / 20-20 入睡
+物理轨迹：          与 6b5729a 基线逐位一致（731 行）
 ```
 
 ---
@@ -169,18 +174,32 @@ SAP 配对枚举 65~71% | 几何检测 21% | 流形合并/刷新 4~10% | sep_cac
 
 ## 4. 未完成任务与下一轮执行顺序（**一次一个小提交，全部逐位一致除非注明**）
 
-### 提交 1：修 `pcore_convex.c` Cyrus-Beck 射线距离语义 Bug
-`convex_raycast` 的解析分支里 `*out_t` 除了已归一化的 `nd`，是**确定 bug**（返回的不是
-世界距离）。统一 `pcore_convex_raycast` / `pcore_mesh_raycast` 语义为「世界空间真实距离」。
-验收：新增断言（同一凸包用解析分支 vs 采样分支打同一根射线，距离差 < 1e-9），
-并跑 `pcore_shape_probe` 的射线分派用例。
+### ~~提交 1：Cyrus-Beck 射线距离语义~~ —— **已完成（`6132f27`）**
+
+实测记录，后续别再重新发现一遍：
+
+| 改动 | 反向验证（撤掉必须红） |
+|---|---|
+| `*out_t = t_cb`（原为 `t_cb / dir_len`） | REV：恢复 `/dir_len` → 2 项红（解析 t 从 9 变 3） |
+| 采样步数按「弦长 / 局部最小半尺寸」自适应（32…1024）+ 二分按 1e-10 容差退出 | REV：恢复固定 32 步 → 薄板采样直接 `t=-1`（完全没打中）；恢复固定 20 次二分 → 2 项红（偏差 1.58e-08） |
+| EPA 去重阈值 1e-6/1e-8 → `1e-3/1e-4 × char_scale` 再平方 | **REV 未变红**：它修的是「EPA 会失败」，而新的 MTV 回退已经把失败兜住，两种阈值下可观测结果一样 |
+| EPA 退化回退法线：质心连线 → 候选轴取最浅重叠（MTV） | REV：恢复质心连线 → 1 项红（法线 y=0.8321 而不是 1.0） |
+
+三个容易踩的坑：
+
+- **这个 bug 在公开 API 上隐身**：`pcore_world_raycast` 总是先归一化 `dir` 再往下传，
+  所以「非单位 dir 返回世界距离」的老用例一直绿。要抓它必须直接打 `pcore_convex_raycast`。
+- **薄板用例要注意采样相位**：板子居中时，偶数步采样恰好有一根落在弦中点 = 板面中心，
+  固定 32 步会「碰巧命中」而看不出差别；射线必须横向偏开（本用例偏 0.3 m）。
+- **`out_n` 不能给 NULL**：`pcore_convex_raycast` 会无条件写 `*out_n`，传 NULL 直接段错误，
+  而且崩溃发生在很久之后（stdio 缓冲一丢，看到的输出会完全对不上崩溃点）。
 
 ### 提交 2：§3 拆分 `pcore_world_step` + `PCoreWorld` 子结构体分组
 拆成 `step_integrate / step_broadphase / step_narrowphase / step_build_islands /
 step_solve_velocity / step_solve_position / step_update_sleep`，执行顺序 100% 等价。
 再把高度内聚状态分组为 `PCoreContactPool` / `PCoreIslandSolver` / `PCoreBroadphaseSAP`
 **值成员**内嵌（零额外访存、单次整块分配）。
-验收：66 项全绿 + 流形数逐规模一致（= 逐位一致）+ 整帧耗时不变（±3%）。
+验收：74 项全绿 + **轨迹基线逐位一致**（`traj.exe --check`）+ 流形数逐规模一致 + 整帧耗时不变（±3%）。
 
 ### 提交 3：§1.3 内核纯化
 剥离 `PCoreWorld.debug_edges` 与内核对 `pcore_debug_draw` 的反向依赖；
@@ -235,10 +254,15 @@ done
 
 ### 5.2 UBSan trap 全套
 ```bash
+mkdir -p build/ubsan
 for t in test_analytical_upgrade pcore_shape_probe pcore_gjk_sat_fuzz \
          pcore_scene_smoke pcore_gravity pcore_integrator; do
+  # test_analytical_upgrade 自己定义 __wrap_malloc/calloc/realloc/free，
+  # 漏传 --wrap 会 undefined reference to __real_malloc（exit=127），别当成 UBSan 挂了
+  W=""; [ "$t" = "test_analytical_upgrade" ] && \
+    W="-Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free"
   gcc -O1 -g -std=c11 -fsanitize=undefined -fsanitize-undefined-trap-on-error \
-      -Iinclude -Isdk/pcore tests/$t.c sdk/pcore/*.c -lm -o build/ubsan/$t.exe && ./build/ubsan/$t.exe
+      -Iinclude -Isdk/pcore tests/$t.c sdk/pcore/*.c -lm $W -o build/ubsan/$t.exe && ./build/ubsan/$t.exe
   echo "$t exit=$?"
 done
 ```
@@ -252,10 +276,34 @@ gcc -O2 -std=c11 -DPCORE_MAX_BODIES=4096 tests/pcore_bench.c sdk/pcore/*.c \
 rm -rf build/wt_base && mkdir -p build/wt_base && git archive <commit> | tar -x -C build/wt_base
 ```
 
-### 5.4 【新增硬性规范】物理轨迹全量自检
+### 5.4 【硬性规范】物理轨迹全量自检（**已自动化，`tests/pcore_trajectory.c`**）
 > 数字指标（耗时/流形数/入睡数）能证明"没崩"，**不能证明"物理是对的"**。
-> 每轮开工前与收尾后，必须实跑下列动态场景并**打印关键帧下所有刚体的完整状态**，
-> 逐帧用运动学与动力学规律审一遍：
+> 每轮开工前与收尾后必须跑；三个场景已固化成探针，基线是**逐位**的。
+
+```bash
+gcc -O2 -std=c11 -Wall -Wextra tests/pcore_trajectory.c sdk/pcore/*.c     -Iinclude -Isdk/pcore -lm -o build/traj.exe
+./build/traj.exe                                                    # 人眼视图（含 KE/PE/E）
+./build/traj.exe --check tests/baselines/trajectory_baseline.txt    # 零漂移闸门
+# 期望：ZERO-DRIFT PASS（逐位一致）；FAIL 会给首个不一致的行号 + 全量最大偏差
+```
+
+基线 = `tests/baselines/trajectory_baseline.txt`（731 行 / 104 KB，%.17g 往返无损）。
+**刻意改物理的提交必须先重生成基线，并在提交信息里点名**；纯重构提交必须保持逐位一致。
+
+实测基线值（`6132f27` 时）：
+
+| 场景 | 步数 / 迭代 | 采样帧 | 结果 |
+|---|---|---|---|
+| `tower` | 1000 / 14 | 1/60/300/600/1000 | 20/20 入睡，`max|xz|` 2.71 mm，KE → 0 |
+| `spheres` | 900 / 8 | 每 30 帧 | 15/15 入睡（第 840 帧），E 单调降 815.4 → 52.66，`miny` 0.197（半径 0.2） |
+| `chain` | 600 / 14 | 每 50 帧 | 最大段长 0.41493（拉伸 3.73%，理想 0.4），`max|xz|` 0 |
+
+两个坑（写进 `tests/README.md` 了）：采样必须按 id 表（球堆的四壁占 body 0..3）；
+球堆必须给四壁（`medium_density = 0` 且无滚动阻力时球是纯滚动，永远不得睡）。
+
+<details><summary>原始要求（保留备查）</summary>
+
+逐帧用运动学与动力学规律审一遍：
 
 **必打印字段**：`pos(x,y,z)` / `|mom|` 与 `mom` 方向 / 角速度 `|ω|`（由
 `ang_mom` 经体轴系惯量逆映射得到）/ `manifold_count` / `sleeping`。
@@ -274,6 +322,8 @@ rm -rf build/wt_base && mkdir -p build/wt_base && git archive <commit> | tar -x 
 - `manifold_count` 在接触应当稳定的帧里剧烈跳动 → 锚点失效或压实误删
 - 角速度与线速度量级不符（如 0.1 m/s 配 30 rad/s）→ 惯量/力臂错误
 - 本应入睡的堆叠迟迟不睡 → 检查 §3.2 的阈值门禁与 `has_support`
+
+</details>
 
 ### 5.5 收尾
 ```bash
@@ -307,6 +357,10 @@ git status --short             # 期望干净；build/ 已被 .gitignore 排除
 13. **【新】物理数量纲先对齐再改代码**：任何"这个阈值太小/太大"的判断都要先算出
     该量的物理尺度（如承重接触每轮 `m·g·dt / iterations`），否则会像 §3.1 那样
     把延迟问题误判成带宽问题。
-14. **【新】"机制正确"≠"值得保留"**：§3.2 的早退、§3.1 的紧凑数组都是正确实现，
+14. **【新】`pcore_convex_raycast` 的 `out_n` 与 `out_t` 都是无条件写出**：给 NULL 直接段错误，
+    而且 stdio 缓冲一丢，崩溃现场跟真实位置完全对不上（排查时先 `setvbuf(_IONBF)` 或 gdb）。
+15. **【新】射线/查询类改动的反向验证要直接打内部函数**：公开层 `pcore_world_raycast` 会先
+    归一化 `dir`、先做 AABB 粗筛，很多内部语义 bug 在公开 API 上永远隐身。
+16. **【新】"机制正确"≠"值得保留"**：§3.2 的早退、§3.1 的紧凑数组都是正确实现，
     但前者收益 0.3%、后者 0%。收益必须按**真实分母**算（流形数 × 迭代+冲击遍数，
     不是流形数），并且**净收益微弱就回滚**。
