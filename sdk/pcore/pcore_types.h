@@ -263,6 +263,23 @@ typedef struct
     int point_count;
 } PCoreManifold;
 
+/* vel_solver 用的世界系逆惯量缓存：严格 64 B = 1 条 cache line。
+   [ixx iyy izz ixy ixz iyz] 是 I_world^-1 这个对称张量的 6 个独立分量，
+   inv_mass 单独占一格。动量空间直接用 ω = I_world^-1 · L 做对称矩阵乘向量，
+   把"每轮迭代都调 pcore_single_quat_axes + 体轴系三轴往返投影"彻底消掉。
+
+   只对"活跃且未休眠"的动态刚体填非零值；静态/休眠体全 0（inv_mass 也是 0），
+   求解器据此天然把它们当静态支撑，不需要额外分支。 */
+typedef struct
+{
+    double ixx, iyy, izz;
+    double ixy, ixz, iyz;
+    double inv_mass;
+    double pad; /* 对齐到 64 B */
+} PCoreSolverInertia;
+
+_Static_assert(sizeof(PCoreSolverInertia) == 64, "PCoreSolverInertia 必须是 64 字节（1 条 cache line）");
+
 /* 与 PCoreManifold 一一对应的冷数据槽位：不参与求解器遍历。 */
 typedef struct
 {

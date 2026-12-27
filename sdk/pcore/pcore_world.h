@@ -72,6 +72,8 @@ typedef struct PCoreWorld
     /* 支撑图标记：每帧重置后由流形/关节填。放世界结构体里是为了省掉栈上
        每帧一次 memset + 保证大刚体数下不爆线程栈。 */
     bool has_support[PCORE_MAX_BODIES];
+    /* 速度求解器的世界逆惯量缓存（1:1 直接索引，和 PCoreBody 同下标） */
+    PCoreSolverInertia solver_inertia[PCORE_MAX_BODIES];
     /* 窄相分离轴缓存（独立开放寻址表，不占用 manifold_pool 的计数） */
     PCoreSepAxisEntry sep_cache[PCORE_SEP_CACHE_BUCKETS];
     int sep_stamp;

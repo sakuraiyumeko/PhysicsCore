@@ -723,31 +723,47 @@ bool pcore_pair_detect_bodies(const PCoreBody *a, int idx_a, const PCoreBody *b,
     return detect_box_box(a, idx_a, b, idx_b, prop, out_m);
 }
 
-static void eval_dir_terms(const PCoreBody *a, const PCoreBody *b, const Vec3 ax_a[AX_DIM], const Vec3 ax_b[AX_DIM],
-                           Vec3 r_a, Vec3 r_b, Vec3 dir, double *out_prel, double *out_denom)
+/* 对称世界逆惯量张量乘向量：ω = I_world^-1 · L（动量空间，不做速度换算） */
+static inline Vec3 inertia_mul(const PCoreSolverInertia *si, Vec3 L)
+{
+    return (Vec3){si->ixx * L.x + si->ixy * L.y + si->ixz * L.z,
+                  si->ixy * L.x + si->iyy * L.y + si->iyz * L.z,
+                  si->ixz * L.x + si->iyz * L.y + si->izz * L.z};
+}
+
+/* 沿 dir 的角向有效质量倒数：(r×dir)·I^-1·(r×dir) */
+static inline double inertia_rot_term(const PCoreSolverInertia *si, Vec3 r, Vec3 dir)
+{
+    Vec3 rc = v3_cross(r, dir);
+    return v3_dot(rc, inertia_mul(si, rc));
+}
+
+static void eval_dir_terms(const PCoreBody *a, const PCoreBody *b, const PCoreSolverInertia *si_a,
+                           const PCoreSolverInertia *si_b, Vec3 r_a, Vec3 r_b, Vec3 dir, double *out_prel,
+                           double *out_denom)
 {
     bool a_dyn = (a && a->mass > 0.0);
     bool b_dyn = (b && b->mass > 0.0);
-    Vec3 wa = a_dyn ? pcore_single_ang_vel(a, ax_a) : (Vec3){0, 0, 0};
-    Vec3 wb = b_dyn ? pcore_single_ang_vel(b, ax_b) : (Vec3){0, 0, 0};
+    Vec3 wa = a_dyn ? inertia_mul(si_a, a->ang_mom) : (Vec3){0, 0, 0};
+    Vec3 wb = b_dyn ? inertia_mul(si_b, b->ang_mom) : (Vec3){0, 0, 0};
     Vec3 pa = a_dyn ? v3_add(a->mom, v3_scale(v3_cross(wa, r_a), a->mass)) : (Vec3){0, 0, 0};
     Vec3 pb = b_dyn ? v3_add(b->mom, v3_scale(v3_cross(wb, r_b), b->mass)) : (Vec3){0, 0, 0};
     if (a_dyn && b_dyn)
     {
         Vec3 prel = v3_sub(v3_scale(pa, b->mass), v3_scale(pb, a->mass));
         *out_prel = v3_dot(prel, dir);
-        double rot = a->mass * b->mass * (pcore_single_rot_inv_inertia(a, ax_a, r_a, dir) + pcore_single_rot_inv_inertia(b, ax_b, r_b, dir));
+        double rot = a->mass * b->mass * (inertia_rot_term(si_a, r_a, dir) + inertia_rot_term(si_b, r_b, dir));
         *out_denom = (a->mass + b->mass) + rot;
     }
     else if (a_dyn)
     {
         *out_prel = v3_dot(pa, dir);
-        *out_denom = 1.0 + a->mass * pcore_single_rot_inv_inertia(a, ax_a, r_a, dir);
+        *out_denom = 1.0 + a->mass * inertia_rot_term(si_a, r_a, dir);
     }
     else
     {
         *out_prel = -v3_dot(pb, dir);
-        *out_denom = 1.0 + b->mass * pcore_single_rot_inv_inertia(b, ax_b, r_b, dir);
+        *out_denom = 1.0 + b->mass * inertia_rot_term(si_b, r_b, dir);
     }
 }
 void pcore_pair_warm_start(PCoreBody *bodies, PCoreManifold *m)
@@ -785,8 +801,8 @@ void pcore_pair_warm_start(PCoreBody *bodies, PCoreManifold *m)
         }
     }
 }
-static void solve_velocity_impl(PCoreBody *bodies, PCoreManifold *m, double restitution_slop,
-                                bool lock_a, bool lock_b)
+static void solve_velocity_impl(PCoreBody *bodies, const PCoreSolverInertia *iner, PCoreManifold *m,
+                                double restitution_slop, bool lock_a, bool lock_b)
 {
     PCoreBody *a = &bodies[m->body_a];
     PCoreBody *b = (m->body_b >= 0) ? &bodies[m->body_b] : NULL;
@@ -795,11 +811,12 @@ static void solve_velocity_impl(PCoreBody *bodies, PCoreManifold *m, double rest
     bool b_dyn = (b && b->mass > 0.0 && !lock_b);
     if (!a_dyn && !b_dyn)
         return;
-    Vec3 ax_a[AX_DIM], ax_b[AX_DIM];
-    if (a_dyn)
-        pcore_single_quat_axes(a->rot, ax_a);
-    if (b_dyn)
-        pcore_single_quat_axes(b->rot, ax_b);
+    /* 世界逆惯量从缓存取（1:1 下标），不再每轮调 pcore_single_quat_axes。
+       注意这里的取值条件是"是否为动态体"，**不含 lock**：锁定只决定冲量施加给谁，
+       不改变 denom 的双体口径（锁定侧在 denom 里仍然按动态算，这是原有行为，
+       8 遍冲击传播就是靠这个口径收敛的）。无限平面 body_b == -1 时 b_dyn 已为 false。 */
+    const PCoreSolverInertia *si_a = (a && a->mass > 0.0) ? &iner[m->body_a] : NULL;
+    const PCoreSolverInertia *si_b = (b && b->mass > 0.0) ? &iner[m->body_b] : NULL;
     double base_m = (a_dyn && b_dyn) ? (a->mass + b->mass) : (a_dyn ? a->mass : b->mass);
     for (int i = 0; i < m->point_count; ++i)
     {
@@ -807,7 +824,7 @@ static void solve_velocity_impl(PCoreBody *bodies, PCoreManifold *m, double rest
         Vec3 r_a = a_dyn ? v3_sub(cp->world_pt, a->pos) : (Vec3){0, 0, 0};
         Vec3 r_b = b_dyn ? v3_sub(cp->world_pt, b->pos) : (Vec3){0, 0, 0};
         double prel_n, denom_n;
-        eval_dir_terms(a, b, ax_a, ax_b, r_a, r_b, m->normal, &prel_n, &denom_n);
+        eval_dir_terms(a, b, si_a, si_b, r_a, r_b, m->normal, &prel_n, &denom_n);
         double rel_vn = prel_n / base_m;
         double eff_e = (cp->acc_jn == 0.0 && rel_vn > restitution_slop) ? (m->prop.e / (double)m->point_count) : 0.0;
         double d_jn = (1.0 + eff_e) * prel_n / denom_n;
@@ -835,8 +852,8 @@ static void solve_velocity_impl(PCoreBody *bodies, PCoreManifold *m, double rest
         Vec3 r_b = b_dyn ? v3_sub(cp->world_pt, b->pos) : (Vec3){0, 0, 0};
         double max_f = m->prop.mu * cp->acc_jn;
         double prel_t1, denom_t1, prel_t2, denom_t2;
-        eval_dir_terms(a, b, ax_a, ax_b, r_a, r_b, m->tangent1, &prel_t1, &denom_t1);
-        eval_dir_terms(a, b, ax_a, ax_b, r_a, r_b, m->tangent2, &prel_t2, &denom_t2);
+        eval_dir_terms(a, b, si_a, si_b, r_a, r_b, m->tangent1, &prel_t1, &denom_t1);
+        eval_dir_terms(a, b, si_a, si_b, r_a, r_b, m->tangent2, &prel_t2, &denom_t2);
         double new_jt1 = cp->acc_jt1 + prel_t1 / denom_t1;
         double new_jt2 = cp->acc_jt2 + prel_t2 / denom_t2;
         double len_jt = sqrt(new_jt1 * new_jt1 + new_jt2 * new_jt2);
@@ -946,16 +963,17 @@ void pcore_pair_apply_pseudo(PCoreBody *b, double dt)
     b->pseudo_vel = (Vec3){0.0, 0.0, 0.0};
 }
 
-void pcore_pair_solve_velocity(PCoreBody *bodies, PCoreManifold *m, double restitution_slop)
+void pcore_pair_solve_velocity(PCoreBody *bodies, const PCoreSolverInertia *iner, PCoreManifold *m,
+                               double restitution_slop)
 {
-    solve_velocity_impl(bodies, m, restitution_slop, false, false);
+    solve_velocity_impl(bodies, iner, m, restitution_slop, false, false);
 }
 
 /* 冲击传播用：把某一侧临时视作静态支撑 */
-void pcore_pair_solve_velocity_shock(PCoreBody *bodies, PCoreManifold *m, double restitution_slop,
-                                     bool lock_a, bool lock_b)
+void pcore_pair_solve_velocity_shock(PCoreBody *bodies, const PCoreSolverInertia *iner, PCoreManifold *m,
+                                     double restitution_slop, bool lock_a, bool lock_b)
 {
-    solve_velocity_impl(bodies, m, restitution_slop, lock_a, lock_b);
+    solve_velocity_impl(bodies, iner, m, restitution_slop, lock_a, lock_b);
 }
 
 void pcore_pair_solve_position(PCoreBody *bodies, PCoreManifold *m, double dt)

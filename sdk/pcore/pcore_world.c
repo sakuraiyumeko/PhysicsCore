@@ -686,6 +686,34 @@ static void build_islands(PCoreWorld *w, int solver_iterations)
     }
 }
 
+/* 构建 vel_solver 用的世界逆惯量缓存（1:1 对应 PCoreBody 下标）。
+   I_world^-1 = Σ_k ax_k ax_kᵀ * inv_I_k，只需要 6 个独立分量。
+   静态刚体与休眠刚体整格清零（inv_mass = 0），求解器据此天然当成静态支撑。 */
+static void build_solver_inertia(PCoreWorld *w)
+{
+    for (int i = 0; i < w->body_count; ++i)
+    {
+        const PCoreBody *b = &w->bodies[i];
+        PCoreSolverInertia *si = &w->solver_inertia[i];
+        if (!b->active || b->sleeping || b->mass <= 0.0)
+        {
+            memset(si, 0, sizeof(*si));
+            continue;
+        }
+        Vec3 ax[AX_DIM];
+        pcore_single_quat_axes(b->rot, ax);
+        const double ix = b->inv_inertia_b.x, iy = b->inv_inertia_b.y, iz = b->inv_inertia_b.z;
+        si->ixx = ax[0].x * ax[0].x * ix + ax[1].x * ax[1].x * iy + ax[2].x * ax[2].x * iz;
+        si->iyy = ax[0].y * ax[0].y * ix + ax[1].y * ax[1].y * iy + ax[2].y * ax[2].y * iz;
+        si->izz = ax[0].z * ax[0].z * ix + ax[1].z * ax[1].z * iy + ax[2].z * ax[2].z * iz;
+        si->ixy = ax[0].x * ax[0].y * ix + ax[1].x * ax[1].y * iy + ax[2].x * ax[2].y * iz;
+        si->ixz = ax[0].x * ax[0].z * ix + ax[1].x * ax[1].z * iy + ax[2].x * ax[2].z * iz;
+        si->iyz = ax[0].y * ax[0].z * ix + ax[1].y * ax[1].z * iy + ax[2].y * ax[2].z * iz;
+        si->inv_mass = 1.0 / b->mass;
+        si->pad = 0.0;
+    }
+}
+
 /* 整岛同步唤醒（必须在求解器之前跑）：
    岛内只要有一个清醒成员，睡着的成员全部叫醒并把计时器清零。
    只在"一个醒着的刚体刚碰到休眠岛"的帧上生效，不会每帧清计时器。 */
@@ -1494,6 +1522,8 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
     island_wake_pass(w);
     sort_manifolds_by_layer(w);
 
+    /* 世界逆惯量缓存：速度迭代与冲击传播共用，位置迭代不需要（纯平动） */
+    build_solver_inertia(w);
     /* 热启动：接触与关节都在速度迭代之前把上帧冲量衰减后施加回去 */
     for (int si = 0; si < w->solve_count; ++si)
     {
@@ -1515,7 +1545,8 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
         {
             if (iter >= (int)w->solve_iter[si])
                 continue; /* 小岛降低迭代轮数 */
-            pcore_pair_solve_velocity(w->bodies, &w->manifolds[w->solve_order[si]], restitution_slop);
+            pcore_pair_solve_velocity(w->bodies, w->solver_inertia, &w->manifolds[w->solve_order[si]],
+                                      restitution_slop);
         }
         for (int j = 0; j < w->joint_count; ++j)
         {
@@ -1536,11 +1567,11 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
             int la = (m->body_b < 0) ? 0 : w->layer[m->body_a];
             int lb = (m->body_b < 0) ? 0 : w->layer[m->body_b];
             if (la < lb)
-                pcore_pair_solve_velocity_shock(w->bodies, m, restitution_slop, true, false);
+                pcore_pair_solve_velocity_shock(w->bodies, w->solver_inertia, m, restitution_slop, true, false);
             else if (lb < la)
-                pcore_pair_solve_velocity_shock(w->bodies, m, restitution_slop, false, true);
+                pcore_pair_solve_velocity_shock(w->bodies, w->solver_inertia, m, restitution_slop, false, true);
             else
-                pcore_pair_solve_velocity(w->bodies, m, restitution_slop);
+                pcore_pair_solve_velocity(w->bodies, w->solver_inertia, m, restitution_slop);
         }
     }
     PCORE_PROF_MARK(t_vel_solver);

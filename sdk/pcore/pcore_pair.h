@@ -12,10 +12,13 @@ void pcore_pair_warm_start(PCoreBody *bodies, PCoreManifold *m);
    select 版本只算下标，供需要同步搬移平行数组（冷/热分离后的锚点数组）的调用方使用。 */
 int pcore_pair_select_points(const PCoreContactPoint *pts, int count, int *out_keep);
 int pcore_pair_prune_points(PCoreContactPoint *pts, int count);
-void pcore_pair_solve_velocity(PCoreBody *bodies, PCoreManifold *m, double restitution_slop);
+/* iner 是 1:1 对应 bodies 的世界逆惯量缓存（见 PCoreSolverInertia）。
+   动量空间求解只读它，不再每轮重算体轴系投影。 */
+void pcore_pair_solve_velocity(PCoreBody *bodies, const PCoreSolverInertia *iner, PCoreManifold *m,
+                               double restitution_slop);
 void pcore_pair_solve_position(PCoreBody *bodies, PCoreManifold *m, double dt);
-void pcore_pair_solve_velocity_shock(PCoreBody *bodies, PCoreManifold *m, double restitution_slop,
-                                     bool lock_a, bool lock_b);
+void pcore_pair_solve_velocity_shock(PCoreBody *bodies, const PCoreSolverInertia *iner, PCoreManifold *m,
+                                     double restitution_slop, bool lock_a, bool lock_b);
 void pcore_pair_solve_position_shock(PCoreBody *bodies, PCoreManifold *m, double dt, bool lock_a, bool lock_b);
 /* 把伪速度积分成位姿（位置 + 指数映射姿态）并把伪速度清零 */
 void pcore_pair_apply_pseudo(PCoreBody *b, double dt);
