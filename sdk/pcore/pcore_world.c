@@ -248,6 +248,7 @@ static void manifold_merge(PCoreWorld *w, const PCoreManifold *fresh)
 /* 帧末压实：只留下这一帧被命中的流形，重建哈希，清 seen */
 static void manifold_compact(PCoreWorld *w)
 {
+    const int before = w->manifold_count;
     int n = 0;
     for (int i = 0; i < w->manifold_count; ++i)
     {
@@ -260,6 +261,11 @@ static void manifold_compact(PCoreWorld *w)
     }
     w->manifold_count = n;
     memset(w->manifold_seen, 0, sizeof(w->manifold_seen));
+    /* 没有流形被丢弃 => 没有任何槽位前移 => manifold_hash 里的下标仍然全部有效，
+       重建纯属白烧（N=4000 时 rebuild_hash 单帧约 12 万 cycles）。
+       只清 seen，逐位一致。 */
+    if (n == before)
+        return;
     manifold_rebuild_hash(w);
 }
 
