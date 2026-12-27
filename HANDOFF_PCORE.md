@@ -1,235 +1,312 @@
 # PCORE 交接文档（Handoff）
 
-> 基线提交：**`47008d0`**（BFS 分层 + 8 遍冲击传播 + 半步长单向位置修正）
-> 状态：阶段一~六已完成并全部提交；**阶段七上半程完成（BFS 分层 + 冲击传播调通 + 20 层塔站稳），下半程未做**；阶段八未开始。
-> 本文件只描述现状与约束，不含未验证结论。
+> **基线提交：`5708b4f`**（流形压实短路）。上一条基线 `7e0856f`（真实 bug 组 9 项）。
+> **状态**：单核性能攻坚四阶段（1→4.2→A→B）全部完成并提交；真实 bug 组已落地；
+> 下一轮从「Cyrus-Beck 射线语义」开始，按 §4 的 5 个提交顺序推进。
+> 本文件只描述**已实测**的现状、负面经验与剩余工作，不含未验证结论。
 
 ---
 
-## 1. 已落地机制与提交脉络
+## 0. 新对话开工前必读（3 条）
 
-### 1.1 提交链（近期，自下而上）
+1. **先跑 §5.1 的六套回归 + §5.4 物理轨迹自检**，确认基线绿且轨迹符合物理直觉，再动手改。
+   `test_analytical_upgrade` 现在是 **66 项**（不是 42 / 57 / 60）。
+2. **本机噪声很大**：同一二进制同一场景，5 轮之间整帧耗时能差 20%。做 A/B 必须
+   **同一 `--frames`、≥4 轮交叉跑、取中位数**，并且用 `git archive <commit>` 建对照树。
+3. **`-ffast-math` 是禁用项**（破坏 `isnan` 语义与泰勒极小量保护）；但
+   `-O3 -march=native` 可以，且必须顺手跑一遍确认护栏仍绿。
+
+---
+
+## 1. 提交链与本轮已落地内容
+
+### 1.1 提交链（自下而上，只列与本轮相关的部分）
 
 | Commit | 内容 |
 |---|---|
-| `ec9ff5d` | 从 demo 里抽出独立 C11 物理 SDK（SAP / CCD / 共享形状 / 三角网格） |
-| `6567732` | 凸包 + 复合体形状；GJK/EPA；`pcore_convex.c` |
-| `fd66a07` | SDK 改 DLL；插件 ABI 精简到 3 个函数指针 |
-| `2487355` | 凸包线框渲染、复合体按部件分色、demo 场景 6/7、SDK 手册 |
-| `b66fe8c` | 修 demo 场景切换（`scenes[i];` 少了括号，是空语句） |
-| `afcbfc3` | 平方反比引力源（固定源 / 跟随刚体源 / softening / 圆轨道辅助） |
-| `3168c60` | 引力改 Yoshida 四阶辛积分；恒力并入 `expm1` 闭式解（三轴统一） |
-| `bf30dfd` | `pcore_config.h` 全局常量收口；手写矩阵清零；射线 dir 归一化口径统一 |
-| `489429e` | 角动量闭式解（力矩+阻尼+指数映射姿态）；关节纠偏改 exp map；混合重力进辛积分；Cyrus-Beck 凸包射线 |
-| `b20e9b5` | `--wrap` 内存账本 + UBSan trap 全套审计 |
-| `18d6b6b` | 配置头收口、矩阵清理、射线口径修复（阶段一） |
-| `9d5e39d` | 拆 `pcore_gravity.c` / `pcore_shape.c`；`PCoreShapeOps` 静态策略表（阶段二） |
-| `9bb9a53` | Mesh 扁平 BVH、持久 SAP、流形双缓冲、Split Impulse（阶段三/四） |
-| `2cdf94c` | 跨帧持久接触流形池 + 哈希 + 4 点面积剪枝；七阶段剖析器（阶段五） |
-| `e168c6d` | 分层 + 冲击传播（阶段六，20 层塔从倒塌变站立） |
+| `e168c6d` | 分层 + 冲击传播（阶段六） |
 | `47008d0` | BFS 分层 + `PCORE_SHOCK_PASSES=8` + 半步长单向位置修正 |
-| `ba40ccf` | 阶段七下半程：并查集模拟岛 + 整岛同睡同醒 + 按岛层数分配冲击遍数 + `sep_cache` 分离轴早退 |
-| **阶段八终章** | **调试棱表剥离 + 平台层（时钟/分配器）+ `PCoreIntegratorOps` 策略化 + 死代码清理** |
+| `ba40ccf` | 阶段七下半程：并查集模拟岛 + 整岛同睡同醒 + 按岛层数分配冲击遍数 + `sep_cache` 早退 |
+| `48b0a92` | 阶段八：调试棱表剥离 + `pcore_platform`（时钟/分配器）+ `PCoreIntegratorOps` + 死代码清理 |
+| `12b0a22` | **性能基准线锁定**：修 bench 占比标签 bug（`rows[n_scales-1]`）+ `--frames 200` 窗口 |
+| `efb5cbf` | 阶段二：关节跨帧热启动 + 接触热启动衰减 + restitution 下限 + 支撑面积剪枝 + 配置收口 |
+| `8b1551c` | 阶段三：`PCoreManifold` 冷热分离（592→368 B）+ SAP 不变量外提 |
+| `4d1a1d6` | 阶段四.1：64 B 世界逆惯量缓存 `PCoreSolverInertia`（动量空间，零状态改写） |
+| `65426eb` | 阶段四.2：`PCoreContactCache` 力臂+分母预计算（96 B/点） |
+| `995b48a` | 阶段 A：关节→岛归属 `joint_isl_root[]` + 全约束残差管线 |
+| `8420bd9` | 阶段 B：按岛残差早退（三重门禁） |
+| **`7e0856f`** | **真实 bug 组 9 项**（详见 §2.1） |
+| **`5708b4f`** | **流形压实短路**（无槽位前移时跳过 `manifold_rebuild_hash`） |
 
-### 1.2 核心机制清单（都已提交并验收）
+### 1.2 `7e0856f` 的具体改动与验证（六套回归 60 → 66 项）
 
-**积分与动力学**
-- 单刚体闭式指数解：`dp/dt = F − p/τ`，`k_impulse = τ(1−e)`、`k_lag_scaled = τ·exp_lag_factor(y)`；`exp_lag_factor` 小 `y` 走四阶泰勒防相消。无阻力时走精确匀加速分支。
-- 角动量闭式解 + `pcore_quat_from_rotvec` / `pcore_quat_mul` 指数映射姿态。
-- 引力场：算子分裂 + Yoshida 四阶辛（`D(c1)K(d1)…K(d3)D(c4)`），匀强重力也进同一格式。
+| 修复点 | 位置 | 验证方式（都在 `tests/test_analytical_upgrade.c` §7） |
+|---|---|---|
+| `set_rotation` / `set_mass` 生效后唤醒刚体 | `pcore_world.c` | 睡→改朝向→醒；再睡→改质量→醒 |
+| `set_rotation` 让旧流形锚点失效（改朝向当帧流形 1→0，5 帧后重建为 1） | `pcore_world.c` | 断言 `before>0 && after==0 && 5帧后>0` |
+| `pcore_sdk_set_momentum` 非零动量唤醒 | `pcore_sdk.c` | 睡→给动量→醒 |
+| `remove_body` 遍历 `gravity_sources` 停用跟随源 + 重选策略 | `pcore_world.c` | smooth→删星→uniform，源全停，贴地盒恢复入睡 |
+| `pcore_integrator_select` 只认 `active && mu != 0` 的源（源全灭回均匀重力） | `pcore_world.c` | 同上（幽灵引力根治） |
+| `set_joint_softness/limit/motor` 唤醒动态侧 | `pcore_world.c` | 单端滑块：按睡→开马达→醒 |
+| `validate_joint_bodies` 拦自连接 / 双静态 | `pcore_world.c` | 自连 `-1`、双静态 `-1`、正常 `>=0` |
+| `sep_cache_clear_body` 改写墓碑 `-2`（`PCORE_SEP_CACHE_TOMBSTONE`） | `pcore_world.c` | lookup 遇墓碑继续探测、store 复用墓碑槽 |
+| `PCoreWorld.manifold_overflow_count` | `pcore_world.h/.c` | 池满不再静默丢弃 |
 
-**几何**
-- 6 种形状静态策略表 `PCoreShapeOps { compute_aabb, compute_inertia, projected_area, raycast, overlap_sphere }`，非法枚举返回全 NULL 安全表。
-- 凸包：GJK + EPA（容差按特征尺度缩放）；半空间平面表 + **Cyrus-Beck 解析射线**（≤24 顶点）；>24 顶点回退采样+二分。
-- Mesh：扁平 BVH（中点分割、叶子 ≤4、三角形按 idx 重排），三个查询走 `int stack[64]` 定栈遍历。**8192 三角形 / 10000 射线：6 ms vs 暴力 817 ms（136x），结果逐位一致。**
+**两个容易漏的坑（写测试时踩过）**：
+- `SAT` 要求 `pen > 0` 才算接触，**正好相切（y = 0.2 / half 0.2）没有支撑**，
+  那种刚体永远不会睡——测「恢复可休眠」必须给 1 cm 预穿透。
+- 浮空刚体（无接触）按设计**不许睡**（`has_support == 0` → 计时器每帧清零），
+  所以「删引力源后能否睡」必须用一个**贴地**的刚体来验。
 
-**世界与求解**
-- 持久化 SAP（`sap_indices` / `sap_member` 常驻，跨帧插入排序）。
-- **跨帧持久接触流形池**：`manifold_pool` + 开放寻址哈希（键 `(body_a, body_b, plane_idx)`），取代 O(M²) 距离匹配；接触点存 `local_pt_a/b` 锚点，`PCORE_PERSIST_BREAK_DIST = 0.04 m` 失效；>4 点按「最深 + 两点最远 + 最大四边形面积」贪心剪枝。
-- **Split Impulse**：伪速度法，`acc_push` 非负钳位，`PCORE_POSITION_ITERATIONS = 8`，`POSITION_BETA = 0.25`，单步上限 2 cm。**角向伪速度默认关闭**（`PCORE_SPLIT_IMPULSE_ANGULAR`，打开会让 5 层塔 300 步内倒）。
-- **分层 + 冲击传播**：`build_layers()` 是 CSR 邻接 + 队列 BFS（`layer_head` / `layer_next` / `layer_queue` 全预分配），O(V+E)；流形按 `min(layer[a],layer[b])` 升序求解；速度迭代后追加若干遍自底向上单向扫掠（沿用累加 `acc_jn/jt1/jt2`）。
-- **模拟岛（阶段七下半程）**：`build_islands()` 在 `manifold_compact` 之后用并查集（`isl_parent/isl_rank` 预分配，热路径零 malloc）把活跃接触与关节连成岛；**静态刚体不当桥**（各自压在同一块地面上的两个动态体属于不同的岛）。
-  - `isl_size <= 3` 的小岛速度迭代降到 `PCORE_ISLAND_SMALL_ITERS = 6`，大岛保持调用方传入的迭代数（实测 5 会让 7 号复合体场景把哑铃弹到 5.67 m，6 起与基线一致）。
-  - `isl_max_layer <= 4` 的浅岛冲击传播 2 遍，高层堆叠岛取 `min(8, max_layer/2)` 遍；第 `pass` 遍只求解 `pass < solve_shock` 的流形，扫掠顺序仍是全局低层优先。
-  - **整岛同睡同醒**：全部动态成员达标的岛一起入睡；求解器之前 `island_wake_pass()` 把岛内有一个清醒成员的休眠岛整体唤醒。休眠帧的流形不重算，但会 `manifold_mark_seen()` 保住（否则会被 `manifold_compact` 压实掉，醒来时热启动冲量与锚点全丢）。
-- **`sep_cache` 分离轴缓存**：`PCoreWorld` 内独立开放寻址表（`PCORE_SEP_CACHE_BUCKETS = 1<<14`，不占 `manifold_pool` 计数），只缓存 BOX/BOX 与含 CONVEX 的刚体对的最小穿透轴；本帧先沿该轴做一次支撑函数投影，区间不相交就直接跳过 15 轴 SAT / GJK+EPA。判定是**精确分离谓词**（缓存过期只多算一次，不会算错）；`remove_body` / `world_init` 失效相关条目。
-- **七阶段剖析**：`pcore_sdk_set_step_profiling` / `pcore_sdk_get_step_stats`，QPC 计时，关闭时只有一个 `if`。
+### 1.3 `5708b4f` 的具体改动与验证
 
-### 1.3 当前审计状态
+`manifold_compact` 增加 `before` 计数：本帧没有流形被丢弃 ⇒ 没有任何槽位前移 ⇒
+`manifold_hash` 里的下标全部有效 ⇒ 跳过 `manifold_rebuild_hash`（N=4000 单帧约 12 万 cycles），
+只清 `manifold_seen`。**逐位一致**（20 层塔几何与改动前完全相同：
+`|x|=0.0027 |z|=0.0010 |dy|=0.0430`）。
+
+A/B：N=1000 −2.5%，N=2000 −3.9%，N=4000 +4.0% —— 在本密集场景里属于噪声区间
+（N=4000 每帧仍有过期流形，短路很少触发）。保留理由：纯「跳过冗余工作」，
+不新增内存、不改变运算顺序，稀疏/已静止场景（drop == 0）会真正生效。
+
+### 1.4 当前审计状态
 
 ```
-六套测试 -O2：      test_analytical_upgrade 57 项全绿；其余五套 0 失败
-内存账本：          alloc 658 == free 658，净字节 0，未知释放 0
-UBSan trap 全套：   六套全部 exit=0（objdump 3696 条 ud2，检查确实编进去了）
-全量 CMake 构建：   无错误无警告（-Wall -Wextra），SDK + base + 5 个插件全过
-引擎内 printf：     0（无残留诊断输出）
+六套测试 -O2：      test_analytical_upgrade 66 项全绿；其余五套 0 失败
+内存账本（--wrap）：alloc == free，净字节 0，未知释放 0
+UBSan trap 全套：   上一轮（65426eb 时）六套 exit=0；**7e0856f/5708b4f 后未重跑，开工先补**
+全量 CMake 构建：   零错误零告警（-Wall -Wextra），SDK + base + 5 插件全过
+引擎内 printf：     0
+20 层塔：           1000 步 / 14 迭代 / 20-20 入睡
 ```
-
-测试文件：`tests/` 下 `test_analytical_upgrade.c`（42 项四维度）、`pcore_shape_probe.c`、`pcore_gjk_sat_fuzz.c`（SAT 对拍 4000 例）、`pcore_scene_smoke.c`、`pcore_gravity.c`、`pcore_integrator.c`、`pcore_bench.c`（压测）。
 
 ---
 
-## 2. 阶段七下半程：已闭环（20 层塔入睡根因已定位并修掉）
+## 2. 性能账本（`--frames 200`，3~4 轮交叉中位数，ms/帧）
 
-### 2.1 真实根因：不是冲击遍数，是逐体入睡的唤醒回环
+| N | `12b0a22` 基准 | `65426eb` (4.2) | `8420bd9` (A+B) | 累计 |
+|---|---|---|---|---|
+| 1000 | 7.02 | 4.54 | **4.74**（223 FPS） | **−32.5%** |
+| 1500 | 13.70 | 8.90 | **9.07**（110 FPS） | −33.8% |
+| 2000 | 21.12 | 14.17 | **14.76**（67 FPS） | −30.1% |
+| 3000 | 44.38 | 27.89 | **27.42**（37 FPS） | −38.2% |
+| 4000 | 64.06 | 42.44 | **41.54**（23 FPS） | **−35.2%** |
 
-`47008d0` 的睡眠段有两处写 `sleep_timer`，其中一处是「邻居清醒则把睡着的那个唤醒并清零」。
-逐个刚体各自入睡时，**成员跨 0.5 s 阈值的帧次天然错开**（实测结束时 20 个计时器散布在
-0.20~0.475 s），先睡下的那个下一帧必然被还醒着的邻居唤醒、计时器清零 —— 整座塔永远凑不齐
-同步入睡的一帧。只读探针（`build/probe20.c`，不改引擎、不插 printf，靠「计时器变化形态 +
-外部重算 has_support/lin/ang」归因）在 500~1000 步窗口的实测：
-
-```
-失支撑清零      0 次
-线速度超标清零 13 次      角速度超标 2 次   两者都超 1 次   （低速抖动擦线，非主因）
-邻居唤醒      158 次   ← 与"入睡成功 158 次"一一配对：睡下就被叫醒
-入睡           0/20    结束时 max_lin_v = 0.0106、max_ang_v = 0.0026，全都远低于阈值
-```
-
-上一版文档把 300~600 步窗口里「邻居唤醒 0 次」当成排除了唤醒规则，其实那个窗口里根本还没有
-任何刚体达到过入睡条件 —— **0 次是因为没人睡着过，不是因为规则没问题**。
-
-### 2.2 修法：整岛同睡同醒
-
-并查集建岛后，睡眠判定从「逐体达标即睡」改成「**岛内全体动态成员都达标才一起睡**」，
-唤醒则统一由 `island_wake_pass()` 在求解器之前处理（岛内有一个清醒成员就整体唤醒）。
-计时器仍然逐体累加（保留惯性/受力局部唤醒的粒度），但入睡是岛级决策。
-
-同一个探针在修完后：
-
-```
-入睡 20/20    几何 |x|=0.0047 |z|=0.0012 |dy|=0.0447（20 层接触死区累计）
-邻居唤醒 0 次  线速度超标清零 全程 10 次（全部发生在落塔初期）
-```
-
-`dy = 4.5 cm` 是 20 层各 2 mm 接触死区的累计，不是倾斜。
-
-### 2.3 冲击遍数的实测曲线（同一份代码只改 `PCORE_SHOCK_PASSES_MAX`）
-
-20 层塔（14 次迭代、1000 步）：
-
-| 遍数上限 | 入睡 | 顶层几何 |
-|---|---|---|
-| 2 | 20/20 | \|x\|=0.0117 \|z\|=0.0547（5.5 cm 侧倾） |
-| 3 | 20/20 | \|x\|=0.0119 \|z\|=0.0165 |
-| 4 | 20/20 | \|x\|=0.0255 \|z\|=0.0142 |
-| 8 | 20/20 | \|x\|=0.0047 \|z\|=0.0012 |
-
-也就是说**岛级同步入睡之后，2 遍也能睡着**，「必须 8 遍」是旧模型下逐体唤醒回环造成的假象；
-8 遍真正的价值是让 20 层塔只侧倾 1.2 mm 而不是 5.5 cm。所以仍按规划取 `min(8, max_layer/2)`。
-
-### 2.4 吞吐量：拿到了 11%，但没拿到 5.6 ms 的原因
-
-`N=1000` 时各遍数上限的实测（同源码，`--n 1000 --frames 100`，6 轮取最小值）：
-
-| 配置 | ms/frame | FPS |
-|---|---|---|
-| 全部 2 遍（= `e168c6d`） | **5.50** | 182 |
-| 全部 4 遍 | 5.86 | 171 |
-| 按岛自适应（上限 8） | 6.13 | 163 |
-| 全部 8 遍（= `47008d0`） | 6.89 | 145 |
-
-**为什么没到 5.65 ms**：上一版文档假设「压测场景里绝大多数岛只有几层深」，实测不成立。
-该场景每层 10×10、层高 0.62 m，N=1000 就是 10 层高的堆（四周有墙、中间成丘），
-BFS 层号直方图（按流形数）为 `L0=92 L1=180 L2=134 L3=112 L4=82 L5=67 L6=61 L7=59
-L8=52 L9=32 L10=5 L11=3 L12=1`，`island_max_layer` 在 N=1000/1500/2000 分别是
-**13 / 19 / 20**。按 `min(8, max_layer/2)` 取到 6~8 遍是"名副其实"的，
-所以这个场景最多只能省掉 11%（14080 → 12032 次流形求解）。
-想拿回 5.5 ms 只有一条路：把 `PCORE_SHOCK_PASSES_MAX` 调到 2~4（一个宏），
-代价是 20 层塔侧倾 1.4~5.5 cm（仍然站着、仍然入睡）。
-
-### 2.5 `sep_cache` 的实测命中率
-
-交叉计数（`build/sdkcnt` 带计数器的副本，未提交）：
-
-| N | 查表 | 命中早退 | 命中率 |
-|---|---|---|---|
-| 1000 | 36058 | 4028 | 11.2% |
-| 1500 | 69341 | 12142 | 17.5% |
-| 4000 | 204064 | 39009 | 19.1% |
-
-只在「检测到碰撞」时记轴（因此配对刚分开的那一帧查不到轴），命中率就到这个量级；
-投影早退省下的 SAT/GJK 与查表开销基本打平，`narrowphase` 微秒数与 `47008d0` 持平（±2%）。
-它是**行为无损**的正确性优化，但不是这个场景的性能来源。
+分段干净 A/B（同场景、流形数逐规模一致才算数）：
+- 阶段三（冷热分离）：**−19%**（每流形 narrowphase 1.67→1.39 µs，vel_solver 6.19→5.03 µs）
+- 阶段四.1（逆惯量缓存）：**−33%**（vel_solver/流形 6.19→3.79 µs）
+- 阶段四.2（分母预计算）：总帧 −13.6%…−6.6%，vel_solver −21.7%…−12.1%
+- 阶段 A：**0%**（纯管线）；阶段 B：**≈0%**（见 §3.2）
 
 ---
 
-## 3. 剩余清单（边界明确）
+## 3. 已验证的负面经验（**禁止重复尝试**）
 
-### 3.1 阶段七下半程（已完成）
+### 3.1 宽相 SAP 紧凑区间数组 `sap_min_x/max_x` —— 实测零收益，已完整回滚
 
-| # | 任务 | 状态 |
+微剖析显示 SAP 内层试对占窄相 **65~71%**（N=4000：1,350,916 次试对/帧，仅 1.0% 通过
+x 区间），我把它归因为「99% 的试对各付一次 `PCoreBody`（344 B）random access 的 cache miss」。
+**实测 A/B：+0.3% / −0.2% / −0.4% / +1.7% / +0.0% = 零收益。**
+
+真实原因：4000 个 AABB 只占 **~256 KB，本来就常驻 L2**，根本没有 miss 可消；
+瓶颈是「取索引 → 取结构体 → 比较」这条**依赖加载链的延迟**，换成紧凑数组只是把
+2 条依赖加载变成 1 条，而乱序流水线本来就能重叠。
+→ **不要再往这个方向试**；要动 SAP 就得动算法（网格分桶 / 批量 prune），不是搬家。
+
+### 3.2 按岛残差早退（`8420bd9`）—— 机制正确但几乎不省
+
+| N | 早退命中占流形数 | **折算到全部流形求解次数** |
 |---|---|---|
-| 7.1 | 诊断并修通 20 层塔 14 次迭代入睡 | 完成，根因见 §2.1；`test_analytical_upgrade.c` 新增「20 层塔 1000 步竖直 + 20/20 入睡 + 岛参数分派」3 项 |
-| 7.2 | 并查集模拟岛 + 整岛同睡同醒 | 完成；小岛迭代实测取 6（5 会让 7 号复合体场景把哑铃弹到 5.67 m）；新增「小岛降迭代 / 受力整岛唤醒」2 项 |
-| 7.3 | `shock_passes` 按岛最大层数自适应 | 完成，`min(8, max_layer/2)`，浅岛 2 遍 |
-| 7.4 | `sep_cache` 分离轴缓存早退 | 完成，`PCORE_SEP_CACHE_BUCKETS = 1<<14` 开放寻址；`remove_body`/`world_init` 失效 |
-| 7.5 | 重跑七阶段压测对比 | 完成，见 §2.4 |
+| 1000 | 12.3% | 0.82% |
+| 1500 | 20.6% | 1.37% |
+| 2000 | 18.3% | 1.22% |
+| 3000 | 5.4% | 0.36% |
+| 4000 | 4.5% | 0.30% |
 
-### 3.2 阶段八终章（已完成）
+根因：**承重接触每轮都在做真实修正**（1 kg 支撑接触每步传 ≈0.082 kg·m/s，摊到 8 轮
+是每轮 ≈0.01，比合法阈值 3e-3 还大）。能安静的岛早在阶段七下半程就被「整岛睡眠 +
+小岛降迭代（`solve_iter = 6`）」处理掉了——剩下的清醒岛按定义都是活跃岛。
+阈值标定（五场景联合）：`1e-5/1e-4` 护栏全绿但几乎不触发；**`3e-3` 是合法上限**
+（链条 5.0%、塔 20/20）；`1e-2` 链条 5.1%（触 5.0% 红线）；`3e-2` 链条 8.6%。
+保留价值：稀疏/半睡场景的现成安全护栏。
 
-| # | 任务 | 状态 |
-|---|---|---|
-| 8.1 | 剥离 `pcore_debug_draw.h/.c` | 完成。`PCoreShapeAsset` 不再有 `convex_edges/convex_edge_count`；棱表由 `pcore_debug_draw_convex_edges(w, shape_id, ...)` 按 shape_id 惰性生成并缓存在 `w->debug_edges[]`，内存走世界分配器，`destroy_shape`/`clear_shapes` 回收；`get_body_render_parts` 里对 `const PCoreWorld*` 显式去 const 写缓存，**不再返回任何裸 malloc 指针** |
-| 8.2 | `pcore_platform.h` 零 OS 依赖 | 完成。新建 `pcore_platform.h/.c`：Windows QPC / POSIX `clock_gettime(CLOCK_MONOTONIC)` / C11 `timespec_get` 三级回退；`pcore_world.c` 里的 `<windows.h>` 与 `clock_gettime` 已删净（`grep` 只剩 platform 模块自己）。CMake 非 Windows 补 `-D_POSIX_C_SOURCE=199309L`（UBSan 目标也补了）|
-| 8.3 | `PCoreAllocatorSpec` 内存钩子 | 完成。`pcore_sdk_create_world_ex()` / `pcore_sdk_set_clock()` 已导出；`pcore_world_init` 保留 `allocator`/`clock_hook`/`clock_ctx`；`pcore_sdk_destroy_world` 先把 `w->allocator` 拷到栈上再依次放形状与调试缓存，最后用局部分配器还 `PCoreWorld` 自身（无 UAF）|
-| 8.4 | `PCoreIntegratorOps` 策略解耦 | 完成。两张静态策略表（`uniform` / `smooth`）+ `allow_sleep` 标记；引力子系统增删源时自动 `pcore_integrator_select()`，主循环/睡眠判定里三处 `gravity_source_count` 特判全部消失；`pcore_world_init` 重置为默认策略 |
-| 8.5 | 清理与收官 | 完成。删 `#ifdef PCORE_SPLIT_IMPULSE_ANGULAR` 全部实验分支与 `PCoreBody.pseudo_ang_vel` 死状态；删 CONVEX/COMPOUND 上的 `build_mesh_bvh` 空转调用（**网格工厂那次必须保留**，第一遍改错过了地方，被 `网格 BVH：射线检测显著加速` 用例逮到）；引擎内无 `isnan/isinf`（`-ffast-math` 下只用阈值比较） |
+### 3.3 `sep_cache` 命中率很低
 
-新增验收（`test_analytical_upgrade.c` 第 6 段，9 项）：
-自定义分配器计数成对且**含惰性调试棱表释放后净字节归零**、世界重置保留分配器/时钟、
-`world_init` 后仍能建形状；外部时钟注入后七段耗时**恰好**等于注入的 1000 µs × 7
-（确定性断言，不是"不为零"）。另在 `pcore_scene_smoke.c` 补了一条「复合体里的凸包部件带棱表」，
-防的就是复合体路径忘了传 `child_shape_id`。
+只在「检测到碰撞」时记轴，命中率 **11.2% / 17.5% / 19.1%**（N=1000/1500/4000，早期）
+→ 后期实测 **6.0%**（N=4000：7,409 查 / 441 命中）。宽相假阳性率 44.7%→67.2%→73.1%，
+而「刚分开」的假阳性对永远查不到轴。
+→ 想提命中率只有一招：**在 `detect_*` 返回 false 时也把分离轴带出来**（box-box 已知分离轴，
+GJK 失败时 `dir` 就是分离见证）。预估窄相 −8%，是**下一步已批准的方向（提交 1 之后）**。
 
-### 3.3 阶段八之后还能怎么走（未做，仅记录）
+### 3.4 其它已否掉的假设
 
-- 阶段八的分配器改造让 `PCoreWorld` 从 ~3.7 MB（`PCORE_MAX_BODIES = 4096` 时 ~15 MB）的
-  大块结构变成"可以自己管内存"的形态，但**池容量仍是编译期常量**；做运行时容量需要把
-  `manifold_pool` / `sap_indices` / 岛数组改成指针 + 分配器分配，工作量集中在 `pcore_world.c`。
-- `sep_cache` 只在"检测到碰撞"时记轴，命中率 11~19%（§2.5）。若在 `detect_*` 返回 false 时
-  也把分离轴带出来，命中率能再上一档；代价是给 5 个窄相函数加一个 out 参数。
+- **「20 层塔必须 8 遍冲击传播」是假象**：岛级同步入睡之后 2 遍也能睡着，
+  8 遍真正的价值是让塔顶侧倾 1.2 mm 而不是 5.5 cm。
+- **`5.6 ms @ N=1000` 目标不可达**：压测场景 N=1000 的 `island_max_layer` 实测是 **13**
+  （N=1500 是 19、N=2000 是 20），不是「绝大多数岛只有几层深」；
+  按 `min(8, layer/2)` 拿到 6~8 遍是名副其实的。想拿 5.5 ms 只能把
+  `PCORE_SHOCK_PASSES_MAX` 调到 2~4（塔侧倾 1.4~5.5 cm，仍站立仍入睡）。
+- **小岛迭代 5 次会炸**：7 号复合体场景（三个旋转哑铃互撞）把哑铃弹到 5.67 m，
+  6 次起与基线一致 → `PCORE_ISLAND_SMALL_ITERS = 6`。
+- **多线程并行（原步骤 C）暂缓**：`vel_solver` 约占帧时 50%，Amdahl 上限 −27%；
+  岛大小分布长尾（N=1000 的 319 个岛里 263 个是单刚体岛），且并行会破坏
+  「逐位可复现」这条已被守了 10 个提交的红线。
 
-## 4. 关键防呆红线
+### 3.5 微剖析方法（可复用）
 
-1. **流形法线方向**：`m->normal` 严格从 `body_a` 指向 `body_b`；平面流形 `body_b == -1`，法线朝平面内部（向下）。单向冲量/位置修正时加减号极易搞反，改完必须跑 3/5/8 层塔回归。
-2. **`-ffast-math`**：Release 构建开了 `-ffast-math`，**禁止依赖 `isnan()` / `isinf()`**，统一用阈值比较（`> PCORE_EPSILON`）。
-3. **公开头文件自包含**：`include/pcore_api.h` **不得** `#include` 任何 `sdk/pcore/` 下的内部头；新增导出必须带 `PCORE_API`；公开类型（`PCoreVec3` / `PCoreAllocatorSpec` / `PCoreClockFn`）与内部类型（`Vec3` / `PCoreAllocator`）**不可同名**，在 `pcore_sdk.c` 内部转换。
-4. **诊断代码不许留**：性能压测的微秒数据会被控制台 I/O 污染，任何临时 printf / 计数器在提交前必须删干净（`grep -c printf sdk/pcore/*.c` 应为 0）。
-5. **销毁顺序防 UAF**：`pcore_sdk_destroy_world` 必须先把 `w->allocator` 拷到栈上局部变量，释放完所有形状与调试缓存后再用**局部分配器**释放 `PCoreWorld` 自身。
-6. **`--wrap` 账本只认我们自己的目标文件**：验证泄漏必须把 SDK 源码直接编进可执行文件（`upgrade_test` target），链 DLL 拦不到。
-7. **UBSan 用 trap 模式**：本机 MinGW 无 `libubsan`，统一 `-fsanitize=undefined -fsanitize-undefined-trap-on-error`，退出码 0 即零 UB；`objdump | grep -c ud2` 可验证检查真的编进去了。
-8. **断言不许静默放宽**：若某条断言因算法改进而失效，必须在提交信息与汇报里点名（例：`pcore_scene_smoke` 复合体场景上界从 1.5 改 2.5，因为有个 T 型块现在合法地停在斜坡上）。
-9. **求解顺序依赖层号**：`solve_order` 必须按 `min(layer[a], layer[b])` 升序；改分层算法后要确认 25 层塔仍能站（`build/t_tower.c` 那种塔测）。
-10. **持久流形锚点**：平面流形的 `local_pt_b` 存的是**世界坐标**，刚体对存的是**体坐标**；复合体子形状的锚点必须相对父刚体，否则坐标错位。
-11. **`build_mesh_bvh` 只属于网格**：`pcore_shape.c` 里三个形状工厂长得像，改签名时极易把调用留在
-    CONVEX 上而把 MESH 的删掉 —— 后者会让 `网格 BVH：射线检测显著加速` 从 86x 掉到 1.7x。
-12. **分配器/时钟钩子不是世界内容**：`pcore_world_init` 只重置世界内容，平台字段必须保留；
-    顺序上永远先用栈上的局部分配器、后碰（或再也不碰）`w` 本身。
+`build/prof_sdk/` 里放一份 SDK 副本加埋点（**不进仓库**），计时器必须用
+`__rdtsc()`（QPC 单次 ~60 ns，会把 0.4 µs 的检测活埋），按块累加后除以
+「块内总 cycles」出占比。N=4000 实测结论（cycles/帧）：
+
+```
+SAP 配对枚举 65~71% | 几何检测 21% | 流形合并/刷新 4~10% | sep_cache 2.5% | 压实 1.2%
+检测细分：凸包 7,855,577/7,277 次（1,080 cycles/次，占检测 72%）
+          box-box 756,219/949 次（797/次，只占窄相 1.4% ← 优化它没意义）
+          胶囊 328/次、球 142/次、网格 3,153/次
+```
 
 ---
 
-## 5. 常用命令
+## 4. 未完成任务与下一轮执行顺序（**一次一个小提交，全部逐位一致除非注明**）
 
+### 提交 1：修 `pcore_convex.c` Cyrus-Beck 射线距离语义 Bug
+`convex_raycast` 的解析分支里 `*out_t` 除了已归一化的 `nd`，是**确定 bug**（返回的不是
+世界距离）。统一 `pcore_convex_raycast` / `pcore_mesh_raycast` 语义为「世界空间真实距离」。
+验收：新增断言（同一凸包用解析分支 vs 采样分支打同一根射线，距离差 < 1e-9），
+并跑 `pcore_shape_probe` 的射线分派用例。
+
+### 提交 2：§3 拆分 `pcore_world_step` + `PCoreWorld` 子结构体分组
+拆成 `step_integrate / step_broadphase / step_narrowphase / step_build_islands /
+step_solve_velocity / step_solve_position / step_update_sleep`，执行顺序 100% 等价。
+再把高度内聚状态分组为 `PCoreContactPool` / `PCoreIslandSolver` / `PCoreBroadphaseSAP`
+**值成员**内嵌（零额外访存、单次整块分配）。
+验收：66 项全绿 + 流形数逐规模一致（= 逐位一致）+ 整帧耗时不变（±3%）。
+
+### 提交 3：§1.3 内核纯化
+剥离 `PCoreWorld.debug_edges` 与内核对 `pcore_debug_draw` 的反向依赖；
+消除 `pcore_sdk.c` 里 `(PCoreWorld *)w` 去 const 强转；保持 `PCoreRenderPart` 向后兼容。
+建议做法：棱表改为**无状态纯外部辅助**（调用方给缓冲区），世界结构体不持有任何渲染数据。
+验收：`pcore_scene_smoke` 的 `render_parts_sanity`（含复合体凸包部件）全绿 +
+账本净字节 0（棱表不再由世界分配器持有）。
+
+### 提交 4：§2.2 复合体与凸包/EPA 边界
+`PCoreCompoundChild.local_rot`（默认单位四元数，`create_compound_shape` 签名不变，
+另给 `_ex`）；`make_child_world_body` / 射线 / 重叠查询正确合成
+`pcore_quat_mul(parent->rot, ch->local_rot)`；`inertia_compound` 先按 `local_rot`
+把子形状局部惯量张量转到父坐标系再叠加平行轴定理。
+顺带：复合体-平面 4 点剪枝（走 `pcore_pair_select_points`）、
+EPA 硬编码 `1e-6/1e-8` 改 `char_scale²` 自适应、`convex_ray_march` 步数按
+AABB 穿越距离自适应、EPA 退化法线（扁平凸包不能只用质心连线）。
+验收：新增「复合体旋转惯量」「毫米级微小凸包 EPA」「扁平凸包不弹飞」三项；
+注意**会改物理轨迹**，需声明并重标定 §5.4 的轨迹自检。
+
+### 提交 5：§3 去重收口 + §2.3 剩余关节 + §4 严格验证
+`pcore_mesh.c` 单三角形逻辑合并（省 ~200 行）、`eval_joint_frame` 抽公共前导、
+`AX_X/AX_Y/AX_Z/AX_DIM` 收口、`build_axis_tangents` 删除、魔法数字进 `pcore_config.h`
+（带物理单位注释）、删僵尸字段 `hinge/slider.acc_ang_j`、`pcore_single_quat_axes` 提升为
+`pcore_math.h` 内联、`pcore_pair_select_points` 下沉（让 `pcore_convex.c` 不再 include
+`pcore_pair.h`）、`s_proj` 参数化解 `pcore_single.c → pcore_shape.h` 依赖。
+§2.3 剩余：静态刚体锚点必须过旋转变换（力臂仍为 0）、单端滑块三轴全锁、
+`PCoreJoint.collide_connected`（默认 false）替换宽相硬编码跳过、限位加温和
+Baumgarte 偏置。
+验证：`-Wall -Wextra -Wpedantic -O3 -fno-math-errno` 零警告 + UBSan trap 全套 + `--wrap`。
+
+### 上游还欠的（不在本轮 5 个提交内，按需插入）
+- `sep_cache` 在「检测判否」时也记轴（§3.3，预估窄相 −8%，逐位一致）
+- 凸包邻接表爬山（本场景 6 顶点凸包只值 −1.5%，**建议不做**）
+- box-box `R_ab/AbsR` 重写（实测只值 −0.7% 窄相，**建议不做**）
+- `convex/mesh` AABB 紧致化（会改宽相顺序 = 破逐位一致，需单独 A/B 决策）
+
+---
+
+## 5. 验收规范（每次开工前 + 收尾后都必须跑）
+
+### 5.1 六套回归
 ```bash
-# 六套回归（-O2）
+export PATH="/d/Support Library/MinGW/MinGW/ucrt64/bin:$PATH"
 for t in test_analytical_upgrade pcore_shape_probe pcore_gjk_sat_fuzz \
          pcore_scene_smoke pcore_gravity pcore_integrator; do
-  gcc -O2 -std=c11 tests/$t.c sdk/pcore/*.c -Iinclude -Isdk/pcore -lm \
-      -o build/$t.exe && ./build/$t.exe
+  W=""; [ "$t" = "test_analytical_upgrade" ] && \
+    W="-Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free"
+  gcc -O2 -std=c11 -Wall -Wextra tests/$t.c sdk/pcore/*.c -Iinclude -Isdk/pcore -lm $W \
+      -o build/$t.exe && ./build/$t.exe | tail -2
 done
-# 验收套件要额外带账本
-gcc -O2 -std=c11 tests/test_analytical_upgrade.c sdk/pcore/*.c -Iinclude -Isdk/pcore -lm \
-    -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free \
-    -o build/upgrade_test && ./build/upgrade_test
-
-# UBSan 全套
-cmake --build build --target ubsan_check
-
-# 极限吞吐量压测（需要放大容量）
-gcc -O2 -std=c11 -DPCORE_MAX_BODIES=4096 tests/pcore_bench.c sdk/pcore/*.c \
-    -Iinclude -Isdk/pcore -lm -o build/bench && ./build/bench
 ```
 
-环境：MinGW-w64 GCC 15.2（`/d/Support Library/MinGW/MinGW/ucrt64/bin`），CMake 用 VS 自带那份。
-注意本机 **Git Bash 的 `sed` 会静默吞 `\r`**、**长 heredoc 会被截断**（大段代码先 `write` 成 .py 再跑）、**Python 在 Windows 默认 GBK 输出**（加 `PYTHONIOENCODING=utf-8`）。
+### 5.2 UBSan trap 全套
+```bash
+for t in test_analytical_upgrade pcore_shape_probe pcore_gjk_sat_fuzz \
+         pcore_scene_smoke pcore_gravity pcore_integrator; do
+  gcc -O1 -g -std=c11 -fsanitize=undefined -fsanitize-undefined-trap-on-error \
+      -Iinclude -Isdk/pcore tests/$t.c sdk/pcore/*.c -lm -o build/ubsan/$t.exe && ./build/ubsan/$t.exe
+  echo "$t exit=$?"
+done
+```
+
+### 5.3 基准（**必须同 `--frames`、≥4 轮交叉取中位数**）
+```bash
+gcc -O2 -std=c11 -DPCORE_MAX_BODIES=4096 tests/pcore_bench.c sdk/pcore/*.c \
+    -Iinclude -Isdk/pcore -lm -o build/bench.exe
+./build/bench.exe --n 1000 1500 2000 3000 4000 --frames 200
+# 对照树（干净 A/B，流形数必须逐规模一致才说明场景没变）
+rm -rf build/wt_base && mkdir -p build/wt_base && git archive <commit> | tar -x -C build/wt_base
+```
+
+### 5.4 【新增硬性规范】物理轨迹全量自检
+> 数字指标（耗时/流形数/入睡数）能证明"没崩"，**不能证明"物理是对的"**。
+> 每轮开工前与收尾后，必须实跑下列动态场景并**打印关键帧下所有刚体的完整状态**，
+> 逐帧用运动学与动力学规律审一遍：
+
+**必打印字段**：`pos(x,y,z)` / `|mom|` 与 `mom` 方向 / 角速度 `|ω|`（由
+`ang_mom` 经体轴系惯量逆映射得到）/ `manifold_count` / `sleeping`。
+
+**必跑场景（至少三组）**：
+1. **多层堆叠**：20 层塔（0.3+i·0.6，half 0.3），抽第 1/60/300/600/1000 帧。
+   应看到：y 单调趋近目标、`|x|,|z|` < 1 cm、`|mom|` 单调衰减、20/20 入睡。
+2. **球体堆叠倾倒**：一堆球从高处落下形成堆，抽每 30 帧。
+   应看到：碰撞后速度方向朝分离方向、无能量自发增长、静止后逐个入睡。
+3. **链条 + 关节联动**：8 节球铰链 + 布娃娃（见 `build/probe_joints.c` 写法）。
+   应看到：段长拉伸 < 8%、无横向甩摆（`|x|` < 0.05）、关节间距不随时间增长。
+
+**判据（发现任一即视为异常，必须查清再提交）**：
+- 静止段 `|mom|` 不再下降而是抖动/上升 → 能量注入
+- 某刚体 `y` 持续上升且无外力 → 弹飞（EPA 回退法线 / 冲量符号）
+- `manifold_count` 在接触应当稳定的帧里剧烈跳动 → 锚点失效或压实误删
+- 角速度与线速度量级不符（如 0.1 m/s 配 30 rad/s）→ 惯量/力臂错误
+- 本应入睡的堆叠迟迟不睡 → 检查 §3.2 的阈值门禁与 `has_support`
+
+### 5.5 收尾
+```bash
+cmake --build build            # 期望零 error / 零 warning
+grep -c printf sdk/pcore/*.c   # 期望全 0（无残留诊断输出）
+git status --short             # 期望干净；build/ 已被 .gitignore 排除
+```
+提交信息里必须写明：改了什么、**A/B 数据**、审计结果、以及**如果改动了物理轨迹就点名声明**。
+
+---
+
+## 6. 关键防呆红线（完整保留 + 本轮新增）
+
+1. **流形法线方向**：`m->normal` 严格从 `body_a` 指向 `body_b`；平面流形 `body_b == -1`，
+   法线朝平面内部。改完必须跑 3/5/8 层塔回归。
+2. **`-ffast-math` 禁用**：靠阈值比较（`> PCORE_EPSILON`），不用 `isnan/isinf`。
+3. **公开头文件自包含**：`include/pcore_api.h` 不得 include 任何 `sdk/pcore/` 内部头；
+   公开类型（`PCoreVec3`/`PCoreAllocatorSpec`/`PCoreClockFn`）与内部类型
+   （`Vec3`/`PCoreAllocator`/`PCoreClockHook`）不可同名。
+4. **诊断代码不许留**：临时 printf/计数器提交前删干净。
+5. **销毁顺序防 UAF**：`pcore_sdk_destroy_world` 先把 `w->allocator` 拷栈上，最后用它还世界。
+6. **`--wrap` 账本只认我们自己的目标文件**：必须把 SDK 源码直接编进可执行文件。
+7. **UBSan 用 trap 模式**（本机 MinGW 无 libubsan）。
+8. **断言不许静默放宽**：因算法改进而失效的断言，必须在提交信息与汇报里点名。
+9. **求解顺序依赖层号**：`solve_order` 按 `min(layer[a],layer[b])` 升序。
+10. **持久流形锚点**：平面流形 `local_pt_b` 存**世界坐标**，刚体对存**体坐标**；
+    复合体子形状锚点相对父刚体。
+11. **`build_mesh_bvh` 只属于网格**：三个形状工厂长得像，改签名时极易把调用留在 CONVEX
+    上而把 MESH 的删掉 → 网格 BVH 加速会从 86x 掉到 1.7x。
+12. **分配器/时钟钩子不是世界内容**：`pcore_world_init` 只重置世界内容，平台字段必须保留。
+13. **【新】物理数量纲先对齐再改代码**：任何"这个阈值太小/太大"的判断都要先算出
+    该量的物理尺度（如承重接触每轮 `m·g·dt / iterations`），否则会像 §3.1 那样
+    把延迟问题误判成带宽问题。
+14. **【新】"机制正确"≠"值得保留"**：§3.2 的早退、§3.1 的紧凑数组都是正确实现，
+    但前者收益 0.3%、后者 0%。收益必须按**真实分母**算（流形数 × 迭代+冲击遍数，
+    不是流形数），并且**净收益微弱就回滚**。
