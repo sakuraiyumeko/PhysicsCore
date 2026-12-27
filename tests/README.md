@@ -65,3 +65,38 @@ gcc -O2 -std=c11 -DPCORE_MAX_BODIES=4096 -Iinclude -Isdk/pcore tests/pcore_bench
 `PCORE_MAX_BODIES` 现在是可覆盖的；`pcore_bench` 用七阶段剖析（`pcore_sdk_set_step_profiling`）
 统计 gravity / integrate / broadphase / narrowphase / vel_solver / pos_solver / sleep 的微秒级耗时，
 并给出 60/30/15 FPS 的最大承载刚体数。
+
+## 物理轨迹自检（§5.4 零漂移标尺）
+
+耗时、流形数、入睡数只能证明"没崩"，证明不了"物理是对的"。纯重构（拆函数、挪结构体、
+去重）的验收标准是**逐位一致**，而逐位一致必须拿刚体状态本身比——所以有了这个探针。
+
+```bash
+gcc -O2 -std=c11 -Wall -Wextra tests/pcore_trajectory.c sdk/pcore/*.c \
+    -Iinclude -Isdk/pcore -lm -o build/traj.exe
+
+./build/traj.exe                                                      # 人眼视图
+./build/traj.exe --dump > /tmp/t.txt                                  # 全精度快照（%.17g）
+./build/traj.exe --check tests/baselines/trajectory_baseline.txt       # 零漂移比对
+```
+
+三个场景（覆盖 §5.4 要求的三组）：
+
+| 场景 | 配置 | 采样帧 | 审计要点 |
+|---|---|---|---|
+| `tower` | 20 层方块塔（0.3 + i·0.6，half 0.3），1000 步 / 14 迭代 | 1 / 60 / 300 / 600 / 1000 | y 单调趋近目标、\|x\|,\|z\| < 1 cm、20/20 入睡 |
+| `spheres` | 15 球金字塔从 5 m 落下，四壁兜住，900 步 | 每 30 帧 | 冲量朝分离方向、总机械能单调下降、15/15 入睡 |
+| `chain` | 8 节球铰链（顶部静态盒），600 步 / 14 迭代 | 每 50 帧 | 段长拉伸 < 8% 且不随时间增长、无横向甩摆 |
+
+人眼视图每帧打印 `pos / |mom| / mom 方向 / |ω| / manifold_count / sleeping`，
+外加该帧的 `KE / PE / E`（用来区分"能量注入"与"堆在塌"：KE 上升而 PE 同步下降是物理的）。
+
+`--check` 的输出是 `ZERO-DRIFT PASS（逐位一致）` 或首个不一致的行号 + 全量最大数值偏差。
+**判定是逐位相等**：任何一位变了都会报 FAIL，所以刻意改变物理的提交必须先改基线并在提交信息里点名。
+
+两个坑（都踩过）：
+
+- **采样要按 id 表，不能按 `bodies[0..n-1]`**。场景里的静态墙/静态锚点排在前面，
+  按槽位采样会把墙当成被审计的刚体，还会漏掉真正的球。
+- **球堆必须给四壁**。`medium_density = 0` 且没有滚动阻力时，球在平面上是纯滚动，
+  摩擦不耗能——物理上它们会永远滚下去，永远不得睡，"逐个入睡"这条根本验不了。
