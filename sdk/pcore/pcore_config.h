@@ -166,6 +166,11 @@
 #define PCORE_JOINT_POS_BETA 0.35        /* 平移/轴向纠偏比例 (无量纲) */
 #define PCORE_JOINT_SLIDER_ROT_BETA 0.25 /* 滑块双体旋转纠偏比例 (无量纲) */
 #define PCORE_JOINT_MIN_DT 1e-12         /* 关节求解的最小步长 s */
+/* 关节求解器里"有效质量倒数/惯量项太小 -> 该方向约束没意义"的统一判据。
+   单位：(kg^-1) 或 (kg·m²)^-1，看上下文；它们都只是除法保护，不是物理阈值。 */
+#define PCORE_JOINT_INV_MASS_EPS 1e-12
+/* 关节轴/参考轴退化判定（无量纲）：叉乘长度低于它就认为两轴共线 */
+#define PCORE_JOINT_AXIS_EPS 1e-9
 /* 关节限位的温和偏置（Baumgarte on velocity level）：
    越界深度超过死区后才给一个**单向**回推速度，避免"高速撞限位 -> 硬掰 -> 弹回 -> 再撞"
    的极限环。死区吃掉数值抖动，系数 < 1 保证不把限位当墙弹。 */

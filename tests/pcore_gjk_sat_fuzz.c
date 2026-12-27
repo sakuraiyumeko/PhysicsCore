@@ -1,6 +1,7 @@
 /* 用 OBB-OBB SAT 当参照，验 GJK/EPA 的“是否碰撞”和“穿透深度” */
 #include "pcore_types.h"
 #include "pcore_convex.h"
+#include "pcore_math.h"   /* quat_axes / ang_vel 已上提到数学层 */
 #include "pcore_single.h"
 #include <math.h>
 #include <stdio.h>

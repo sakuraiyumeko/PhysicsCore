@@ -1,5 +1,4 @@
 #include "pcore_pair.h"
-#include "pcore_single.h"
 #include "pcore_mesh.h"
 #include "pcore_convex.h"
 #include <math.h>
@@ -8,13 +7,6 @@
 
 /* 接触求解与 SAT 里用到的标定常数（原来是散落的字面量） */
 
-enum
-{
-    AX_X = 0,
-    AX_Y = 1,
-    AX_Z = 2,
-    AX_DIM = 3
-};
 
 static void make_child_world_body(const PCoreBody *parent, const PCoreCompoundChild *ch,
                                   const PCoreShapeAsset *ch_asset, PCoreBody *out_child)

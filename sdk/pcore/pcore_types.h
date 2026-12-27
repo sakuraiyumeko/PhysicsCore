@@ -214,7 +214,6 @@ typedef struct
             Vec3 local_ref_a;
             Vec3 local_ref_b;
             double acc_j[3];
-            double acc_ang_j[2];
             double acc_motor_j;
             double acc_limit_j;
         } hinge;
@@ -228,7 +227,6 @@ typedef struct
             Vec3 local_ref_b;
             double rest_offset;
             double acc_j[3];
-            double acc_ang_j[3];
             double acc_motor_j;
             double acc_limit_j;
         } slider;

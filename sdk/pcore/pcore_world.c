@@ -11,13 +11,6 @@
 #include "pcore_platform.h"
 #include "pcore_shape.h"
 
-enum
-{
-    AX_X = 0,
-    AX_Y = 1,
-    AX_Z = 2,
-    AX_DIM = 3
-};
 
 /* 时钟一律走平台层（pcore_platform.h）：默认 QPC / CLOCK_MONOTONIC / timespec_get，
    也可以由 pcore_sdk_set_clock 注入。这里只保留一个转发，方便世界内统一调用。 */
@@ -1724,7 +1717,11 @@ static void step_integrate(PCoreWorld *w, double dt, PCoreProfCtx *pc)
             Vec3 old_pos = b->pos;
             /* 有引力源时：自由飞行与匀强重力都已经由阶段 A 的四阶辛格式处理过，
                这里的 g 必须传 0，否则匀强重力会被算两遍 */
-            pcore_single_step(b, &w->materials[b->mat_id], dt, uniform_g, w->medium_density, advance_pos);
+            /* 迎风面积按形状策略在这里算（积分器只吃一个标量，不再反向依赖 pcore_shape） */
+            Vec3 step_axes[AX_DIM];
+            pcore_single_quat_axes(b->rot, step_axes);
+            double s_proj = pcore_shape_projected_area(b, step_axes);
+            pcore_single_step(b, &w->materials[b->mat_id], dt, uniform_g, w->medium_density, s_proj, advance_pos);
             if (b->ccd_motion_threshold > 0.0)
             {
                 apply_swept_ccd_clamp(w, i, old_pos);

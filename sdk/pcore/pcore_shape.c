@@ -7,7 +7,6 @@
 #include "pcore_convex.h"
 #include "pcore_math.h"
 #include "pcore_mesh.h"
-#include "pcore_single.h"
 #include "pcore_world.h"
 
 /* ============================================================================

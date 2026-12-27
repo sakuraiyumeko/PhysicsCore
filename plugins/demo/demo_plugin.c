@@ -85,10 +85,10 @@ static bool demo_load_materials(PCoreWorld *w, const char *mat_path, const char 
                    name, &dens, surf, &e, &mu, &cd1, &cd2, &rdrag) == 8)
         {
             int id = g_mat_meta_count++;
-            strncpy(g_mat_meta[id].name, name, DEMO_NAME_LEN - 1);
-            g_mat_meta[id].name[DEMO_NAME_LEN - 1] = '\0';
-            strncpy(g_mat_meta[id].surface_key, surf, DEMO_NAME_LEN - 1);
-            g_mat_meta[id].surface_key[DEMO_NAME_LEN - 1] = '\0';
+            /* 用 snprintf 而不是 strncpy：后者在 -Wstringop-truncation 下会报"可能不补 \0"，
+               而且这里本来就要求一定截断。 */
+            snprintf(g_mat_meta[id].name, DEMO_NAME_LEN, "%s", name);
+            snprintf(g_mat_meta[id].surface_key, DEMO_NAME_LEN, "%s", surf);
             g_mat_meta[id].density = dens;
             pcore_sdk_register_material(w, id, e, mu, cd1, cd2, rdrag);
         }
@@ -137,7 +137,9 @@ static void load_config(PCoreWorld *w)
     if (last_slash)
         *last_slash = '\0';
 
-    char mat_path[MAX_PATH], pair_path[MAX_PATH];
+    /* buf 开 2*MAX_PATH+32：exe_dir 本身就能长达 MAX_PATH，再拼子路径必然超出。
+       GCC 的 -Wformat-truncation 只按声明容量做静态推断，容量够就能证明不会截断。 */
+    char mat_path[2 * MAX_PATH + 32], pair_path[2 * MAX_PATH + 32];
     snprintf(mat_path, sizeof(mat_path), "%s\\assets\\materials.mat", exe_dir);
     snprintf(pair_path, sizeof(pair_path), "%s\\assets\\interactions.matpair", exe_dir);
     if (demo_load_materials(w, mat_path, pair_path))

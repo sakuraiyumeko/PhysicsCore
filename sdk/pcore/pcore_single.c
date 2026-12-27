@@ -1,42 +1,6 @@
 #include "pcore_single.h"
 #include <math.h>
 #include "pcore_math.h"
-#include "pcore_shape.h"
-enum
-{
-    AX_X = 0,
-    AX_Y = 1,
-    AX_Z = 2,
-    AX_DIM = 3
-};
-void pcore_single_quat_axes(Quat q, Vec3 axes[AX_DIM])
-{
-    double xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z;
-    double xy = q.x * q.y, xz = q.x * q.z, yz = q.y * q.z;
-    double wx = q.w * q.x, wy = q.w * q.y, wz = q.w * q.z;
-    axes[AX_X] = (Vec3){1.0 - 2.0 * (yy + zz), 2.0 * (xy + wz), 2.0 * (xz - wy)};
-    axes[AX_Y] = (Vec3){2.0 * (xy - wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz + wx)};
-    axes[AX_Z] = (Vec3){2.0 * (xz + wy), 2.0 * (yz - wx), 1.0 - 2.0 * (xx + yy)};
-}
-Vec3 pcore_single_ang_vel(const PCoreBody *b, const Vec3 axes[AX_DIM])
-{
-    if (b->mass <= 0.0)
-        return (Vec3){0, 0, 0};
-    double lx = v3_dot(b->ang_mom, axes[AX_X]) * b->inv_inertia_b.x;
-    double ly = v3_dot(b->ang_mom, axes[AX_Y]) * b->inv_inertia_b.y;
-    double lz = v3_dot(b->ang_mom, axes[AX_Z]) * b->inv_inertia_b.z;
-    return v3_add(v3_add(v3_scale(axes[AX_X], lx), v3_scale(axes[AX_Y], ly)), v3_scale(axes[AX_Z], lz));
-}
-double pcore_single_rot_inv_inertia(const PCoreBody *b, const Vec3 axes[AX_DIM], Vec3 r, Vec3 dir)
-{
-    if (b->mass <= 0.0)
-        return 0.0;
-    Vec3 rc = v3_cross(r, dir);
-    double cx = v3_dot(rc, axes[AX_X]);
-    double cy = v3_dot(rc, axes[AX_Y]);
-    double cz = v3_dot(rc, axes[AX_Z]);
-    return cx * cx * b->inv_inertia_b.x + cy * cy * b->inv_inertia_b.y + cz * cz * b->inv_inertia_b.z;
-}
 void pcore_single_apply_impulse(PCoreBody *b, Vec3 impulse, Vec3 r)
 {
     if (!b || b->mass <= 0.0)
@@ -73,7 +37,7 @@ static inline Vec3 ang_vel_from_L(const PCoreBody *b, const Vec3 axes[AX_DIM], V
 /* f(y) = y - 1 + e^(-y)。它就是 "dt - tau*(1-e)" 去掉 tau 因子后的部分。
    直接算 dt - k_impulse 会在 dt/tau 很小时把两个 dt 量级的数相减，只剩两三位有效数字；
    小 y 走泰勒展开（y²/2 - y³/6 + y⁴/24 - y⁵/120）就能保住全精度。 */
-void pcore_single_step(PCoreBody *b, const PCoreMaterial *mat, double dt, double g, double density,
+void pcore_single_step(PCoreBody *b, const PCoreMaterial *mat, double dt, double g, double density, double s_proj,
                        bool advance_position)
 {
     if (!b->active || b->mass <= 0.0 || b->sleeping)
@@ -84,8 +48,7 @@ void pcore_single_step(PCoreBody *b, const PCoreMaterial *mat, double dt, double
     // 1. 恒力向量：外部持续力 + 匀强重力
     Vec3 f_total = b->force;
     f_total.y -= b->mass * g;
-    // 2. 动态迎风面积与瞬时有效空气阻力 k_eff
-    double s_proj = pcore_shape_projected_area(b, axes);
+    // 2. 瞬时有效空气阻力 k_eff（迎风面积由调用方按形状策略算好传入）
     double p_mag = v3_len(b->mom);
     double k_eff = density * s_proj * (mat->drag_cd1 + mat->drag_cd2 * (p_mag / b->mass));
     /* 阻力小到可以忽略时走精确的匀加速极限，别让 1e-8 的夹底值

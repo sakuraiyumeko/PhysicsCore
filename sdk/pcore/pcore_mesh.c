@@ -1,5 +1,4 @@
 #include "pcore_mesh.h"
-#include "pcore_single.h"
 #include <math.h>
 #include <string.h>
 #include "pcore_math.h"
@@ -136,6 +135,33 @@ static bool ray_aabb_local(const Vec3 orig, const Vec3 dir, const PCoreAABB *box
         }
     }
     *out_t = t0;
+    return true;
+}
+
+/* 单三角形 ray 求交（局部空间，Möller–Trumbore）。
+   BVH 遍历与"没有 BVH 的全量扫描"共用这一份 —— 以前两段几乎逐行重复，
+   改一处忘一处就会让 BVH 与暴力路径给出不同结果（那条断言测过一次就掉 86x 加速）。 */
+static inline bool ray_triangle_local(const PCoreTriangle *tri, Vec3 o_loc, Vec3 d_loc, double *out_t,
+                                     bool *out_front_facing, double *out_denom)
+{
+    Vec3 e1 = v3_sub(tri->v1, tri->v0);
+    Vec3 e2 = v3_sub(tri->v2, tri->v0);
+    Vec3 h = v3_cross(d_loc, e2);
+    double a = v3_dot(e1, h);
+    if (fabs(a) <= PCORE_GEOM_EPS)
+        return false;
+    double f = 1.0 / a;
+    Vec3 sv = v3_sub(o_loc, tri->v0);
+    double u = f * v3_dot(sv, h);
+    if (u < 0.0 || u > 1.0)
+        return false;
+    Vec3 q = v3_cross(sv, e1);
+    double v = f * v3_dot(d_loc, q);
+    if (v < 0.0 || u + v > 1.0)
+        return false;
+    *out_t = f * v3_dot(e2, q);
+    *out_front_facing = (a < 0.0);
+    *out_denom = a;
     return true;
 }
 
@@ -465,26 +491,15 @@ bool pcore_mesh_raycast(const PCoreBody *mesh_body, Vec3 orig, Vec3 dir, double 
                 for (int i = 0; i < node->tri_count; ++i)
                 {
                     const PCoreTriangle *tri = &asset->triangles[node->right_or_first + i];
-                    Vec3 e1 = v3_sub(tri->v1, tri->v0);
-                    Vec3 e2 = v3_sub(tri->v2, tri->v0);
-                    Vec3 h = v3_cross(d_loc, e2);
-                    double a = v3_dot(e1, h);
-                    if (fabs(a) <= PCORE_GEOM_EPS)
+                    double t;
+                    bool front;
+                    double denom;
+                    if (!ray_triangle_local(tri, o_loc, d_loc, &t, &front, &denom))
                         continue;
-                    double f = 1.0 / a;
-                    Vec3 sv = v3_sub(o_loc, tri->v0);
-                    double u = f * v3_dot(sv, h);
-                    if (u < 0.0 || u > 1.0)
-                        continue;
-                    Vec3 q = v3_cross(sv, e1);
-                    double v = f * v3_dot(d_loc, q);
-                    if (v < 0.0 || u + v > 1.0)
-                        continue;
-                    double t = f * v3_dot(e2, q);
                     if (t >= 0.0 && t < best_t)
                     {
                         best_t = t;
-                        best_n_loc = (a < 0.0) ? tri->normal : v3_scale(tri->normal, -1.0);
+                        best_n_loc = front ? tri->normal : v3_scale(tri->normal, -1.0);
                         hit = true;
                     }
                 }
@@ -502,26 +517,15 @@ bool pcore_mesh_raycast(const PCoreBody *mesh_body, Vec3 orig, Vec3 dir, double 
         for (int i = 0; i < asset->triangle_count; ++i)
         {
             const PCoreTriangle *tri = &asset->triangles[i];
-            Vec3 e1 = v3_sub(tri->v1, tri->v0);
-            Vec3 e2 = v3_sub(tri->v2, tri->v0);
-            Vec3 h = v3_cross(d_loc, e2);
-            double a = v3_dot(e1, h);
-            if (fabs(a) <= PCORE_GEOM_EPS)
+            double t;
+            bool front;
+            double denom;
+            if (!ray_triangle_local(tri, o_loc, d_loc, &t, &front, &denom))
                 continue;
-            double f = 1.0 / a;
-            Vec3 sv = v3_sub(o_loc, tri->v0);
-            double u = f * v3_dot(sv, h);
-            if (u < 0.0 || u > 1.0)
-                continue;
-            Vec3 q = v3_cross(sv, e1);
-            double v = f * v3_dot(d_loc, q);
-            if (v < 0.0 || u + v > 1.0)
-                continue;
-            double t = f * v3_dot(e2, q);
             if (t >= 0.0 && t < best_t)
             {
                 best_t = t;
-                best_n_loc = (a < 0.0) ? tri->normal : v3_scale(tri->normal, -1.0);
+                best_n_loc = front ? tri->normal : v3_scale(tri->normal, -1.0);
                 hit = true;
             }
         }
@@ -533,6 +537,15 @@ bool pcore_mesh_raycast(const PCoreBody *mesh_body, Vec3 orig, Vec3 dir, double 
     }
     return hit;
 }
+/* 单三角形球重叠：AABB 粗筛 + 最近点距离。BVH 与暴力两条路径共用。 */
+static inline bool sphere_triangle_overlap(const PCoreTriangle *tri, const PCoreAABB *qbox, Vec3 c_loc, double r2)
+{
+    if (!tri_aabb_overlap(qbox, &tri->aabb))
+        return false;
+    Vec3 cp = closest_pt_on_triangle(c_loc, tri->v0, tri->v1, tri->v2);
+    return v3_len_sq(v3_sub(c_loc, cp)) <= r2;
+}
+
 bool pcore_mesh_overlap_sphere(const PCoreBody *mesh_body, Vec3 center, double radius)
 {
     const PCoreShapeAsset *asset = mesh_body->shape_asset;
@@ -561,10 +574,7 @@ bool pcore_mesh_overlap_sphere(const PCoreBody *mesh_body, Vec3 center, double r
                 for (int ti = 0; ti < node->tri_count; ++ti)
                 {
                     const PCoreTriangle *tri = &asset->triangles[node->right_or_first + ti];
-                    if (!tri_aabb_overlap(&qbox, &tri->aabb))
-                        continue;
-                    Vec3 cp = closest_pt_on_triangle(c_loc, tri->v0, tri->v1, tri->v2);
-                    if (v3_len_sq(v3_sub(c_loc, cp)) <= r2)
+                    if (sphere_triangle_overlap(tri, &qbox, c_loc, r2))
                         return true;
                 }
             }
@@ -579,11 +589,7 @@ bool pcore_mesh_overlap_sphere(const PCoreBody *mesh_body, Vec3 center, double r
 
     for (int i = 0; i < asset->triangle_count; ++i)
     {
-        const PCoreTriangle *tri = &asset->triangles[i];
-        if (!tri_aabb_overlap(&qbox, &tri->aabb))
-            continue;
-        Vec3 cp = closest_pt_on_triangle(c_loc, tri->v0, tri->v1, tri->v2);
-        if (v3_len_sq(v3_sub(c_loc, cp)) <= r2)
+        if (sphere_triangle_overlap(&asset->triangles[i], &qbox, c_loc, r2))
             return true;
     }
     return false;

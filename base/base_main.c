@@ -60,7 +60,13 @@ static void scan_and_load_plugins(BaseHost* host) {
     if (last_slash) *last_slash = '\0';
 
     char search_pattern[MAX_PATH];
-    snprintf(search_pattern, sizeof(search_pattern), "%s\\plugins\\*.dll", exe_dir);
+    /* 显式检查 snprintf 返回值：-Wformat-truncation 只在看不出"是否处理了截断"时报警。
+       路径超过 MAX_PATH 本来也不可能加载成功，直接当找不到插件。 */
+    int sp_n = snprintf(search_pattern, sizeof(search_pattern), "%s\\plugins\\*.dll", exe_dir);
+    if (sp_n < 0 || sp_n >= (int)sizeof(search_pattern)) {
+        host_log("BASE", "Executable path too long for plugin scan.");
+        return;
+    }
 
     WIN32_FIND_DATAA fd;
     HANDLE hFind = FindFirstFileA(search_pattern, &fd);
@@ -70,11 +76,19 @@ static void scan_and_load_plugins(BaseHost* host) {
     }
     do {
         if (g_plugin_count >= MAX_PLUGINS) break;
-        char path[MAX_PATH];
+        /* exe_dir(<=MAX_PATH) + 子目录 + 文件名(<=MAX_PATH)：容量按两倍开 */
+        char path[2 * MAX_PATH + 32];
         snprintf(path, sizeof(path), "%s\\plugins\\%s", exe_dir, fd.cFileName);
         HMODULE mod = LoadLibraryA(path);
         if (!mod) continue;
-        GetPluginDescFn fn = (GetPluginDescFn)(void*)GetProcAddress(mod, "get_plugin_descriptor");
+        /* FARPROC -> 函数指针在 ISO C 里不允许直接强转（-Wpedantic 会报）。
+           union 重解释是 Win32 下的通行做法，且不会触发那条诊断。 */
+        union {
+            FARPROC raw;
+            GetPluginDescFn fn;
+        } sym;
+        sym.raw = GetProcAddress(mod, "get_plugin_descriptor");
+        GetPluginDescFn fn = sym.fn;
         if (!fn) {
             FreeLibrary(mod);
             continue;

@@ -9,6 +9,16 @@
 
 #include "pcore_types.h"
 
+/* 体轴系下标：以前在 pcore_single.c / pcore_pair.c / pcore_joint.c 各写了一份
+   完全相同的 enum，现在只在数学层定义一次。 */
+enum
+{
+    AX_X = 0,
+    AX_Y = 1,
+    AX_Z = 2,
+    AX_DIM = 3
+};
+
 /* ---------- 向量 / 标量 ---------- */
 
 static inline Vec3 v3_add(Vec3 a, Vec3 b) { return (Vec3){a.x + b.x, a.y + b.y, a.z + b.z}; }
@@ -129,5 +139,49 @@ static inline Quat pcore_quat_mul(Quat a, Quat b)
     }
     return r;
 }
+
+/* 四元数 -> 体轴系三根基向量（世界系）。axes[k] = R·e_k。
+   原来是 pcore_single.c 里的外部符号，但它只是纯数学，所有模块都要用；
+   上提到这里之后 convex / mesh / pair / joint / shape 都不必再依赖 pcore_single.h。 */
+static inline void pcore_single_quat_axes(Quat q, Vec3 axes[AX_DIM])
+{
+    double xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z;
+    double xy = q.x * q.y, xz = q.x * q.z, yz = q.y * q.z;
+    double wx = q.w * q.x, wy = q.w * q.y, wz = q.w * q.z;
+    axes[AX_X] = (Vec3){1.0 - 2.0 * (yy + zz), 2.0 * (xy + wz), 2.0 * (xz - wy)};
+    axes[AX_Y] = (Vec3){2.0 * (xy - wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz + wx)};
+    axes[AX_Z] = (Vec3){2.0 * (xz + wy), 2.0 * (yz - wx), 1.0 - 2.0 * (xx + yy)};
+}
+
+/* 由世界系角动量（体轴系惯量逆映射）还原世界系角速度。
+   和 quat_axes 一样属于纯数学：joint / pair 都要用，不该让它们去依赖 pcore_single.h。 */
+static inline Vec3 pcore_single_ang_vel(const PCoreBody *b, const Vec3 axes[AX_DIM])
+{
+    if (b->mass <= 0.0)
+        return (Vec3){0, 0, 0};
+    double lx = v3_dot(b->ang_mom, axes[AX_X]) * b->inv_inertia_b.x;
+    double ly = v3_dot(b->ang_mom, axes[AX_Y]) * b->inv_inertia_b.y;
+    double lz = v3_dot(b->ang_mom, axes[AX_Z]) * b->inv_inertia_b.z;
+    return v3_add(v3_add(v3_scale(axes[AX_X], lx), v3_scale(axes[AX_Y], ly)), v3_scale(axes[AX_Z], lz));
+}
+
+/* 沿 dir 的角向有效质量倒数：rc = r × dir 在体轴系上的分量平方加权 inv_I 分量。 */
+static inline double pcore_single_rot_inv_inertia(const PCoreBody *b, const Vec3 axes[AX_DIM], Vec3 r, Vec3 dir)
+{
+    if (b->mass <= 0.0)
+        return 0.0;
+    Vec3 rc = v3_cross(r, dir);
+    double cx = v3_dot(rc, axes[AX_X]);
+    double cy = v3_dot(rc, axes[AX_Y]);
+    double cz = v3_dot(rc, axes[AX_Z]);
+    return cx * cx * b->inv_inertia_b.x + cy * cy * b->inv_inertia_b.y + cz * cz * b->inv_inertia_b.z;
+}
+
+/* ---------- 接触点剪枝（纯几何，与求解器无关） ----------
+   保留支撑面积最大的 PCORE_MAX_MANIFOLD_POINTS 个点。窄相检测、复合体-平面合并、
+   持久流形刷新三处共用同一套选择逻辑 —— 以前它住在 pcore_pair.h 里，
+   结果 pcore_convex.c 为了用这一个函数被迫 include 整个求解器头（反向依赖）。 */
+int pcore_pair_select_points(const PCoreContactPoint *pts, int count, int *out_keep);
+int pcore_pair_prune_points(PCoreContactPoint *pts, int count);
 
 #endif

@@ -23,11 +23,7 @@ bool pcore_pair_detect_bodies(const PCoreBody *a, int idx_a, const PCoreBody *b,
                               PCorePairProp prop, PCoreManifold *out_m);
 /* 跨帧热启动：acc_jn/jt 乘 PCORE_WARM_START_FACTOR 后施加，并同步写回累计值 */
 void pcore_pair_warm_start(PCoreBody *bodies, PCoreManifold *m);
-/* 4 点剪枝：保留支撑面积最大的 4 个点，返回保留数量（原地压缩）。窄相检测与
-   持久流形合并共用同一套选择逻辑，避免"检测截前 4 个点导致支撑面退化"。
-   select 版本只算下标，供需要同步搬移平行数组（冷/热分离后的锚点数组）的调用方使用。 */
-int pcore_pair_select_points(const PCoreContactPoint *pts, int count, int *out_keep);
-int pcore_pair_prune_points(PCoreContactPoint *pts, int count);
+/* 4 点剪枝已下沉到 pcore_math.h（纯几何，求解器与窄相共用） */
 /* iner 是 1:1 对应 bodies 的世界逆惯量缓存（见 PCoreSolverInertia）。
    动量空间求解只读它，不再每轮重算体轴系投影。 */
 /* cc 指向该流形自己的 4 个预计算块（PCoreContactCache[PCORE_MAX_MANIFOLD_POINTS]）。 */

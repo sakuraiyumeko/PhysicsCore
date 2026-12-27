@@ -1,25 +1,10 @@
 #include "pcore_joint.h"
 /* 关节纠偏比例等常量统一在 pcore_config.h 里，本文件不再重复定义 */
-#include "pcore_single.h"
 #include <math.h>
 #include <stddef.h>
 #include "pcore_math.h"
 
 
-enum
-{
-    AX_X = 0,
-    AX_Y = 1,
-    AX_Z = 2,
-    AX_DIM = 3
-};
-
-static void build_axis_tangents(Vec3 axis, Vec3 *t1, Vec3 *t2)
-{
-    Vec3 ref = (fabs(axis.x) < 0.7) ? (Vec3){1.0, 0.0, 0.0} : (Vec3){0.0, 1.0, 0.0};
-    *t1 = v3_norm(v3_cross(axis, ref));
-    *t2 = v3_cross(axis, *t1);
-}
 
 static double angular_inv_inertia_along_dir(const PCoreBody *b, const Vec3 axes[AX_DIM], Vec3 dir)
 {
@@ -92,7 +77,7 @@ static void apply_joint_impulse(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_d
 static double compute_1d_impulse_si(double vrel_ba, double inv_mass, double pos_err,
                                     double freq_hz, double damping, double dt, double *acc_j, bool tension_only)
 {
-    if (inv_mass <= 1e-12)
+    if (inv_mass <= PCORE_JOINT_INV_MASS_EPS)
         return 0.0;
 
     double d_j = 0.0;
@@ -108,7 +93,7 @@ static double compute_1d_impulse_si(double vrel_ba, double inv_mass, double pos_
         double c = (damping > 0.0) ? damping : 0.0;
         double h = dt;
         double denom_k = h * (c + h * k);
-        if (denom_k <= 1e-12)
+        if (denom_k <= PCORE_JOINT_INV_MASS_EPS)
             return 0.0;
 
         double gamma = 1.0 / denom_k;
@@ -138,7 +123,7 @@ static double compute_hinge_angle(const PCoreBody *b, const Vec3 ax_a[AX_DIM], c
     ref_b = v3_sub(ref_b, v3_scale(ha, v3_dot(ref_b, ha)));
     double la = v3_len(ref_a);
     double lb = v3_len(ref_b);
-    if (la <= 1e-9 || lb <= 1e-9)
+    if (la <= PCORE_JOINT_AXIS_EPS || lb <= PCORE_JOINT_AXIS_EPS)
         return 0.0;
     ref_a = v3_scale(ref_a, 1.0 / la);
     ref_b = v3_scale(ref_b, 1.0 / lb);
@@ -207,7 +192,7 @@ static double solve_hinge_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
 
     Vec3 ha = v3_norm(dir_local_to_world(ax_a, j->data.hinge.local_axis_a));
     Vec3 t1, t2;
-    build_axis_tangents(ha, &t1, &t2);
+    build_tangent_basis(ha, &t1, &t2);
     Vec3 tangents[2] = {t1, t2};
 
     // 1. 锁定垂直于铰链轴的 2 个旋转自由度
@@ -218,7 +203,7 @@ static double solve_hinge_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
         double rel_w = v3_dot(v3_sub(wb, wa), tangents[k]);
         double inv_i = (a_dyn ? angular_inv_inertia_along_dir(a, ax_a, tangents[k]) : 0.0) +
                        (b_dyn ? angular_inv_inertia_along_dir(b, ax_b, tangents[k]) : 0.0);
-        if (inv_i > 1e-12)
+        if (inv_i > PCORE_JOINT_INV_MASS_EPS)
         {
             double ang_j = -rel_w / inv_i;
             apply_angular_impulse(a, b, a_dyn, b_dyn, v3_scale(tangents[k], ang_j));
@@ -229,7 +214,7 @@ static double solve_hinge_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
 
     double axial_inv_i = (a_dyn ? angular_inv_inertia_along_dir(a, ax_a, ha) : 0.0) +
                          (b_dyn ? angular_inv_inertia_along_dir(b, ax_b, ha) : 0.0);
-    if (axial_inv_i <= 1e-12)
+    if (axial_inv_i <= PCORE_JOINT_INV_MASS_EPS)
         return max_d;
 
     // 2. 铰链旋转电机（Motor）
@@ -303,7 +288,7 @@ static double solve_slider_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn
         double rel_w = v3_dot(v3_sub(wb, wa), rot_basis[k]);
         double inv_i = (a_dyn ? angular_inv_inertia_along_dir(a, ax_a, rot_basis[k]) : 0.0) +
                        (b_dyn ? angular_inv_inertia_along_dir(b, ax_b, rot_basis[k]) : 0.0);
-        if (inv_i > 1e-12)
+        if (inv_i > PCORE_JOINT_INV_MASS_EPS)
         {
             double ang_j = -rel_w / inv_i;
             apply_angular_impulse(a, b, a_dyn, b_dyn, v3_scale(rot_basis[k], ang_j));
@@ -315,13 +300,13 @@ static double solve_slider_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn
     Vec3 rail = b ? v3_norm(dir_local_to_world(ax_b, j->data.slider.local_axis_b))
                   : v3_norm(j->data.slider.local_axis_b);
     Vec3 t1, t2;
-    build_axis_tangents(rail, &t1, &t2);
+    build_tangent_basis(rail, &t1, &t2);
     Vec3 perp[2] = {t1, t2};
     for (int k = 0; k < 2; ++k)
     {
         double vrel, inv_m;
         eval_joint_vel_and_inv_mass(a, b, ax_a, ax_b, r_a, r_b, perp[k], &vrel, &inv_m);
-        if (inv_m > 1e-12)
+        if (inv_m > PCORE_JOINT_INV_MASS_EPS)
         {
             double d_j = -vrel / inv_m;
             apply_joint_impulse(a, b, a_dyn, b_dyn, r_a, r_b, v3_scale(perp[k], d_j));
@@ -355,7 +340,7 @@ static double solve_slider_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn
     {
         double vrel, inv_m;
         eval_joint_vel_and_inv_mass(a, b, ax_a, ax_b, r_a, r_b, rail, &vrel, &inv_m);
-        if (inv_m > 1e-12)
+        if (inv_m > PCORE_JOINT_INV_MASS_EPS)
         {
             double d_imp = (j->motor_speed - vrel) / inv_m;
             double max_imp = j->max_motor_force * dt;
@@ -372,7 +357,7 @@ static double solve_slider_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn
     {
         double vrel, inv_m;
         eval_joint_vel_and_inv_mass(a, b, ax_a, ax_b, r_a, r_b, rail, &vrel, &inv_m);
-        if (inv_m > 1e-12)
+        if (inv_m > PCORE_JOINT_INV_MASS_EPS)
         {
             if (cur_offset <= j->lower_limit)
             {
@@ -413,51 +398,72 @@ static void quat_integrate_small_angle(Quat *q, Vec3 dtheta)
 {
     *q = pcore_quat_mul(pcore_quat_from_rotvec(dtheta), *q);
 }
-/* ---------- 关节跨帧热启动 ----------
-   把上一帧末的累计冲量乘 PCORE_WARM_START_FACTOR 后先施加到刚体上，同时把结构体里
-   存的值也缩放同样的倍数：
-   - soft 约束的 gamma 阻尼项是 (*acc_j) * gamma，钳位边界 clamp_d 也按 acc 计算，
-     施加值与存储值不一致会让第一个迭代轮就解出错误的增量；
-   - 方向必须在**世界系**上重算（锚点随刚体转动），所以这里跟 solve_velocity 用同一套
-     前导：算世界锚点、铰链轴、导轨轴，再按各关节类型的累加器方向施加。
-   hinge / slider 的 acc_ang_j 目前没有任何代码写入（旋转锁是硬约束、不累计），
-   这里明确跳过，不做无意义的缩放。 */
+/* 关节求解框架：刚体指针 + 动态性 + 体轴系 + 世界锚点 + 力臂。
+   三个求解阶段（warm_start / velocity / position）本来各抄一份，
+   现在只在 eval_joint_frame 里实现一次：
+   - 世界锚点**永远**过旋转变换（静态刚体也会被外部摆朝向，锚点必须跟着转）；
+   - 力臂 r_a / r_b 只在动态侧填——静态侧我们本来就不施加冲量。 */
+typedef struct
+{
+    PCoreBody *a;
+    PCoreBody *b; /* 单端关节（body_b == -1）时为 NULL */
+    /* 两种口径，别混：
+       a_dyn  = 质量>0（速度/位置层的分派口径，休眠体仍然参与求解）
+       a_awake = a_dyn && !sleeping（热启动口径：睡着的刚体不吃也没给过冲量） */
+    bool a_dyn, b_dyn;
+    bool a_awake, b_awake;
+    Vec3 ax_a[AX_DIM];
+    Vec3 ax_b[AX_DIM];
+    Vec3 arm_a; /* 体坐标锚点转到世界后的力臂（未按动态性过滤） */
+    Vec3 arm_b;
+    Vec3 world_a;
+    Vec3 world_b;
+} JointFrame;
+
+static void eval_joint_frame(PCoreBody *bodies, const PCoreJoint *j, JointFrame *f)
+{
+    f->a = &bodies[j->body_a];
+    f->b = (j->body_b >= 0) ? &bodies[j->body_b] : NULL;
+    f->a_dyn = (f->a->active && f->a->mass > 0.0);
+    f->b_dyn = (f->b && f->b->active && f->b->mass > 0.0);
+    f->a_awake = f->a_dyn && !f->a->sleeping;
+    f->b_awake = f->b_dyn && !f->b->sleeping;
+    f->arm_a = (Vec3){0, 0, 0};
+    f->arm_b = (Vec3){0, 0, 0};
+
+    pcore_single_quat_axes(f->a->rot, f->ax_a);
+    f->arm_a = dir_local_to_world(f->ax_a, j->local_anchor_a);
+    f->world_a = v3_add(f->a->pos, f->arm_a);
+
+    if (f->b)
+    {
+        pcore_single_quat_axes(f->b->rot, f->ax_b);
+        f->arm_b = dir_local_to_world(f->ax_b, j->local_anchor_b);
+        f->world_b = v3_add(f->b->pos, f->arm_b);
+    }
+    else
+    {
+        /* 单端关节：local_anchor_b 直接就是世界坐标 */
+        f->world_b = j->local_anchor_b;
+    }
+}
+
 void pcore_joint_warm_start(PCoreBody *bodies, PCoreJoint *j, double dt)
 {
     (void)dt;
     if (!j || !j->active)
         return;
-    PCoreBody *a = &bodies[j->body_a];
-    PCoreBody *b = (j->body_b >= 0) ? &bodies[j->body_b] : NULL;
-    bool a_dyn = (a && a->active && a->mass > 0.0 && !a->sleeping);
-    bool b_dyn = (b && b->active && b->mass > 0.0 && !b->sleeping);
-    if (!a_dyn && !b_dyn)
-        return;
-
-    Vec3 ax_a[AX_DIM], ax_b[AX_DIM];
-    Vec3 r_a = {0, 0, 0}, r_b = {0, 0, 0};
-    Vec3 world_a, world_b;
-    pcore_single_quat_axes(a->rot, ax_a);
-    {
-        /* 世界锚点**永远**过旋转：静态刚体也会被外部摆朝向，锚点必须跟着转。
-           力臂 r_a 只在动态侧填——静态侧我们本来就不施加冲量。 */
-        Vec3 arm_a = dir_local_to_world(ax_a, j->local_anchor_a);
-        world_a = v3_add(a->pos, arm_a);
-        if (a_dyn)
-            r_a = arm_a;
-    }
-    if (b)
-    {
-        pcore_single_quat_axes(b->rot, ax_b);
-        Vec3 arm_b = dir_local_to_world(ax_b, j->local_anchor_b);
-        world_b = v3_add(b->pos, arm_b);
-        if (b_dyn)
-            r_b = arm_b;
-    }
-    else
-    {
-        world_b = j->local_anchor_b;
-    }
+    JointFrame fr;
+    eval_joint_frame(bodies, j, &fr);
+    PCoreBody *a = fr.a;
+    PCoreBody *b = fr.b;
+    bool a_dyn = fr.a_awake; /* 热启动：睡着的一侧不吃旧冲量 */
+    bool b_dyn = fr.b_awake;
+    const Vec3 *ax_a = fr.ax_a;
+    const Vec3 *ax_b = fr.ax_b;
+    Vec3 r_a = a_dyn ? fr.arm_a : (Vec3){0, 0, 0};
+    Vec3 r_b = b_dyn ? fr.arm_b : (Vec3){0, 0, 0};
+    Vec3 world_a = fr.world_a, world_b = fr.world_b;
 
     const double f = PCORE_WARM_START_FACTOR;
     Vec3 imp = {0.0, 0.0, 0.0};
@@ -534,41 +540,25 @@ void pcore_joint_warm_start(PCoreBody *bodies, PCoreJoint *j, double dt)
 
 double pcore_joint_solve_velocity(PCoreBody *bodies, PCoreJoint *j, double dt)
 {
-    if (!j || !j->active || dt <= 1e-12)
+    if (!j || !j->active || dt <= PCORE_JOINT_MIN_DT)
         return 0.0;
-    PCoreBody *a = &bodies[j->body_a];
-    PCoreBody *b = (j->body_b >= 0) ? &bodies[j->body_b] : NULL;
-    bool a_dyn = (a && a->active && a->mass > 0.0);
-    bool b_dyn = (b && b->active && b->mass > 0.0);
+    JointFrame fr;
+    eval_joint_frame(bodies, j, &fr);
+    PCoreBody *a = fr.a;
+    PCoreBody *b = fr.b;
+    bool a_dyn = fr.a_dyn;
+    bool b_dyn = fr.b_dyn;
     if (!a_dyn && !b_dyn)
         return 0.0;
     /* 两侧都是"静态或已休眠"就整条关节跳过：休眠岛的唤醒由 island_wake_pass 在
        求解器之前统一处理，关节不能再把睡着的一侧拉起来。 */
-    if ((!a_dyn || a->sleeping) && (!b_dyn || b->sleeping))
+    if (!fr.a_awake && !fr.b_awake)
         return 0.0;
-    Vec3 ax_a[AX_DIM], ax_b[AX_DIM];
-    Vec3 r_a = {0, 0, 0}, r_b = {0, 0, 0};
-    Vec3 world_a, world_b;
-    pcore_single_quat_axes(a->rot, ax_a);
-    {
-        /* 静态侧同样过旋转（力臂保持 0）——见 warm_start 里的说明 */
-        Vec3 arm_a = dir_local_to_world(ax_a, j->local_anchor_a);
-        world_a = v3_add(a->pos, arm_a);
-        if (a_dyn)
-            r_a = arm_a;
-    }
-    if (b)
-    {
-        pcore_single_quat_axes(b->rot, ax_b);
-        Vec3 arm_b = dir_local_to_world(ax_b, j->local_anchor_b);
-        world_b = v3_add(b->pos, arm_b);
-        if (b_dyn)
-            r_b = arm_b;
-    }
-    else
-    {
-        world_b = j->local_anchor_b;
-    }
+    const Vec3 *ax_a = fr.ax_a;
+    const Vec3 *ax_b = fr.ax_b;
+    Vec3 r_a = a_dyn ? fr.arm_a : (Vec3){0, 0, 0};
+    Vec3 r_b = b_dyn ? fr.arm_b : (Vec3){0, 0, 0};
+    Vec3 world_a = fr.world_a, world_b = fr.world_b;
     Vec3 diff = v3_sub(world_b, world_a);
     switch (j->type)
     {
@@ -599,30 +589,22 @@ void pcore_joint_solve_position(PCoreBody *bodies, const PCoreJoint *j)
     }
     if (j->frequency_hz > 0.0 && j->type != PCORE_JOINT_SLIDER && !j->enable_limit)
         return;
-    PCoreBody *a = &bodies[j->body_a];
-    PCoreBody *b = (j->body_b >= 0) ? &bodies[j->body_b] : NULL;
-    bool a_dyn = (a && a->active && a->mass > 0.0);
-    bool b_dyn = (b && b->active && b->mass > 0.0);
+    JointFrame fr;
+    eval_joint_frame(bodies, j, &fr);
+    PCoreBody *a = fr.a;
+    PCoreBody *b = fr.b;
+    bool a_dyn = fr.a_dyn;
+    bool b_dyn = fr.b_dyn;
     if (!a_dyn && !b_dyn)
         return;
     /* 两侧都是"静态或已休眠"就整条关节跳过：休眠岛的唤醒由 island_wake_pass 在
        求解器之前统一处理，关节不能再把睡着的一侧拉起来。 */
-    if ((!a_dyn || a->sleeping) && (!b_dyn || b->sleeping))
+    if (!fr.a_awake && !fr.b_awake)
         return;
-    Vec3 ax_a[AX_DIM], ax_b[AX_DIM];
-    Vec3 world_a, world_b;
-    /* 位置层只用世界锚点算误差，不需要力矩臂；静态侧同样必须过旋转 */
-    pcore_single_quat_axes(a->rot, ax_a);
-    world_a = v3_add(a->pos, dir_local_to_world(ax_a, j->local_anchor_a));
-    if (b)
-    {
-        pcore_single_quat_axes(b->rot, ax_b);
-        world_b = v3_add(b->pos, dir_local_to_world(ax_b, j->local_anchor_b));
-    }
-    else
-    {
-        world_b = j->local_anchor_b;
-    }
+    const Vec3 *ax_a = fr.ax_a;
+    const Vec3 *ax_b = fr.ax_b;
+    /* 位置层只用世界锚点算误差，不需要力矩臂 */
+    Vec3 world_a = fr.world_a, world_b = fr.world_b;
     Vec3 diff = v3_sub(world_b, world_a);
     Vec3 corr = {0, 0, 0};
     if (j->frequency_hz <= 0.0)

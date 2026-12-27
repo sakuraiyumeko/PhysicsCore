@@ -1,9 +1,7 @@
 #include "pcore_convex.h"
-#include "pcore_single.h"
 #include <math.h>
 #include <string.h>
 #include "pcore_math.h"
-#include "pcore_pair.h"
 
 
 /* 参与碰撞的两个物体的特征尺度：各自包围盒半尺寸最大分量之和。
