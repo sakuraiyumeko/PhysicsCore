@@ -221,16 +221,19 @@ int main(int argc, char **argv)
                rows[i].st.t_pos_solver, rows[i].st.t_sleep);
     }
 
-    printf("\n==== 子阶段占比（以 N=1000 为例，%%）====\n");
+    /* 子阶段占比：逐个规模各打一段，不再硬编码 `rows[n_scales - 1]` 还挂着 N=1000 的标题。 */
+    const char *stage_names[7] = {"gravity", "integrate", "broadphase", "narrowphase", "vel_solver", "pos_solver", "sleep"};
+    for (int i = 0; i < n_scales; ++i)
     {
-        Row *r = &rows[n_scales - 1];
-        double tot = r->st.t_gravity + r->st.t_integrate + r->st.t_broadphase + r->st.t_narrowphase +
-                     r->st.t_vel_solver + r->st.t_pos_solver + r->st.t_sleep;
-        const char *names[7] = {"gravity", "integrate", "broadphase", "narrowphase", "vel_solver", "pos_solver", "sleep"};
+        Row *r = &rows[i];
         double vals[7] = {r->st.t_gravity,   r->st.t_integrate,  r->st.t_broadphase, r->st.t_narrowphase,
                           r->st.t_vel_solver, r->st.t_pos_solver, r->st.t_sleep};
-        for (int i = 0; i < 7; ++i)
-            printf("  %-12s %9.1f µs  %5.1f%%\n", names[i], vals[i], (tot > 0.0) ? (100.0 * vals[i] / tot) : 0.0);
+        double tot = 0.0;
+        for (int k = 0; k < 7; ++k)
+            tot += vals[k];
+        printf("\n==== 子阶段占比 N=%d（%d 条流形，%%）====\n", r->n, r->manifolds);
+        for (int k = 0; k < 7; ++k)
+            printf("  %-12s %9.1f µs  %5.1f%%\n", stage_names[k], vals[k], (tot > 0.0) ? (100.0 * vals[k] / tot) : 0.0);
         printf("  %-12s %9.1f µs\n", "合计(剖析)", tot);
         printf("  %-12s %9.1f µs（含检测/缓存等开销）\n", "整帧实测", r->avg_ms * 1000.0);
     }
