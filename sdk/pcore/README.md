@@ -106,10 +106,12 @@ step_update_sleep    支撑图 -> 睡眠门禁 -> 整岛入睡 -> 清外力
 | `pcore_query.*` | 射线 / 球重叠 / AABB 重叠的世界级分发 |
 | `pcore_sdk.*` | 公开 ABI：句柄构造销毁、分配器与时钟钩子、`PCoreVec3` ↔ `Vec3` 适配 |
 | `pcore_platform.*` | 可插拔分配器 + 单调时钟；不是世界内容，`world_init` 不重置 |
-| `pcore_debug_draw.*` | **外置**无状态线框棱表生成（`pcore_debug_build_convex_edges`），不碰世界、不分配 |
 
-`pcore_debug_draw` 是唯一"给渲染用"的模块，它**不在内核依赖链上**：
-内核里没有任何一处 include 它；想画线框的调用方自己带缓冲区调它。
+
+**视图数据完全不在这个目录里**。凸包线框棱表生成器
+（`pcore_debug_build_convex_edges`）已经迁到 `plugins/pcore/pcore_debug_draw.c`，
+作为渲染桥插件的内部辅助：没有 `PCORE_API`、不编进核心库、不 include 任何内核头。
+内核这边 `PCoreWorld` 不持有任何视图数据，`PCoreRenderPart.edges` 恒为 `NULL` / `0`。
 
 ---
 

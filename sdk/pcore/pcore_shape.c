@@ -1026,7 +1026,9 @@ int pcore_world_create_compound_shape_ex(PCoreWorld *w, const int *child_shape_i
         double n = sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
         s->children[i].local_rot = (n > PCORE_EPSILON) ? (Quat){q.w / n, q.x / n, q.y / n, q.z / n}
                                                        : (Quat){1.0, 0.0, 0.0, 0.0};
-        s->children[i].mass_weight += weights ? weights[i] : 1.0;
+        /* 直接赋值（原来是 +=，靠形状槽位刚被清零才没出事）。
+           权重必须为正：0 或负数会让 sum_w 退化，整组子形状的质量分配失去意义。 */
+        s->children[i].mass_weight = (weights && weights[i] > 0.0) ? weights[i] : 1.0;
         w->shapes[child_shape_ids[i]].ref_count++;
     }
     /* 局部 AABB：子形状 AABB 先按 local_rot 旋转再并起来。

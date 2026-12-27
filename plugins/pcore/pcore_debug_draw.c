@@ -1,9 +1,24 @@
 #include "pcore_debug_draw.h"
 
 #include <math.h>
+#include <stdbool.h>
 #include <string.h>
 
-#include "pcore_math.h"
+/* 本文件**不依赖任何 pcore 内核头**：只用标准 math.h 加一份本地的三点结构。
+   以前它 include pcore_math.h / pcore_types.h（借 Vec3 与几个常量），
+   迁进插件后那些符号就地定义，内核目录里不再有视图代码。 */
+typedef struct
+{
+    double x, y, z;
+} DdVec3;
+
+enum
+{
+    DD_TRI = 3,               /* 三角形三个顶点下标 */
+    DD_FACET_MAX = 128,       /* 面表容量（与内核 PCORE_CONVEX_FACET_MAX 同量级） */
+    DD_FACET_MAX_VERTS = 24,  /* 超过这个顶点数直接放弃（与内核一致） */
+    DD_EDGE_MAX = DD_FACET_MAX * DD_TRI
+};
 
 /* ============================================================================
    凸包的视图棱表（**纯函数**：顶点流进、索引对出，不碰世界、不分配）
@@ -19,12 +34,10 @@
 
 /* 三点定面 + 全点同侧；返回去重前的三角形面数量，面数据写进调用方给的数组。
    数组成对使用：n[f] 是法线，d[f] 是偏移，i[f][3] 是三个顶点下标。 */
-#define DD_FACET_MAX PCORE_CONVEX_FACET_MAX
-#define DD_EDGE_MAX (DD_FACET_MAX * PCORE_TRI_INDICES)
 
-static int dd_collect_facets(const Vec3 *verts, int n, Vec3 *fn, double *fd, int fi[][PCORE_TRI_INDICES])
+static int dd_collect_facets(const DdVec3 *verts, int n, DdVec3 *fn, double *fd, int fi[][DD_TRI])
 {
-    if (n < 4 || n > PCORE_CONVEX_FACET_MAX_VERTS)
+    if (n < 4 || n > DD_FACET_MAX_VERTS)
         return 0;
 
     double scale = 1.0;
@@ -49,9 +62,9 @@ static int dd_collect_facets(const Vec3 *verts, int n, Vec3 *fn, double *fd, int
         {
             for (int k = j + 1; k < n && facet_count < DD_FACET_MAX; ++k)
             {
-                Vec3 e1 = {verts[j].x - verts[i].x, verts[j].y - verts[i].y, verts[j].z - verts[i].z};
-                Vec3 e2 = {verts[k].x - verts[i].x, verts[k].y - verts[i].y, verts[k].z - verts[i].z};
-                Vec3 nr = {e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x};
+                DdVec3 e1 = {verts[j].x - verts[i].x, verts[j].y - verts[i].y, verts[j].z - verts[i].z};
+                DdVec3 e2 = {verts[k].x - verts[i].x, verts[k].y - verts[i].y, verts[k].z - verts[i].z};
+                DdVec3 nr = {e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x};
                 double nl = sqrt(nr.x * nr.x + nr.y * nr.y + nr.z * nr.z);
                 if (nl <= tol) /* 共线退化三元组 */
                     continue;
@@ -77,7 +90,7 @@ static int dd_collect_facets(const Vec3 *verts, int n, Vec3 *fn, double *fd, int
                 }
                 else if (mn >= -tol)
                 {
-                    fn[facet_count] = (Vec3){-nr.x, -nr.y, -nr.z};
+                    fn[facet_count] = (DdVec3){-nr.x, -nr.y, -nr.z};
                     fd[facet_count] = -d;
                 }
                 else
@@ -95,31 +108,31 @@ static int dd_collect_facets(const Vec3 *verts, int n, Vec3 *fn, double *fd, int
 }
 
 /* 生成棱表并写进调用方缓冲区：返回写入的棱数。 */
-static int dd_build_edges(const Vec3 *verts, int n, int *out_edges, int max_edges)
+static int dd_build_edges(const DdVec3 *verts, int n, int *out_edges, int max_edges)
 {
     if (!out_edges || max_edges <= 0)
         return 0;
 
-    Vec3 fn[DD_FACET_MAX];
+    DdVec3 fn[DD_FACET_MAX];
     double fd[DD_FACET_MAX];
-    int fi[DD_FACET_MAX][PCORE_TRI_INDICES];
+    int fi[DD_FACET_MAX][DD_TRI];
     int facet_count = dd_collect_facets(verts, n, fn, fd, fi);
     if (facet_count == 0)
         return 0;
 
     int ea[DD_EDGE_MAX];
     int eb[DD_EDGE_MAX];
-    Vec3 en1[DD_EDGE_MAX];
-    Vec3 en2[DD_EDGE_MAX];
+    DdVec3 en1[DD_EDGE_MAX];
+    DdVec3 en2[DD_EDGE_MAX];
     int eu[DD_EDGE_MAX];
     int edge_total = 0;
 
     for (int f = 0; f < facet_count; ++f)
     {
-        for (int e = 0; e < PCORE_TRI_INDICES; ++e)
+        for (int e = 0; e < DD_TRI; ++e)
         {
             int va = fi[f][e];
-            int vb = fi[f][(e + 1) % PCORE_TRI_INDICES];
+            int vb = fi[f][(e + 1) % DD_TRI];
             int found = -1;
             for (int q = 0; q < edge_total; ++q)
             {
@@ -165,11 +178,11 @@ static int dd_build_edges(const Vec3 *verts, int n, int *out_edges, int max_edge
 
 int pcore_debug_build_convex_edges(const double *points_xyz, int point_count, int *out_edge_indices, int max_edges)
 {
-    if (!points_xyz || point_count < 4 || point_count > PCORE_CONVEX_FACET_MAX_VERTS || !out_edge_indices ||
+    if (!points_xyz || point_count < 4 || point_count > DD_FACET_MAX_VERTS || !out_edge_indices ||
         max_edges <= 0)
         return 0;
-    /* PCoreRenderPart.points 是 3 * count 个 double 的紧凑布局；Vec3 就是三个 double，
-       所以可以直接原地当 Vec3 数组用，不需要拷贝。 */
-    const Vec3 *verts = (const Vec3 *)points_xyz;
+    /* PCoreRenderPart.points 是 3 * count 个 double 的紧凑布局；DdVec3 就是三个 double，
+       所以可以直接原地当 DdVec3 数组用，不需要拷贝。 */
+    const DdVec3 *verts = (const DdVec3 *)points_xyz;
     return dd_build_edges(verts, point_count, out_edge_indices, max_edges);
 }

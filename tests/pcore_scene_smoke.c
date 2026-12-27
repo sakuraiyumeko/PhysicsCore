@@ -1,6 +1,6 @@
 /* demo 两个新场景的无头版：只验物理，不验渲染 */
 #include "pcore_api.h"
-#include "pcore_debug_draw.h"
+#include "pcore_debug_draw.h" /* 现在是 plugins/pcore 里的插件内部辅助（编译时加 -Iplugins/pcore） */
 #include <math.h>
 #include <stdio.h>
 

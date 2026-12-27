@@ -159,6 +159,32 @@ step_build_islands / step_solve_velocity / step_solve_position / step_update_sle
 轨迹 1601 行 0 行不同；86 项全绿；UBSan 6/6；账本 687/687 净字节 0；
 bench 中位数 4.635 / 13.288 / 40.035 ms（N=1000/2000/4000，−2.8% / −1.5% / −0.3%）。
 
+### 收官纯化：视图尾巴移出内核 + 一处权重笔误 —— **架构重构**
+
+**`pcore_debug_draw` 迁出 `sdk/pcore/`**
+它原本挂在 `sdk/pcore` 下当"外置辅助"，但唯一的调用方就是渲染桥插件。
+收官把它变成**插件内部几何辅助**（`plugins/pcore/pcore_debug_draw.{c,h}`）：
+
+- 去掉 `PCORE_API` 导出标记，不再编进 pcore 核心库
+  （实证：`nm bin/sdk/lib/libpcore_sdk.dll.a | grep pcore_debug_build` → **0**；
+  `nm bin/plugins/pcore.dll` → **1**）。
+- 头文件不再 include 任何 pcore 头；`.c` 里的 `Vec3` / 面表容量就地定义成
+  `DdVec3` / `DD_*` 枚举，只用标准 `math.h` + `stdbool.h`。
+- 内核目录里"视图"只剩三处**注释**，没有任何代码依赖。
+- CMake：去掉为它专门加的 `sdk/pcore` include 路径；`plugins/*/` 的 glob 自动收编。
+- 测试：`pcore_scene_smoke` 的编译行多带 `-Iplugins/pcore plugins/pcore/pcore_debug_draw.c`
+  （它验的是"内核只给顶点流、棱表由渲染侧现算"这条契约，生成器自然要跟着插件走）。
+
+**`mass_weight` 笔误**
+`pcore_world_create_compound_shape_ex` 里原来是
+`mass_weight += weights ? weights[i] : 1.0;`——靠形状槽位刚被 memset 过才没出事。
+改成直接赋值并保留正数兜底：
+`mass_weight = (weights && weights[i] > 0.0) ? weights[i] : 1.0;`。
+权重 ≤ 0 会让 `sum_w` 退化，整组子形状的质量分配就失去意义。
+
+验收：全库 `-Wall -Wextra -Wpedantic` 两档（`-O2` / `-O3 -fno-math-errno`）零错误零告警；
+86 项全绿；UBSan 6/6；账本 687:687 净字节 0；轨迹 1601 行 ZERO-DRIFT PASS；CMake 全量零告警。
+
 ---
 
 ## 已证伪并回滚的实验
