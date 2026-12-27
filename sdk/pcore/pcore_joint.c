@@ -1,12 +1,9 @@
 #include "pcore_joint.h"
+/* 关节纠偏比例等常量统一在 pcore_config.h 里，本文件不再重复定义 */
 #include "pcore_single.h"
 #include <math.h>
 #include <stddef.h>
 #include "pcore_math.h"
-
-/* 关节位置纠偏：平移 / 铰链轴 / 滑块单体的纠偏比例，以及滑块双体的旋转纠偏比例 */
-#define PCORE_JOINT_POS_BETA 0.35
-#define PCORE_JOINT_SLIDER_ROT_BETA 0.25
 
 
 enum
@@ -380,6 +377,131 @@ static void quat_integrate_small_angle(Quat *q, Vec3 dtheta)
 {
     *q = pcore_quat_mul(pcore_quat_from_rotvec(dtheta), *q);
 }
+/* ---------- 关节跨帧热启动 ----------
+   把上一帧末的累计冲量乘 PCORE_WARM_START_FACTOR 后先施加到刚体上，同时把结构体里
+   存的值也缩放同样的倍数：
+   - soft 约束的 gamma 阻尼项是 (*acc_j) * gamma，钳位边界 clamp_d 也按 acc 计算，
+     施加值与存储值不一致会让第一个迭代轮就解出错误的增量；
+   - 方向必须在**世界系**上重算（锚点随刚体转动），所以这里跟 solve_velocity 用同一套
+     前导：算世界锚点、铰链轴、导轨轴，再按各关节类型的累加器方向施加。
+   hinge / slider 的 acc_ang_j 目前没有任何代码写入（旋转锁是硬约束、不累计），
+   这里明确跳过，不做无意义的缩放。 */
+void pcore_joint_warm_start(PCoreBody *bodies, PCoreJoint *j, double dt)
+{
+    (void)dt;
+    if (!j || !j->active)
+        return;
+    PCoreBody *a = &bodies[j->body_a];
+    PCoreBody *b = (j->body_b >= 0) ? &bodies[j->body_b] : NULL;
+    bool a_dyn = (a && a->active && a->mass > 0.0 && !a->sleeping);
+    bool b_dyn = (b && b->active && b->mass > 0.0 && !b->sleeping);
+    if (!a_dyn && !b_dyn)
+        return;
+
+    Vec3 ax_a[AX_DIM], ax_b[AX_DIM];
+    Vec3 r_a = {0, 0, 0}, r_b = {0, 0, 0};
+    Vec3 world_a, world_b;
+    pcore_single_quat_axes(a->rot, ax_a);
+    if (a_dyn)
+    {
+        r_a = dir_local_to_world(ax_a, j->local_anchor_a);
+        world_a = v3_add(a->pos, r_a);
+    }
+    else
+    {
+        world_a = v3_add(a->pos, j->local_anchor_a);
+    }
+    if (b)
+    {
+        pcore_single_quat_axes(b->rot, ax_b);
+        if (b_dyn)
+        {
+            r_b = dir_local_to_world(ax_b, j->local_anchor_b);
+            world_b = v3_add(b->pos, r_b);
+        }
+        else
+        {
+            world_b = v3_add(b->pos, j->local_anchor_b);
+        }
+    }
+    else
+    {
+        world_b = j->local_anchor_b;
+    }
+
+    const double f = PCORE_WARM_START_FACTOR;
+    Vec3 imp = {0.0, 0.0, 0.0};
+    Vec3 ang_imp = {0.0, 0.0, 0.0};
+
+    switch (j->type)
+    {
+    case PCORE_JOINT_DISTANCE:
+    {
+        Vec3 diff = v3_sub(world_b, world_a);
+        double len = v3_len(diff);
+        if (len > PCORE_MIN_DIST_EPS)
+        {
+            Vec3 dir = v3_scale(diff, 1.0 / len);
+            j->data.dist.acc_j *= f;
+            imp = v3_scale(dir, j->data.dist.acc_j);
+        }
+        else
+        {
+            j->data.dist.acc_j = 0.0;
+        }
+        break;
+    }
+    case PCORE_JOINT_BALL:
+    {
+        Vec3 basis[3] = {{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}};
+        for (int k = 0; k < 3; ++k)
+        {
+            j->data.ball.acc_j[k] *= f;
+            imp = v3_add(imp, v3_scale(basis[k], j->data.ball.acc_j[k]));
+        }
+        break;
+    }
+    case PCORE_JOINT_HINGE:
+    {
+        Vec3 basis[3] = {{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}};
+        for (int k = 0; k < 3; ++k)
+        {
+            j->data.hinge.acc_j[k] *= f;
+            imp = v3_add(imp, v3_scale(basis[k], j->data.hinge.acc_j[k]));
+        }
+        Vec3 ha = v3_norm(dir_local_to_world(ax_a, j->data.hinge.local_axis_a));
+        j->data.hinge.acc_motor_j *= f;
+        j->data.hinge.acc_limit_j *= f;
+        ang_imp = v3_scale(ha, j->data.hinge.acc_motor_j + j->data.hinge.acc_limit_j);
+        break;
+    }
+    case PCORE_JOINT_SLIDER:
+    {
+        Vec3 rail = b ? v3_norm(dir_local_to_world(ax_b, j->data.slider.local_axis_b))
+                      : v3_norm(j->data.slider.local_axis_b);
+        j->data.slider.acc_j[2] *= f;
+        j->data.slider.acc_motor_j *= f;
+        j->data.slider.acc_limit_j *= f;
+        imp = v3_scale(rail, j->data.slider.acc_j[2] + j->data.slider.acc_motor_j + j->data.slider.acc_limit_j);
+        break;
+    }
+    }
+
+    /* 线性部分必须带上力臂的角向项（cross(r, imp)），否则等于丢了一半角动量：
+       布娃娃这种多刚体组装会立刻被注入能量飞出去——这个坑实测踩过。
+       轴向的电机/限位冲量是纯力矩，单独加在 ang_imp 上。 */
+    if (a_dyn)
+    {
+        a->mom = v3_sub(a->mom, imp);
+        a->ang_mom = v3_sub(a->ang_mom, v3_add(v3_cross(r_a, imp), ang_imp));
+    }
+    if (b_dyn)
+    {
+        b->mom = v3_add(b->mom, imp);
+        b->ang_mom = v3_add(b->ang_mom, v3_add(v3_cross(r_b, imp), ang_imp));
+    }
+}
+
 void pcore_joint_solve_velocity(PCoreBody *bodies, PCoreJoint *j, double dt)
 {
     if (!j || !j->active || dt <= 1e-12)
@@ -389,6 +511,10 @@ void pcore_joint_solve_velocity(PCoreBody *bodies, PCoreJoint *j, double dt)
     bool a_dyn = (a && a->active && a->mass > 0.0);
     bool b_dyn = (b && b->active && b->mass > 0.0);
     if (!a_dyn && !b_dyn)
+        return;
+    /* 两侧都是"静态或已休眠"就整条关节跳过：休眠岛的唤醒由 island_wake_pass 在
+       求解器之前统一处理，关节不能再把睡着的一侧拉起来。 */
+    if ((!a_dyn || a->sleeping) && (!b_dyn || b->sleeping))
         return;
     Vec3 ax_a[AX_DIM], ax_b[AX_DIM];
     Vec3 r_a = {0, 0, 0}, r_b = {0, 0, 0};
@@ -441,6 +567,15 @@ void pcore_joint_solve_position(PCoreBody *bodies, const PCoreJoint *j)
 {
     if (!j || !j->active)
         return;
+    /* 同 solve_velocity：两侧都睡着（或静态）就别动它们 */
+    {
+        const PCoreBody *ja = &bodies[j->body_a];
+        const PCoreBody *jb = (j->body_b >= 0) ? &bodies[j->body_b] : NULL;
+        bool a_dyn = (ja->active && ja->mass > 0.0);
+        bool b_dyn = (jb && jb->active && jb->mass > 0.0);
+        if ((!a_dyn || ja->sleeping) && (!b_dyn || jb->sleeping))
+            return;
+    }
     if (j->frequency_hz > 0.0 && j->type != PCORE_JOINT_SLIDER && !j->enable_limit)
         return;
     PCoreBody *a = &bodies[j->body_a];
@@ -448,6 +583,10 @@ void pcore_joint_solve_position(PCoreBody *bodies, const PCoreJoint *j)
     bool a_dyn = (a && a->active && a->mass > 0.0);
     bool b_dyn = (b && b->active && b->mass > 0.0);
     if (!a_dyn && !b_dyn)
+        return;
+    /* 两侧都是"静态或已休眠"就整条关节跳过：休眠岛的唤醒由 island_wake_pass 在
+       求解器之前统一处理，关节不能再把睡着的一侧拉起来。 */
+    if ((!a_dyn || a->sleeping) && (!b_dyn || b->sleeping))
         return;
     Vec3 ax_a[AX_DIM], ax_b[AX_DIM];
     Vec3 r_a = {0, 0, 0}, r_b = {0, 0, 0};

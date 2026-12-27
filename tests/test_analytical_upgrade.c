@@ -696,6 +696,143 @@ static void regress_ccd(void)
     pcore_sdk_destroy_world(w);
 }
 
+/* ---- 关节链条：跨帧热启动（阶段二） ----
+   8 节球铰链从静态锚点垂下。无热启动时每段被拉长 16.6%（8 迭代）/ 9.8%（14 迭代），
+   有热启动后降到 5.0% / 4.0%。断言卡在 8%：既能守住热启动不回退，也留出参数漂移余地。 */
+static void regress_joint_chain(void)
+{
+    const int N = 8;
+    const double seg = 0.5, hy = 0.2;
+    PCoreWorld *w = mk_world(9.8, 0.0);
+    pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+    int top = pcore_sdk_add_box(w, v3(0, 10, 0), v3(0.2, hy, 0.2), 0.0, 0);
+    int ids[8];
+    for (int i = 0; i < N; ++i)
+        ids[i] = pcore_sdk_add_box(w, v3(0, 10 - (i + 1) * seg, 0), v3(0.2, hy, 0.2), 1.0, 0);
+    pcore_sdk_add_ball_joint(w, top, ids[0], v3(0, -hy, 0), v3(0, hy, 0));
+    for (int i = 0; i + 1 < N; ++i)
+        pcore_sdk_add_ball_joint(w, ids[i], ids[i + 1], v3(0, -hy, 0), v3(0, hy, 0));
+    for (int s = 0; s < 600; ++s)
+        pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
+
+    double max_seg = 0.0, max_x = 0.0;
+    for (int i = 0; i < N; ++i)
+    {
+        PCoreVec3 p;
+        PCoreQuat q;
+        pcore_sdk_get_transform(w, ids[i], &p, &q);
+        if (fabs(p.x) > max_x)
+            max_x = fabs(p.x);
+        if (i + 1 < N)
+        {
+            PCoreVec3 p2;
+            pcore_sdk_get_transform(w, ids[i + 1], &p2, &q);
+            double d = sqrt((p.x - p2.x) * (p.x - p2.x) + (p.y - p2.y) * (p.y - p2.y) + (p.z - p2.z) * (p.z - p2.z));
+            if (d > max_seg)
+                max_seg = d;
+        }
+    }
+    char buf[256];
+    snprintf(buf, sizeof(buf), "最大段长 %.4f（理想 0.4000，拉长 %.1f%%），最大 |x|=%.4f", max_seg,
+             100.0 * (max_seg - 2.0 * hy) / (2.0 * hy), max_x);
+    check("[回归] 8 节关节链条：热启动把拉伸压在 8% 内", max_seg < 2.0 * hy * 1.08 && max_x < 0.05, buf);
+    pcore_sdk_destroy_world(w);
+}
+
+/* ---- 布娃娃：多刚体组装 + 球铰，摔 600 步不能飞、不能扯开 ---- */
+static void regress_ragdoll(void)
+{
+    PCoreWorld *w = mk_world(9.8, 0.0);
+    pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+    pcore_sdk_add_plane(w, v3(0, 0, 0), v3(0, 1, 0), 0);
+    int torso = pcore_sdk_add_box(w, v3(0, 1.5, 0), v3(0.18, 0.28, 0.10), 8.0, 0);
+    int head = pcore_sdk_add_box(w, v3(0, 1.95, 0), v3(0.12, 0.12, 0.12), 2.0, 0);
+    pcore_sdk_add_ball_joint(w, torso, head, v3(0, 0.28, 0), v3(0, -0.12, 0));
+    int upper[4], lower[4];
+    const double ax[2] = {-0.24, 0.24};
+    for (int s = 0; s < 2; ++s)
+    {
+        upper[s] = pcore_sdk_add_box(w, v3(ax[s], 1.62, 0), v3(0.07, 0.20, 0.07), 1.5, 0);
+        lower[s] = pcore_sdk_add_box(w, v3(ax[s], 1.20, 0), v3(0.06, 0.18, 0.06), 1.2, 0);
+        pcore_sdk_add_ball_joint(w, torso, upper[s], v3(ax[s] * 0.5, 0.22, 0), v3(0, 0.20, 0));
+        pcore_sdk_add_ball_joint(w, upper[s], lower[s], v3(0, -0.20, 0), v3(0, 0.18, 0));
+    }
+    for (int s = 0; s < 2; ++s)
+    {
+        upper[2 + s] = pcore_sdk_add_box(w, v3(ax[s] * 0.35, 1.05, 0), v3(0.08, 0.22, 0.08), 2.5, 0);
+        lower[2 + s] = pcore_sdk_add_box(w, v3(ax[s] * 0.35, 0.60, 0), v3(0.07, 0.22, 0.07), 2.0, 0);
+        pcore_sdk_add_ball_joint(w, torso, upper[2 + s], v3(ax[s] * 0.35, -0.24, 0), v3(0, 0.22, 0));
+        pcore_sdk_add_ball_joint(w, upper[2 + s], lower[2 + s], v3(0, -0.22, 0), v3(0, 0.22, 0));
+    }
+    pcore_sdk_set_momentum(w, torso, v3(9.0, 0.0, 3.0));
+    pcore_sdk_set_rotation(w, torso, (PCoreQuat){0.9239, 0.0, 0.0, 0.3827});
+    for (int s = 0; s < 600; ++s)
+        pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
+
+    double lo = 1e9, hi = -1e9, max_gap = 0.0;
+    int nan = 0;
+    int nb = pcore_sdk_get_body_count(w);
+    for (int i = 0; i < nb; ++i)
+    {
+        PCoreVec3 p;
+        PCoreQuat q;
+        pcore_sdk_get_transform(w, i, &p, &q);
+        if (!(p.x == p.x) || !(p.y == p.y) || !(p.z == p.z))
+            nan++;
+        if (p.y < lo)
+            lo = p.y;
+        if (p.y > hi)
+            hi = p.y;
+    }
+    for (int s = 0; s < 4; ++s)
+    {
+        PCoreVec3 pa, pb;
+        PCoreQuat q;
+        pcore_sdk_get_transform(w, upper[s], &pa, &q);
+        pcore_sdk_get_transform(w, lower[s], &pb, &q);
+        double d = sqrt((pa.x - pb.x) * (pa.x - pb.x) + (pa.y - pb.y) * (pa.y - pb.y) + (pa.z - pb.z) * (pa.z - pb.z));
+        if (d > max_gap)
+            max_gap = d;
+    }
+    char buf[256];
+    snprintf(buf, sizeof(buf), "y∈[%.3f, %.3f]，最大肘/膝间距 %.4f，NaN=%d", lo, hi, max_gap, nan);
+    /* 落在地上（y 不超过 1）、关节不被扯开（肘/膝间距 < 0.55）、无 NaN */
+    check("[回归] 布娃娃：600 步后落地不飞、关节不被扯开", nan == 0 && lo > -0.2 && hi < 1.0 && max_gap < 0.55,
+          buf);
+    pcore_sdk_destroy_world(w);
+}
+
+/* ---- 零重力下的微弹：restitution_slop 必须有下限（阶段二） ---- */
+static void regress_zero_g_contact(void)
+{
+    /* e = 1.0（完全弹性）+ 零重力 + 一个远处的极弱引力源：
+       引力源只为把 allow_sleep 关掉（轨道运动禁止睡眠），否则"睡着了"会把这个
+       微弹问题盖住。关掉睡眠之后，残余法向速度就是纯接触求解的产物。 */
+    PCoreWorld *w = mk_world(0.0, 0.0);
+    pcore_sdk_register_material(w, 0, 1.0, 0.7, 0.0, 0.0, 0.02);
+    pcore_sdk_add_plane(w, v3(0, 0, 0), v3(0, 1, 0), 0);
+    int b = pcore_sdk_add_box(w, v3(0, 0.2995, 0), v3(0.3, 0.3, 0.3), 1.0, 0);
+    pcore_sdk_set_momentum(w, b, v3(0.0, -0.02, 0.0)); /* 2 cm/s 的接近速度 */
+    pcore_sdk_add_gravity_source(w, v3(0, 1e6, 0), 1e-3);
+    double max_v = 0.0;
+    for (int s = 0; s < 400; ++s)
+    {
+        pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
+        if (s > 100)
+        {
+            double vy = fabs(w->bodies[b].mom.y);
+            if (vy > max_v)
+                max_v = vy;
+        }
+    }
+    char buf[256];
+    snprintf(buf, sizeof(buf), "100 步后残余 |vy| 峰值 %.3e m/s（阈值 1e-3；无下限时是 5.8e-3）", max_v);
+    /* slop 下限（0.05 m/s）生效后，2 cm/s 的接近速度根本不算"碰撞"，
+       恢复系数不会触发，残余速度掉到 1e-4 量级。 */
+    check("[回归] 零重力接触不再无限微弹", max_v < 1e-3, buf);
+    pcore_sdk_destroy_world(w);
+}
+
 static void regress_shape_lifecycle(void)
 {
     PCoreWorld *w = mk_world(9.8, 0.0);
@@ -1380,6 +1517,9 @@ int main(void)
     regress_free_fall();
     regress_stack_and_sleep();
     regress_joints();
+    regress_joint_chain();
+    regress_ragdoll();
+    regress_zero_g_contact();
     regress_ccd();
     regress_shape_lifecycle();
     section_leak_check("[泄漏] 回归段落", base_blocks, base_bytes);

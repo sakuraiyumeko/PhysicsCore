@@ -57,7 +57,12 @@
 #define PCORE_SEP_CACHE_PROBE 8 /* 线性探测上限，满了就抢最老的槽位 */
 #define PCORE_WARM_START_FACTOR 0.85      /* 跨帧热启动冲量保留比例 (无量纲) */
 #define PCORE_WARM_MATCH_DIST 0.04        /* 热启动接触点匹配距离 m */
-#define PCORE_RESTITUTION_SLOP_G_MULT 2.0 /* 弹性阈值 = 该系数 * g * dt m/s */
+#define PCORE_RESTITUTION_SLOP_G_MULT 2.0 /* 弹性阈值 = 该系数 * |g| * dt m/s */
+#ifndef PCORE_RESTITUTION_SLOP_MIN
+/* 弹性阈值下限 m/s：gravity == 0（太空 / 纯中心引力场）时上面那项会归零，
+   微小接近速度会一直触发恢复系数，物体在接触面上无限微弹。 */
+#define PCORE_RESTITUTION_SLOP_MIN 0.05
+#endif
 #define PCORE_MANIFOLD_CAP_MULT 4         /* 流形容量 = 该倍数 * 刚体数 */
 #define PCORE_PERSIST_BREAK_DIST 0.04 /* 接触点失效距离：法向分离或切向滑移超过它 m */
 #define PCORE_PERSIST_MATCH_DIST 0.02 /* 新旧接触点合并的匹配半径 m */

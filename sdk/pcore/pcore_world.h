@@ -66,6 +66,9 @@ typedef struct PCoreWorld
     int isl_shock_limit[PCORE_MAX_BODIES]; /* 每个根的冲击传播遍数 */
     unsigned char isl_sleep_ok[PCORE_MAX_BODIES]; /* 每个根：成员是否都达到入睡条件 */
     int island_count;
+    /* 支撑图标记：每帧重置后由流形/关节填。放世界结构体里是为了省掉栈上
+       每帧一次 memset + 保证大刚体数下不爆线程栈。 */
+    bool has_support[PCORE_MAX_BODIES];
     /* 窄相分离轴缓存（独立开放寻址表，不占用 manifold_pool 的计数） */
     PCoreSepAxisEntry sep_cache[PCORE_SEP_CACHE_BUCKETS];
     int sep_stamp;

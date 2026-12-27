@@ -139,96 +139,6 @@ static int point_refresh(PCoreWorld *w, PCoreManifold *m, PCoreContactPoint *cp)
     return 1;
 }
 
-/* 4 点剪枝：保留最深点，其余按"拉开距离/面积"贪心挑三个，
-   保证支撑多边形尽可能大（高层堆叠抗倾覆靠这个）。
-   直接在候选数组上工作并返回保留数量，结果写回 pts[0..ret)。 */
-static int manifold_prune_points(PCoreContactPoint *pts, int count)
-{
-    if (count <= PCORE_MAX_MANIFOLD_POINTS)
-        return count;
-    int keep[PCORE_MAX_MANIFOLD_POINTS];
-    int keep_n = 0;
-
-    /* 1) 最深点 */
-    int deepest = 0;
-    for (int i = 1; i < count; ++i)
-        if (pts[i].penetration > pts[deepest].penetration)
-            deepest = i;
-    keep[keep_n++] = deepest;
-
-    /* 2) 距最深点最远 */
-    int far_idx = -1;
-    double far_d2 = -1.0;
-    for (int i = 0; i < count; ++i)
-    {
-        if (i == deepest)
-            continue;
-        double d2 = v3_len_sq(v3_sub(pts[i].world_pt, pts[deepest].world_pt));
-        if (d2 > far_d2)
-        {
-            far_d2 = d2;
-            far_idx = i;
-        }
-    }
-    if (far_idx >= 0)
-        keep[keep_n++] = far_idx;
-
-    /* 3) 离两点连线最远 */
-    if (keep_n == 2)
-    {
-        Vec3 e = v3_sub(pts[keep[1]].world_pt, pts[keep[0]].world_pt);
-        double best = -1.0;
-        int pick = -1;
-        for (int i = 0; i < count; ++i)
-        {
-            if (i == keep[0] || i == keep[1])
-                continue;
-            Vec3 r = v3_sub(pts[i].world_pt, pts[keep[0]].world_pt);
-            double a = v3_len_sq(v3_cross(e, r));
-            if (a > best)
-            {
-                best = a;
-                pick = i;
-            }
-        }
-        if (pick >= 0)
-            keep[keep_n++] = pick;
-    }
-
-    /* 4) 与已知三角形成四边形面积最大的那个 */
-    if (keep_n == 3)
-    {
-        Vec3 p0 = pts[keep[0]].world_pt;
-        Vec3 p1 = pts[keep[1]].world_pt;
-        Vec3 p2 = pts[keep[2]].world_pt;
-        double best = -1.0;
-        int pick = -1;
-        for (int i = 0; i < count; ++i)
-        {
-            if (i == keep[0] || i == keep[1] || i == keep[2])
-                continue;
-            Vec3 q = pts[i].world_pt;
-            double a1 = v3_len_sq(v3_cross(v3_sub(p1, p0), v3_sub(q, p0)));
-            double a2 = v3_len_sq(v3_cross(v3_sub(p2, p1), v3_sub(q, p1)));
-            double a = a1 + a2;
-            if (a > best)
-            {
-                best = a;
-                pick = i;
-            }
-        }
-        if (pick >= 0)
-            keep[keep_n++] = pick;
-    }
-
-    PCoreContactPoint out[PCORE_MAX_MANIFOLD_POINTS];
-    for (int i = 0; i < keep_n; ++i)
-        out[i] = pts[keep[i]];
-    for (int i = 0; i < keep_n; ++i)
-        pts[i] = out[i];
-    return keep_n;
-}
-
 /* 把一次窄相检测结果并进持久池：命中就刷新+合并，没命中就新建 */
 static void manifold_merge(PCoreWorld *w, const PCoreManifold *fresh)
 {
@@ -307,7 +217,7 @@ static void manifold_merge(PCoreWorld *w, const PCoreManifold *fresh)
         }
     }
 
-    cand_n = manifold_prune_points(cand, cand_n);
+    cand_n = pcore_pair_prune_points(cand, cand_n);
     m->point_count = cand_n;
     for (int i = 0; i < cand_n; ++i)
         m->points[i] = cand[i];
@@ -1196,11 +1106,31 @@ void pcore_world_set_joint_softness(PCoreWorld *w, int joint_id, double frequenc
     j->damping = damping;
     j->tension_only = tension_only;
 }
+/* 关节限位/电机的"启用状态翻转"清零：只有边界动了，旧累计冲量才失效。
+   平时不清零，累计冲量要跨帧带着走（热启动）。 */
+static void joint_zero_limit_acc(PCoreJoint *j)
+{
+    if (j->type == PCORE_JOINT_HINGE)
+        j->data.hinge.acc_limit_j = 0.0;
+    else if (j->type == PCORE_JOINT_SLIDER)
+        j->data.slider.acc_limit_j = 0.0;
+}
+
+static void joint_zero_motor_acc(PCoreJoint *j)
+{
+    if (j->type == PCORE_JOINT_HINGE)
+        j->data.hinge.acc_motor_j = 0.0;
+    else if (j->type == PCORE_JOINT_SLIDER)
+        j->data.slider.acc_motor_j = 0.0;
+}
+
 void pcore_world_set_joint_limit(PCoreWorld *w, int joint_id, bool enable, double lower_limit, double upper_limit)
 {
     if (!w || joint_id < 0 || joint_id >= w->joint_count || !w->joints[joint_id].active)
         return;
     PCoreJoint *j = &w->joints[joint_id];
+    if (enable != j->enable_limit)
+        joint_zero_limit_acc(j); /* 启用状态翻转：旧限位冲量对新边界没有意义 */
     j->enable_limit = enable;
     j->lower_limit = lower_limit;
     j->upper_limit = upper_limit;
@@ -1210,6 +1140,8 @@ void pcore_world_set_joint_motor(PCoreWorld *w, int joint_id, bool enable, doubl
     if (!w || joint_id < 0 || joint_id >= w->joint_count || !w->joints[joint_id].active)
         return;
     PCoreJoint *j = &w->joints[joint_id];
+    if (enable != j->enable_motor)
+        joint_zero_motor_acc(j);
     j->enable_motor = enable;
     j->motor_speed = motor_speed;
     j->max_motor_force = max_motor_force;
@@ -1309,31 +1241,6 @@ static bool are_bodies_joint_connected(const PCoreWorld *w, int idx_a, int idx_b
             return true;
     }
     return false;
-}
-static void reset_joint_accumulators(PCoreJoint *j)
-{
-    if (j->type == PCORE_JOINT_DISTANCE)
-    {
-        j->data.dist.acc_j = 0.0;
-    }
-    else if (j->type == PCORE_JOINT_BALL)
-    {
-        memset(j->data.ball.acc_j, 0, sizeof(j->data.ball.acc_j));
-    }
-    else if (j->type == PCORE_JOINT_HINGE)
-    {
-        memset(j->data.hinge.acc_j, 0, sizeof(j->data.hinge.acc_j));
-        memset(j->data.hinge.acc_ang_j, 0, sizeof(j->data.hinge.acc_ang_j));
-        j->data.hinge.acc_motor_j = 0.0;
-        j->data.hinge.acc_limit_j = 0.0;
-    }
-    else if (j->type == PCORE_JOINT_SLIDER)
-    {
-        memset(j->data.slider.acc_j, 0, sizeof(j->data.slider.acc_j));
-        memset(j->data.slider.acc_ang_j, 0, sizeof(j->data.slider.acc_ang_j));
-        j->data.slider.acc_motor_j = 0.0;
-        j->data.slider.acc_limit_j = 0.0;
-    }
 }
 static void apply_swept_ccd_clamp(PCoreWorld *w, int body_idx, Vec3 start_pos)
 {
@@ -1550,11 +1457,8 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
     /* 只保留这一帧被命中的流形；没命中的直接回收，哈希重建 */
     manifold_compact(w);
     PCORE_PROF_MARK(t_narrowphase);
-    for (int j = 0; j < w->joint_count; ++j)
-    {
-        if (w->joints[j].active)
-            reset_joint_accumulators(&w->joints[j]);
-    }
+    /* 关节累计器**不再**每帧清零：累计冲量要跨帧带着走，靠 pcore_joint_warm_start
+       衰减后重新施加。限位/电机的边界变化由 set_joint_limit / set_joint_motor 负责清零。 */
 
     /* 建层 -> 建岛 -> 整岛唤醒 -> 求解顺序（低层优先，只含清醒流形） */
     build_layers(w);
@@ -1562,11 +1466,20 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
     island_wake_pass(w);
     sort_manifolds_by_layer(w);
 
+    /* 热启动：接触与关节都在速度迭代之前把上帧冲量衰减后施加回去 */
     for (int si = 0; si < w->solve_count; ++si)
     {
         pcore_pair_warm_start(w->bodies, &w->manifolds[w->solve_order[si]]);
     }
-    double restitution_slop = PCORE_RESTITUTION_SLOP_G_MULT * w->gravity * dt;
+    for (int j = 0; j < w->joint_count; ++j)
+    {
+        if (w->joints[j].active)
+            pcore_joint_warm_start(w->bodies, &w->joints[j], dt);
+    }
+    /* 弹性阈值要有下限：gravity == 0（太空 / 纯中心引力场）时下面那项会归零，
+       微小的接触接近速度会一直触发恢复系数，物体在接触面上无限微弹。 */
+    double restitution_slop = fmax(PCORE_RESTITUTION_SLOP_MIN,
+                                   PCORE_RESTITUTION_SLOP_G_MULT * fabs(w->gravity) * dt);
 
     for (int iter = 0; iter < solver_iterations; ++iter)
     {
@@ -1645,7 +1558,8 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
     /* prev_manifolds 已经在步首指向本帧这块缓冲，不需要再整块 memcpy */
     PCORE_PROF_MARK(t_pos_solver);
 
-    bool has_support[PCORE_MAX_BODIES] = {false};
+    bool *has_support = w->has_support;
+    memset(has_support, 0, sizeof(w->has_support));
     for (int m = 0; m < w->manifold_count; ++m)
     {
         int ia = w->manifolds[m].body_a;

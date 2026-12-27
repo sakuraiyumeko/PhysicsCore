@@ -110,6 +110,112 @@ static void closest_pts_segments(Vec3 p1, Vec3 q1, Vec3 p2, Vec3 q2, Vec3 *c1, V
     *c2 = v3_add(p2, v3_scale(d2, t));
 }
 
+/* 4 点剪枝：保留最深点，其余按"拉开距离/面积"贪心挑三个，
+   保证支撑多边形尽可能大（高层堆叠抗倾覆靠这个）。
+   直接在候选数组上工作并返回保留数量，结果写回 pts[0..ret)。 */
+int pcore_pair_select_points(const PCoreContactPoint *pts, int count, int *out_keep)
+{
+    if (count <= 0)
+        return 0;
+    if (count <= PCORE_MAX_MANIFOLD_POINTS)
+    {
+        for (int i = 0; i < count; ++i)
+            out_keep[i] = i;
+        return count;
+    }
+    int *keep = out_keep;
+    int keep_n = 0;
+
+    /* 1) 最深点 */
+    int deepest = 0;
+    for (int i = 1; i < count; ++i)
+        if (pts[i].penetration > pts[deepest].penetration)
+            deepest = i;
+    keep[keep_n++] = deepest;
+
+    /* 2) 距最深点最远 */
+    int far_idx = -1;
+    double far_d2 = -1.0;
+    for (int i = 0; i < count; ++i)
+    {
+        if (i == deepest)
+            continue;
+        double d2 = v3_len_sq(v3_sub(pts[i].world_pt, pts[deepest].world_pt));
+        if (d2 > far_d2)
+        {
+            far_d2 = d2;
+            far_idx = i;
+        }
+    }
+    if (far_idx >= 0)
+        keep[keep_n++] = far_idx;
+
+    /* 3) 离两点连线最远 */
+    if (keep_n == 2)
+    {
+        Vec3 e = v3_sub(pts[keep[1]].world_pt, pts[keep[0]].world_pt);
+        double best = -1.0;
+        int pick = -1;
+        for (int i = 0; i < count; ++i)
+        {
+            if (i == keep[0] || i == keep[1])
+                continue;
+            Vec3 r = v3_sub(pts[i].world_pt, pts[keep[0]].world_pt);
+            double a = v3_len_sq(v3_cross(e, r));
+            if (a > best)
+            {
+                best = a;
+                pick = i;
+            }
+        }
+        if (pick >= 0)
+            keep[keep_n++] = pick;
+    }
+
+    /* 4) 与已知三角形成四边形面积最大的那个 */
+    if (keep_n == 3)
+    {
+        Vec3 p0 = pts[keep[0]].world_pt;
+        Vec3 p1 = pts[keep[1]].world_pt;
+        Vec3 p2 = pts[keep[2]].world_pt;
+        double best = -1.0;
+        int pick = -1;
+        for (int i = 0; i < count; ++i)
+        {
+            if (i == keep[0] || i == keep[1] || i == keep[2])
+                continue;
+            Vec3 q = pts[i].world_pt;
+            double a1 = v3_len_sq(v3_cross(v3_sub(p1, p0), v3_sub(q, p0)));
+            double a2 = v3_len_sq(v3_cross(v3_sub(p2, p1), v3_sub(q, p1)));
+            double a = a1 + a2;
+            if (a > best)
+            {
+                best = a;
+                pick = i;
+            }
+        }
+        if (pick >= 0)
+            keep[keep_n++] = pick;
+    }
+
+    return keep_n;
+}
+
+/* 原地压缩版：只要热数据时用（窄相检测函数）。 */
+int pcore_pair_prune_points(PCoreContactPoint *pts, int count)
+{
+    if (count <= PCORE_MAX_MANIFOLD_POINTS)
+        return count;
+    int keep[PCORE_MAX_MANIFOLD_POINTS];
+    int keep_n = pcore_pair_select_points(pts, count, keep);
+    PCoreContactPoint out[PCORE_MAX_MANIFOLD_POINTS];
+    for (int i = 0; i < keep_n; ++i)
+        out[i] = pts[keep[i]];
+    for (int i = 0; i < keep_n; ++i)
+        pts[i] = out[i];
+    return keep_n;
+}
+
 bool pcore_pair_detect_plane(const PCoreBody *b, int body_idx, const PCorePlane *pl, int plane_idx, PCorePairProp prop, PCoreManifold *out_m)
 {
     if (!b->active || b->mass <= 0.0)
@@ -469,6 +575,10 @@ static bool detect_box_box(const PCoreBody *a, int idx_a, const PCoreBody *b, in
         int face_ax = best_idx % 3;
         double ref_h = (face_ax == 0) ? ref->half_extents.x : ((face_ax == 1) ? ref->half_extents.y : ref->half_extents.z);
         Vec3 hi = inc->half_extents;
+        /* 面裁剪最多能产出 8 个候选点（入射盒 8 个角），先全收进临时缓冲区，
+           超过 4 个再按支撑面积剪枝——直接截前 4 个会让支撑面退化成一条边。 */
+        PCoreContactPoint cand[8];
+        int cand_n = 0;
         for (int sx = -1; sx <= 1; sx += 2)
         {
             for (int sy = -1; sy <= 1; sy += 2)
@@ -483,11 +593,18 @@ static bool detect_box_box(const PCoreBody *a, int idx_a, const PCoreBody *b, in
                         fabs(rel.y) <= ref->half_extents.y + PCORE_BOX_CLIP_EXTENT_SLOP &&
                         fabs(rel.z) <= ref->half_extents.z + PCORE_BOX_CLIP_EXTENT_SLOP)
                     {
-                        add_pt(m, v3_add(wp, v3_scale(n_ref_to_inc, depth * 0.5)), (depth > 0.0) ? depth : 0.001);
+                        PCoreContactPoint *cp = &cand[cand_n++];
+                        memset(cp, 0, sizeof(*cp));
+                        cp->world_pt = v3_add(wp, v3_scale(n_ref_to_inc, depth * 0.5));
+                        cp->penetration = (depth > 0.0) ? depth : 0.001;
                     }
                 }
             }
         }
+        int keep_n = pcore_pair_prune_points(cand, cand_n);
+        m->point_count = keep_n;
+        for (int i = 0; i < keep_n; ++i)
+            m->points[i] = cand[i];
     }
     if (m->point_count == 0)
     {
@@ -520,6 +637,9 @@ bool pcore_pair_detect_bodies(const PCoreBody *a, int idx_a, const PCoreBody *b,
         out_m->plane_idx = -1;
         out_m->prop = prop;
         Vec3 sum_n = {0.0, 0.0, 0.0};
+        PCoreContactPoint cand[64];
+        Vec3 cand_sub_n[64];
+        int cand_n = 0;
         for (int c = 0; c < a->shape_asset->child_count; ++c)
         {
             const PCoreCompoundChild *ch = &a->shape_asset->children[c];
@@ -530,17 +650,30 @@ bool pcore_pair_detect_bodies(const PCoreBody *a, int idx_a, const PCoreBody *b,
             PCoreManifold sub_m;
             if (pcore_pair_detect_bodies(&sub_a, idx_a, b, idx_b, prop, &sub_m))
             {
-                for (int p = 0; p < sub_m.point_count && out_m->point_count < PCORE_MAX_MANIFOLD_POINTS; ++p)
+                for (int p = 0; p < sub_m.point_count && cand_n < 64; ++p)
                 {
-                    out_m->points[out_m->point_count++] = sub_m.points[p];
-                    sum_n.x += sub_m.normal.x * sub_m.points[p].penetration;
-                    sum_n.y += sub_m.normal.y * sub_m.points[p].penetration;
-                    sum_n.z += sub_m.normal.z * sub_m.points[p].penetration;
+                    cand[cand_n] = sub_m.points[p];
+                    cand_sub_n[cand_n] = sub_m.normal;
+                    cand_n++;
                 }
             }
         }
-        if (out_m->point_count == 0)
+        /* 各子形状的点全收齐，再按支撑面积剪枝到 4 个 */
+        if (cand_n == 0)
             return false;
+        {
+            int keep[64];
+            int keep_n = pcore_pair_select_points(cand, cand_n, keep);
+            out_m->point_count = keep_n;
+            sum_n = (Vec3){0.0, 0.0, 0.0};
+            for (int i = 0; i < keep_n; ++i)
+            {
+                out_m->points[i] = cand[keep[i]];
+                sum_n.x += cand_sub_n[keep[i]].x * cand[keep[i]].penetration;
+                sum_n.y += cand_sub_n[keep[i]].y * cand[keep[i]].penetration;
+                sum_n.z += cand_sub_n[keep[i]].z * cand[keep[i]].penetration;
+            }
+        }
         double nl = v3_len(sum_n);
         out_m->normal = (nl > 1e-12) ? v3_scale(sum_n, 1.0 / nl) : (Vec3){0.0, 1.0, 0.0};
         build_tangent_basis(out_m->normal, &out_m->tangent1, &out_m->tangent2);
@@ -617,7 +750,7 @@ static void eval_dir_terms(const PCoreBody *a, const PCoreBody *b, const Vec3 ax
         *out_denom = 1.0 + b->mass * pcore_single_rot_inv_inertia(b, ax_b, r_b, dir);
     }
 }
-void pcore_pair_warm_start(PCoreBody *bodies, const PCoreManifold *m)
+void pcore_pair_warm_start(PCoreBody *bodies, PCoreManifold *m)
 {
     PCoreBody *a = &bodies[m->body_a];
     PCoreBody *b = (m->body_b >= 0) ? &bodies[m->body_b] : NULL;
@@ -627,9 +760,14 @@ void pcore_pair_warm_start(PCoreBody *bodies, const PCoreManifold *m)
         return;
     for (int i = 0; i < m->point_count; ++i)
     {
-        const PCoreContactPoint *cp = &m->points[i];
+        PCoreContactPoint *cp = &m->points[i];
         if (cp->acc_jn <= 0.0 && cp->acc_jt1 == 0.0 && cp->acc_jt2 == 0.0)
             continue;
+        /* 衰减后再施加，并把缩放后的值写回累计量：后续 clamp(acc≥0) 与摩擦上限
+           mu*acc_jn 必须和真正施加出去的初值一致，否则第一轮就解出错误增量。 */
+        cp->acc_jn *= PCORE_WARM_START_FACTOR;
+        cp->acc_jt1 *= PCORE_WARM_START_FACTOR;
+        cp->acc_jt2 *= PCORE_WARM_START_FACTOR;
         Vec3 r_a = a_dyn ? v3_sub(cp->world_pt, a->pos) : (Vec3){0, 0, 0};
         Vec3 r_b = b_dyn ? v3_sub(cp->world_pt, b->pos) : (Vec3){0, 0, 0};
         Vec3 imp = v3_add(v3_scale(m->normal, cp->acc_jn),

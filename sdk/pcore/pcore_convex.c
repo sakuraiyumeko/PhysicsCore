@@ -3,6 +3,7 @@
 #include <math.h>
 #include <string.h>
 #include "pcore_math.h"
+#include "pcore_pair.h"
 
 
 /* 参与碰撞的两个物体的特征尺度：各自包围盒半尺寸最大分量之和。
@@ -444,17 +445,26 @@ bool pcore_convex_detect_plane(const PCoreBody *b, int body_idx,
     // 流形法线约定：从 body_a 指向 body_b（平面在 -1，所以朝下）
     out_m->normal = v3_scale(pl->normal, -1.0);
     build_tangent_basis(out_m->normal, &out_m->tangent1, &out_m->tangent2);
+    /* 所有落在平面下方的顶点都是候选（半空间是凸的，落在下面的面一定是个多边形）。
+       先全收进缓冲区，再按支撑面积剪枝到 4 个，避免"顶点表顺序"决定支撑面。 */
+    PCoreContactPoint cand[PCORE_CONVEX_FACET_MAX_VERTS];
+    int cand_n = 0;
     for (int i = 0; i < asset->convex_vert_count; ++i)
     {
         Vec3 wp = local_to_world(b, axes, asset->convex_verts[i]);
         double dist = v3_dot(v3_sub(wp, pl->point), pl->normal);
-        if (dist < 0.0 && out_m->point_count < PCORE_MAX_MANIFOLD_POINTS)
+        if (dist < 0.0 && cand_n < PCORE_CONVEX_FACET_MAX_VERTS)
         {
-            PCoreContactPoint *cp = &out_m->points[out_m->point_count++];
+            PCoreContactPoint *cp = &cand[cand_n++];
+            memset(cp, 0, sizeof(*cp));
             cp->world_pt = v3_sub(wp, v3_scale(pl->normal, dist * 0.5));
             cp->penetration = -dist;
         }
     }
+    int keep_n = pcore_pair_prune_points(cand, cand_n);
+    out_m->point_count = keep_n;
+    for (int i = 0; i < keep_n; ++i)
+        out_m->points[i] = cand[i];
     return out_m->point_count > 0;
 }
 static bool point_inside_convex(const PCoreBody *hull, const Vec3 axes[3], Vec3 p)
@@ -514,8 +524,9 @@ static bool convex_ray_slab(const PCoreAABB *box, Vec3 orig, Vec3 dir, double ma
 static bool convex_ray_march(const PCoreBody *b, const Vec3 axes[3], Vec3 orig, Vec3 dir,
                              double t0, double t1, double *out_t)
 {
-    const int march_steps = 32;
-    const int bisect_steps = 20;
+    /* 步进数统一由 pcore_config.h 控制（原来这里是裸字面量） */
+    const int march_steps = PCORE_HULL_RAY_MARCH_STEPS;
+    const int bisect_steps = PCORE_HULL_RAY_BISECT_STEPS;
     double lo = t0;
     double hi = t1;
     bool found = false;
