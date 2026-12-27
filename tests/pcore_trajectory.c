@@ -205,6 +205,44 @@ static double total_potential(const PCoreWorld *w, const int *ids, int n)
 }
 
 /* ---------- 人眼视图 ---------- */
+/* 列场景专用：多打两列"接触冲量"。为什么要它——
+   光看 pos 只能说"它没倒"，看不出是"在算"还是"被冻住"，也看不出谁在扛谁的重量。 */
+static int g_show_impulse = 0;
+
+/* 该刚体本步收到的接触冲量与折算竖向力。
+   约定：manifold.normal 严格从 body_a 指向 body_b，所以作用在 A 上的法向冲量沿 -normal。
+   把一步内的冲量除以 dt 就是平均力（N），直接和 m·g 比就知道它扛了几层。 */
+static void body_impulse(const PCoreWorld *w, int id, double dt, double *out_jn, double *out_jt, double *out_fy,
+                         int *out_pts)
+{
+    double jn = 0.0, jt = 0.0, fy = 0.0;
+    int pts = 0;
+    for (int m = 0; m < w->manifold_count; ++m)
+    {
+        const PCoreManifold *mf = &w->manifolds[m];
+        double sign;
+        if (mf->body_a == id)
+            sign = -1.0;
+        else if (mf->body_b == id)
+            sign = +1.0;
+        else
+            continue;
+        for (int p = 0; p < mf->point_count; ++p)
+        {
+            const PCoreContactPoint *cp = &mf->points[p];
+            jn += fabs(cp->acc_jn);
+            jt += sqrt(cp->acc_jt1 * cp->acc_jt1 + cp->acc_jt2 * cp->acc_jt2);
+            fy += sign * (cp->acc_jn * mf->normal.y + cp->acc_jt1 * mf->tangent1.y +
+                          cp->acc_jt2 * mf->tangent2.y);
+            pts++;
+        }
+    }
+    *out_jn = jn;
+    *out_jt = jt;
+    *out_fy = (dt > 0.0) ? fy / dt : 0.0;
+    *out_pts = pts;
+}
+
 static void human_header(const char *scene, int frame, const PCoreWorld *w, const int *ids, int n)
 {
     if (g_mode != VIEW_HUMAN)
@@ -212,7 +250,10 @@ static void human_header(const char *scene, int frame, const PCoreWorld *w, cons
     double ke = total_kinetic(w, ids, n), pe = total_potential(w, ids, n);
     printf("\n=== %s | frame %d | manifolds %d | bodies %d | KE %.6f PE %.3f E %.6f ===\n", scene, frame,
            w->manifold_count, n, ke, pe, ke + pe);
-    printf("  id  slp man        pos(x,y,z)                  |mom|    |w|    mom_hat(u)\n");
+    if (g_show_impulse)
+        printf("  id  slp man        pos(x,y,z)                  |mom|    |w|    mom_hat(u)      Fy(N)  m*g    Jn    |Jt|  pts\n");
+    else
+        printf("  id  slp man        pos(x,y,z)                  |mom|    |w|    mom_hat(u)\n");
 }
 
 static void human_body(const PCoreWorld *w, int id)
@@ -230,6 +271,16 @@ static void human_body(const PCoreWorld *w, int id)
         ux = b->mom.x / pm;
         uy = b->mom.y / pm;
         uz = b->mom.z / pm;
+    }
+    if (g_show_impulse)
+    {
+        double jn, jt, fy;
+        int pts;
+        body_impulse(w, id, 1.0 / 120.0, &jn, &jt, &fy, &pts);
+        printf("  %2d   %c   %2d  %10.5f %10.5f %10.5f   %8.4f %7.4f   %6.3f %6.3f %6.3f  %7.2f %5.1f  %6.4f %6.4f  %d\n",
+               id, b->sleeping ? 'S' : '.', body_manifold_count(w, id), b->pos.x, b->pos.y, b->pos.z, pm, om_mag, ux,
+               uy, uz, fy, b->mass * w->gravity, jn, jt, pts);
+        return;
     }
     printf("  %2d   %c   %2d  %10.5f %10.5f %10.5f   %8.4f %7.4f   %6.3f %6.3f %6.3f\n", id,
            b->sleeping ? 'S' : '.', body_manifold_count(w, id), b->pos.x, b->pos.y, b->pos.z, pm, om_mag, ux, uy, uz);
@@ -387,6 +438,139 @@ static void scene_chain(void)
     pcore_sdk_destroy_world(w);
 }
 
+/* 接触法线与竖直方向的夹角（度），取该刚体冲量最大的那条接触。
+   为什么要它：球堆"糖葫芦"的关键是——两个球心横向错位几厘米，接触法线却仍只歪几度，
+   于是摩擦力轻松扛住切向载荷，整列看起来像一根刚性斜杆。 */
+static double body_worst_tilt_deg(const PCoreWorld *w, int id)
+{
+    double best_jn = -1.0, tilt = 0.0;
+    for (int m = 0; m < w->manifold_count; ++m)
+    {
+        const PCoreManifold *mf = &w->manifolds[m];
+        if (mf->body_a != id && mf->body_b != id)
+            continue;
+        double jn = 0.0;
+        for (int p = 0; p < mf->point_count; ++p)
+            jn += fabs(mf->points[p].acc_jn);
+        if (jn > best_jn)
+        {
+            best_jn = jn;
+            double h = sqrt(mf->normal.x * mf->normal.x + mf->normal.z * mf->normal.z);
+            tilt = atan2(h, fabs(mf->normal.y)) * 180.0 / PCORE_PI;
+        }
+    }
+    return tilt;
+}
+
+/* ---------- 场景 4a：地面垂直单列 8 球 + 顶部微小扰动（"糖葫芦"的切变形态） ----------
+   为什么必需：前面的 15 球金字塔是"从高处砸下来"，搭完就散；实机里出现的是一根垂直球柱，
+   底下已经滚散、上面一整串却像刚性斜杆一样挂着。这种"亚稳楔紧态"只有从"静止叠好 + 极小扰动"
+   才能复现，而且必须打印接触冲量与法线倾角才看得出来它到底是在算还是被冻住。 */
+static void print_contacts(const PCoreWorld *w)
+{
+    if (g_mode != VIEW_HUMAN)
+        return;
+    printf("    contacts(bodies: a-b) jn / jt / pen(mm):");
+    for (int m = 0; m < w->manifold_count; ++m)
+    {
+        const PCoreManifold *mf = &w->manifolds[m];
+        double jn = 0.0, jt = 0.0, pen = 0.0;
+        for (int p = 0; p < mf->point_count; ++p)
+        {
+            jn += fabs(mf->points[p].acc_jn);
+            jt += sqrt(mf->points[p].acc_jt1 * mf->points[p].acc_jt1 +
+                       mf->points[p].acc_jt2 * mf->points[p].acc_jt2);
+            if (mf->points[p].penetration > pen)
+                pen = mf->points[p].penetration;
+        }
+        printf(" %d-%d %.4f/%.4f/%.1f", mf->body_a, mf->body_b, jn, jt, pen * 1000.0);
+    }
+    printf("\n");
+}
+
+static PCoreWorld *mk_column(int ids[8], double *r_out, double *gap_out)
+{
+    const double r = 0.2, gap = 0.3995; /* 间距比 2r 小 0.5 mm：上来就有接触 */
+    PCoreWorld *w = mk_world(9.8);
+    pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
+    pcore_sdk_add_plane(w, v3(0, 0, 0), v3(0, 1, 0), 0);
+    for (int i = 0; i < 8; ++i)
+        ids[i] = pcore_sdk_add_sphere(w, v3(0, r + (double)i * gap, 0), r, 1.0, 0);
+    if (r_out)
+        *r_out = r;
+    if (gap_out)
+        *gap_out = gap;
+    return w;
+}
+
+static int count_asleep(const PCoreWorld *w, const int *ids, int n)
+{
+    int c = 0;
+    for (int i = 0; i < n; ++i)
+        c += w->bodies[ids[i]].sleeping ? 1 : 0;
+    return c;
+}
+
+static void column_sample(const char *tag, int s, PCoreWorld *w, const int *ids, int n)
+{
+    sample(tag, s, w, ids, n);
+    if (g_mode == VIEW_HUMAN)
+    {
+        printf("    tilt(deg):");
+        for (int i = 0; i < n; ++i)
+            printf(" %4.1f", body_worst_tilt_deg(w, ids[i]));
+        printf("\n    island: size=%d layer=%d shock=%d iter=%d  asleep=%d/%d\n", w->isl_size[0], w->isl_max_layer[0],
+               w->isl_shock_limit[0], w->isl_iter_limit[0], count_asleep(w, ids, n), n);
+        print_contacts(w);
+    }
+}
+
+/* ---------- 场景 4b：静置入睡之后把底球摘掉（"悬在半空"的形态） ---------- */
+static void scene_column_knock(void)
+{
+    const int N = 8, settle = 600, after = 600;
+    int ids[8];
+    PCoreWorld *w = mk_column(ids, NULL, NULL);
+
+    g_show_impulse = 1;
+    for (int s = 1; s <= settle + after; ++s)
+    {
+        if (s == settle + 1)
+        {
+            bool ok = pcore_sdk_remove_body(w, ids[0]);
+            if (g_mode == VIEW_HUMAN)
+                printf("\n\n### 第 %d 帧：remove_body(底球 %d) -> %s；上面 7 个都在睡，看会不会醒 ###\n", s, ids[0],
+                       ok ? "成功" : "失败");
+        }
+        pcore_sdk_step(w, 1.0 / 120.0, 1, 14);
+        if (s % 60 == 0 || (s >= settle && s % 10 == 0))
+            column_sample("col_knock", s, w, ids + 1, N - 1);
+    }
+    g_show_impulse = 0;
+    summary("col_knock", w, ids + 1, N - 1);
+    pcore_sdk_destroy_world(w);
+}
+
+/* ---------- 场景 4a 主体：顶部 0.15 kg·m/s 横向扰动（观察"切变但不散架"） ---------- */
+static void scene_column(void)
+{
+    const int N = 8, steps = 300, iter = 14;
+    int ids[8];
+    PCoreWorld *w = mk_column(ids, NULL, NULL);
+    pcore_sdk_set_momentum(w, ids[N - 1], v3(0.15, 0.0, 0.0));
+
+    g_show_impulse = 1;
+    for (int s = 1; s <= steps; ++s)
+    {
+        pcore_sdk_step(w, 1.0 / 120.0, 1, iter);
+        if (s % 10 == 0)
+            column_sample("column", s, w, ids, N);
+    }
+    g_show_impulse = 0;
+    summary("column", w, ids, N);
+    pcore_sdk_destroy_world(w);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "--dump") == 0)
@@ -405,6 +589,8 @@ int main(int argc, char **argv)
     scene_tower();
     scene_spheres();
     scene_chain();
+    scene_column();
+    scene_column_knock();
 
     if (g_mode == VIEW_CHECK)
     {
