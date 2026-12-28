@@ -8,7 +8,7 @@
 ```bash
 gcc -std=c11 -O2 tests/pcore_shape_probe.c sdk/pcore/*.c -Iinclude -Isdk/pcore -lm -o build/probe.exe && ./build/probe.exe
 gcc -std=c11 -O2 tests/pcore_gjk_sat_fuzz.c  sdk/pcore/*.c -Iinclude -Isdk/pcore -lm -o build/fuzz.exe  && ./build/fuzz.exe
-gcc -std=c11 -O2 tests/pcore_scene_smoke.c  sdk/pcore/*.c -Iinclude -Isdk/pcore -lm -o build/smoke.exe && ./build/smoke.exe
+gcc -std=c11 -O2 tests/pcore_scene_smoke.c  sdk/pcore/*.c plugins/pcore/pcore_debug_draw.c -Iinclude -Isdk/pcore -Iplugins/pcore -lm -o build/smoke.exe && ./build/smoke.exe
 gcc -std=c11 -O2 tests/pcore_gravity.c      sdk/pcore/*.c -Iinclude -Isdk/pcore -lm -o build/grav.exe  && ./build/grav.exe
 gcc -std=c11 -O2 tests/pcore_integrator.c   sdk/pcore/*.c -Iinclude -Isdk/pcore -lm -o build/inter.exe && ./build/inter.exe
 ```
@@ -23,6 +23,33 @@ gcc -std=c11 -O2 tests/pcore_integrator.c   sdk/pcore/*.c -Iinclude -Isdk/pcore 
   三轴力比一致性、算子分裂下的一阶耦合是否等于解析预测）。
 - `pcore_scene_smoke.c`：demo 里 `[6]` 凸包斜坡与 `[7]` 复合体两个场景的无头版，
   外加渲染部件数据（顶点/棱/复合拆分/裸形体尺寸）与形状槽位回收。
+
+## 解析函数地形 + 自定义力场专项（`pcore_surface_field.c`）
+
+```bash
+gcc -O2 -std=c11 -Wall -Wextra -Wpedantic -Iinclude -Isdk/pcore \
+    tests/pcore_surface_field.c sdk/pcore/*.c -lm \
+    -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free \
+    -o build/surface_field.exe && ./build/surface_field.exe
+```
+
+**56 项**，覆盖 `y = f(x, z)` 解析地形与三维自定义力场这两个扩展，验收全都是直接量而不是"看着对"：
+
+| 组 | 断言 |
+|---|---|
+| 资产/分派 | 参数校验、mass 强制 0、非对称 local_aabb、`set_rotation`/`set_mass` 被拒、策略表五个指针齐全 |
+| 正弦波浪 | 波谷静止高度误差 2e-4 m（判据 1e-3）、全过程最大穿透 2e-4 m、斜坡释放后滑入波谷并停住 |
+| 不等式裁剪 | `{0<x<1,0<z<1}` 与 `{x²+z²<4}`：域内落稳 / 域外穿透下落；射线域内对齐解析高度 1e-9、域外 `hit==false`；`overlap_sphere` 命中/不命中 |
+| 射线 | 5 条射线高度误差 ≤4.4e-11 m、法线误差 0；单面语义（从下方不命中）；无 `func_grad` 时 1e-5 中心差分仍精确 |
+| 形状覆盖 | 胶囊（2 端点）/ 盒（4 点）/ 凸包 / 复合体 递归命中解析面 |
+| 多块地形 | 抛物面碗 + 斜坡共存互不干扰，两块各按自己的 f 落稳 |
+| 力场 | 谐振子对齐**离散映射的精确闭式解**（1e-9）；`layer_mask` 精确过滤（轨道半径 0.5000~0.5133）；阻尼场精确几何衰减（2e-16）；涡旋场闭合轨道 |
+| 唤醒/时间 | 休眠体被力场唤醒并立刻移动（1 步 vx=0.125000）；`sim_time` 每步精确加 dt；`world_init` 清空力场与时钟 |
+| 状态接口 | `set_position` 后射线立刻命中新位置、旧流形当帧清零、休眠岛一帧后唤醒下落；`get_velocity` 读写一致；软弹簧把被拖体精确搬到解析平衡点 (0.58579, -1.41421) |
+| 零分配 | 200 步 + 4000 条射线（含地形碰撞与力场）堆分配增量 **0 块 / 0 次** |
+
+`-ffp-contract=off` 是必需的：`-std=gnu11` 下 GCC 默认开 FMA 合并，单个 ulp 的重结合就足以让
+主套件里「长板偏心载荷不翻倒」那项越界（已在 CMake 审计目标里显式关掉）。
 
 新增形状类型或改动碰撞分发时，两个都要跑。
 
@@ -60,7 +87,18 @@ gcc -O2 -std=c11 -Iinclude -Isdk/pcore tests/pcore_bench.c sdk/pcore/*.c -lm -o 
 
 # 把容量调到 4096 才能摸到 60/30/15 FPS 临界点（只影响这次编译）
 gcc -O2 -std=c11 -DPCORE_MAX_BODIES=4096 -Iinclude -Isdk/pcore tests/pcore_bench.c sdk/pcore/*.c -lm -o build/bench && ./build/bench
+
+# 扩展 A/B：原基准场景 vs 同规模重负载（解析地形 + 4 个力场 + 20000 条射线/帧）
+./build/bench --ext --n 2000 --frames 60 --rays 20000
 ```
+
+`--ext` 输出三段：
+
+1. **A/B 帧耗时表**——(A) 原纯刚体场景、(B) 只算步进、(A)/(B) 各自只算射线批次、(B) 合计；
+   附差值/倍率/百分比，以及两边各自命中体数/流形数/岛数/入睡数（证明场景确实是"同等规模且活着"）。
+2. **七阶段 µs + 占比表**——两个场景各一份，直接标出 `<== hotspot`。
+3. **一句免责声明**——七阶段只覆盖 `pcore_world_step`，射线批次在它之外，所以单独按 µs/ray 报，
+   否则它会从表里凭空消失。
 
 `PCORE_MAX_BODIES` 现在是可覆盖的；`pcore_bench` 用七阶段剖析（`pcore_sdk_set_step_profiling`）
 统计 gravity / integrate / broadphase / narrowphase / vel_solver / pos_solver / sleep 的微秒级耗时，

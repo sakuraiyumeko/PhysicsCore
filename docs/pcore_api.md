@@ -1,14 +1,15 @@
 # PCore SDK 开发手册
 
-> 面向外部调用者（不是引擎内部改动）。对应 `include/pcore_api.h` 的全部 52 个导出函数。
+> 面向外部调用者（不是引擎内部改动）。对应 `include/pcore_api.h` 的全部导出函数。
 > 编译期只需要这一个头文件 + `libpcore_sdk.dll.a`（或 MSVC 的 `.lib`），运行时需要 `libpcore_sdk.dll`。
 
 ---
 
 ## 1. 它是什么
 
-一个**纯 C11、零依赖**的刚体物理库：位置型求解器 + 顺序冲量、6 种碰撞形体、4 种约束、
-SAP 宽相 + 扫掠 CCD、几何查询。整个 SDK 就是 `libpcore_sdk.dll`，没有别的依赖。
+一个**纯 C11、零依赖**的刚体物理库：位置型求解器 + 顺序冲量、7 种碰撞形体（含 `y = f(x, z)`
+解析地形）、4 种约束、SAP 宽相 + 扫掠 CCD、几何查询、可选的三维自定义力场。
+整个 SDK 就是 `libpcore_sdk.dll`，没有别的依赖。
 
 **它不做的事**：渲染、窗口、输入、场景管理、资源加载、多线程。这些都在调用方。
 
@@ -135,7 +136,7 @@ void pcore_sdk_set_pair(PCoreWorld* w, int id_a, int id_b, double e, double mu);
 
 ---
 
-## 6. 形状（6 种）
+## 6. 形状（7 种）
 
 形状是**共享资源**：一个形状可以被多个刚体引用，引用计数在 `add_body_with_shape` /
 `destroy_shape` / `remove_body` 里自动维护。
@@ -148,6 +149,10 @@ int  pcore_sdk_create_mesh_shape   (PCoreWorld* w, const PCoreVec3* verts, int v
 int  pcore_sdk_create_convex_shape (PCoreWorld* w, const PCoreVec3* verts, int vcount);   // 顶点 ≥ 4
 int  pcore_sdk_create_compound_shape(PCoreWorld* w, const int* child_ids, const PCoreVec3* local_positions,
                                      const double* weights, int child_count);
+/* 解析函数地形 y = f(x, z)（第 6.5 节） */
+int  pcore_sdk_create_func_surface_shape(PCoreWorld* w, PCoreSurfaceHeightFn height_fn, PCoreSurfaceGradFn grad_fn,
+                                         PCoreSurfaceDomainFn domain_fn, void* ctx,
+                                         PCoreVec3 bounds_min, PCoreVec3 bounds_max);
 bool pcore_sdk_destroy_shape(PCoreWorld* w, int shape_id);
 ```
 
@@ -169,6 +174,50 @@ bool pcore_sdk_destroy_shape(PCoreWorld* w, int shape_id);
 
 按平行轴定理合成：每个子块先算自己的惯量，再加上 `m * d²`。子块惯量用它的外接盒近似
 （凸包子块也用外接盒，这是已知近似）。
+
+---
+
+### 6.5 解析函数地形 `PCORE_SHAPE_FUNC_SURFACE`
+
+用一条数学公式定义地形，不需要网格、不分配内存。
+
+```c
+typedef double (*PCoreSurfaceHeightFn)(double x, double z, void* ctx);           /* 返回世界 y */
+typedef void   (*PCoreSurfaceGradFn)  (double x, double z, double* dhdx, double* dhdz, void* ctx); /* 可 NULL */
+typedef bool   (*PCoreSurfaceDomainFn)(double x, double z, void* ctx);           /* 不等式裁剪，可 NULL */
+
+int shape = pcore_sdk_create_func_surface_shape(w, height, grad_or_NULL, domain_or_NULL, ctx,
+                                                (PCoreVec3){-4, -0.4, -4},   /* bounds_min（局部） */
+                                                (PCoreVec3){ 4,  0.4,  4});  /* bounds_max（局部） */
+int ground = pcore_sdk_add_body_with_shape(w, shape, (PCoreVec3){0, 0, 0}, 0.0, mat);
+```
+
+坐标口径（**这是最容易写错的一处**）：
+
+| 量 | 坐标系 |
+|---|---|
+| `height / grad / domain` 的 `x, z` 实参 | **世界**坐标 |
+| `height` 的返回值 | **世界** y（曲面的绝对高度） |
+| `bounds_min / bounds_max` 的 x、z | **相对刚体位置**的水平裁剪矩形 |
+| `bounds_min / bounds_max` 的 y | **相对刚体位置**的可接受高度带 |
+
+地形刚体放在原点时，局部矩形与世界矩形重合，直接按世界坐标写就行。
+高度落在声明的高度带之外的采样点会被判为无效（`PCORE_SURFACE_BAND_SLOP` = 1e-6 m 容差），
+所以 `bounds` 的 y 范围要真的把 `f` 的值域包住。
+
+规则：
+
+- 挂到刚体时**质量强制为 0**（永远静止）；`set_mass` 被拒绝；`set_rotation` **被忽略**
+  （回调定义在世界空间，旋转只会把定义域矩形剪歪，不会把曲面转过去）。
+- 定义域是**谓词**不是包围盒：`{0<x<1, 0<z<1}`、`{x²+z²<4}` 都能直接写成 `domain_fn`；
+  传 `NULL` 表示整个矩形有效。同一世界可以放任意多块不同定义的地形。
+- 窄相支持球 / 胶囊 / 盒 / 凸包 / 复合体（走子形状递归），法线严格 `body_a -> body_b`。
+  球和胶囊用水平投影 + 法向距离，带崖边夹紧兜底；盒与凸包逐顶点测局部切平面穿透后剪到 4 点。
+- 射线：与 AABB 求交后用自适应步长找 `y(t) - f(x(t), z(t))` 的 **+ → −** 翻转，再二分到
+  1e-10 m，返回解析法线。**单面语义**：从曲面下方往上不命中，跨越定义域空洞的射线也不命中。
+- `overlap_sphere` 复用同一套球面判定，与仿真不会不一致；CCD 扫掠也走同一条射线。
+
+已知边界：两片解析地形之间不检测碰撞（"谁在上面"没有良定义的接触）。
 
 ---
 
@@ -339,6 +388,40 @@ bool   pcore_sdk_get_body_aabb(const PCoreWorld* w, int body_id, PCoreAABBInfo* 
 - `get_body_count` 返回的是**槽位上界**（最大用过的 id + 1），中间可能有空洞。
   遍历时用 `get_transform` 的返回值过滤掉空槽。
 
+### 10.1 状态直写：传送 / 速度
+
+```c
+void pcore_sdk_set_position(PCoreWorld* w, int body_id, PCoreVec3 pos);
+bool pcore_sdk_get_velocity(const PCoreWorld* w, int body_id, PCoreVec3* out_lin_vel, PCoreVec3* out_ang_vel);
+void pcore_sdk_set_angular_momentum(PCoreWorld* w, int body_id, PCoreVec3 ang_mom);
+```
+
+- `set_position` 不是"只改一个坐标"：它同时重算 AABB、**立即同步查询树**（下一帧才同步等于
+  这一帧的射线还打在旧位置）、唤醒刚体、删掉旧位姿留下的接触流形、清分离轴缓存，
+  并置位睡眠接地审计。所以传送之后当帧的射线 / 重叠查询看到的就是新位置，
+  当帧的求解也不会拿旧锚点去推它。
+- `get_velocity`：线速度 = `mom / mass`，角速度 = 世界系 `I⁻¹ L`。
+  **静态体与休眠体一律返回零向量**（休眠岛按定义没有速度）；两个输出指针都可以传 `NULL`。
+- `set_angular_momentum`：非零值会唤醒刚体（和 `set_momentum` 同一套规矩）。
+
+### 10.2 自定义三维力场
+
+```c
+typedef PCoreVec3 (*PCoreForceFieldFn)(int body_id, PCoreVec3 pos, PCoreVec3 vel, double mass,
+                                       double sim_time, void* ctx);
+int  pcore_sdk_add_force_field(PCoreWorld* w, PCoreForceFieldFn fn, void* ctx, uint32_t layer_mask); /* 返回 field_id，满了 -1 */
+bool pcore_sdk_remove_force_field(PCoreWorld* w, int field_id);
+void pcore_sdk_clear_force_fields(PCoreWorld* w);
+```
+
+- 最多 `PCORE_MAX_CUSTOM_FIELDS`（16）个力场，全部值内嵌在世界里，**零分配**。
+- `layer_mask` 与刚体 `category_bits` 相与：同一世界里只推其中一部分刚体。
+- 力直接加进刚体的外力累加器，随单体积分器的闭式解一起走（不是 Euler 踢一脚）；
+  超过 `PCORE_FORCE_WAKE_EPS_SQ` 会唤醒休眠体，不会出现"力加了但不动"。
+- `sim_time` 是**仿真时间**：每（子）步 `+= dt`，`pcore_sdk_world_init` 清零。
+  与墙钟无关，所以带时变力场的场景可以逐位复现。
+- 没有注册任何力场时，这一步的力场开销是**一次整数比较**。
+
 ---
 
 ## 11. 查询
@@ -426,6 +509,8 @@ typedef struct {
 | `PCORE_MAX_GRAVITY_SOURCES` | 64 | 平方反比引力源 |
 | `PCORE_MAX_COMPOUND_CHILDREN` | 16 | 复合体子形状数 |
 | `PCORE_MAX_MANIFOLD_POINTS` | 4 | 单个流形的接触点上限 |
+| `PCORE_MAX_CUSTOM_FIELDS` | 16 | 自定义三维力场槽位（`pcore_config.h`） |
+| `PCORE_ENABLE_SURFACE` / `PCORE_ENABLE_FIELD` | 1 | 两个可选扩展的条件编译开关（0 = 整个模块不进二进制） |
 
 槽位不够时创建函数返回 `-1`，不会崩。`world_init` 会回收形状槽位；刚体槽位靠 `remove_body` 回收。
 
@@ -447,6 +532,11 @@ typedef struct {
 8. **顶点超过 24 个的凸包**不生成半空间平面表，单体射线求交回退到数值路径
    （32 段采样 + 20 次二分，精度约 1e-5 × AABB 对角线）。24 个顶点以内走
    Cyrus-Beck 半空间裁剪，是**解析解**（法线与距离误差在 1e-12 量级）。
+9. **解析地形是单面的高度场**：没有厚度、不能旋转、不能是动态体；两片解析地形之间不检测碰撞。
+   射线只认 + → − 的穿越（从曲面下方打上去不算命中）。
+10. **没有滚动摩擦/滚动约束**。球体以静止姿态停在斜面上时，冲量式摩擦会把它锁成静平衡
+    （无相对滑移 → 无摩擦冲量 → 无滚动力矩）：`mu > tanθ` 时这是正确的静摩擦行为，
+    但它不会自己「滚」下去。要让它滚，要么给初速度，要么把摩擦调成 0 让它滑。
 
 ---
 
@@ -456,11 +546,12 @@ typedef struct {
 |---|---|
 | 世界 | `create_world` `world_init` `destroy_world` `step` |
 | 材质 | `init_tables` `register_material` `set_pair` |
-| 形状 | `create_{sphere,box,capsule,mesh,convex,compound}_shape` `destroy_shape` |
+| 形状 | `create_{sphere,box,capsule,mesh,convex,compound,func_surface}_shape` `destroy_shape` |
 | 刚体 | `add_{sphere,capsule,box}` `add_body_with_shape` `add_plane` `remove_body` `set_collision_filter` `set_ccd` |
 | 关节 | `add_{ball,distance,hinge,slider}_joint` `remove_joint` `set_joint_{softness,limit,motor}` |
-| 驱动 | `apply_{impulse,force,torque}` `set_momentum` `set_mass` `set_rotation` |
-| 读取 | `get_mass` `get_body_count` `get_transform` `get_body_aabb` `get_contact{_count}` |
+| 驱动 | `apply_{impulse,force,torque}` `set_{momentum,angular_momentum,mass,rotation,position}` |
+| 读取 | `get_mass` `get_body_count` `get_transform` `get_body_aabb` `get_velocity` `get_contact{_count}` |
+| 力场 | `add_force_field` `remove_force_field` `clear_force_fields` |
 | 查询 | `raycast` `overlap_{sphere,aabb}` |
 | 引力 | `add_gravity_source{,_for_body}` `clear_gravity_sources` `set_gravity_source_{pos,mu}` `set_gravity_softening` `set_circular_orbit` |
 | 渲染 | `get_body_render_data` `get_body_render_parts` |
@@ -513,10 +604,16 @@ typedef struct {
 ## 16. 改 SDK 时跑什么
 
 ```bash
-gcc -std=c11 -O2 tests/pcore_shape_probe.c sdk/pcore/*.c -Iinclude -Isdk/pcore -lm -o build/probe.exe && ./build/probe.exe
-gcc -std=c11 -O2 tests/pcore_gjk_sat_fuzz.c sdk/pcore/*.c -Iinclude -Isdk/pcore -lm -o build/fuzz.exe && ./build/fuzz.exe
-gcc -std=c11 -O2 tests/pcore_scene_smoke.c  sdk/pcore/*.c -Iinclude -Isdk/pcore -lm -o build/smoke.exe && ./build/smoke.exe
-gcc -std=c11 -O2 tests/pcore_gravity.c      sdk/pcore/*.c -Iinclude -Isdk/pcore -lm -o build/grav.exe  && ./build/grav.exe
+gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Iinclude -Isdk/pcore     tests/pcore_shape_probe.c  sdk/pcore/*.c -lm -o build/probe.exe  && ./build/probe.exe
+gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Iinclude -Isdk/pcore     tests/pcore_gjk_sat_fuzz.c sdk/pcore/*.c -lm -o build/fuzz.exe   && ./build/fuzz.exe
+gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Iinclude -Isdk/pcore -Iplugins/pcore     tests/pcore_scene_smoke.c  sdk/pcore/*.c plugins/pcore/pcore_debug_draw.c -lm     -o build/smoke.exe && ./build/smoke.exe
+gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Iinclude -Isdk/pcore     tests/pcore_gravity.c      sdk/pcore/*.c -lm -o build/grav.exe   && ./build/grav.exe
+gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Iinclude -Isdk/pcore     tests/pcore_integrator.c   sdk/pcore/*.c -lm -o build/inter.exe  && ./build/inter.exe
+gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Iinclude -Isdk/pcore     tests/test_analytical_upgrade.c sdk/pcore/*.c -lm     -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free     -o build/upgrade_test.exe && ./build/upgrade_test.exe
+gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Iinclude -Isdk/pcore     tests/pcore_surface_field.c sdk/pcore/*.c -lm     -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free     -o build/surface_field.exe && ./build/surface_field.exe
+# 物理不许漂移（纯重构/新增可选模块后的硬门）
+gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Iinclude -Isdk/pcore     tests/pcore_trajectory.c sdk/pcore/*.c -lm -o build/traj.exe     && ./build/traj.exe --check tests/baselines/trajectory_baseline.txt
 ```
 
-四个全绿 = 现有行为没退化。第三个同时覆盖 demo 里 `[6]` 凸包斜坡和 `[7]` 复合体两个场景的物理。
+全绿 = 现有行为没退化（主套件 102 项、扩展专项 56 项、轨迹 1601 行 `ZERO-DRIFT`）。
+`pcore_scene_smoke` 同时覆盖 demo 里 `[6]` 凸包斜坡和 `[7]` 复合体两个场景的物理。

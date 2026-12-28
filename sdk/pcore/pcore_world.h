@@ -1,6 +1,7 @@
 #ifndef PCORE_WORLD_H
 #define PCORE_WORLD_H
 #include "pcore_integrator.h"
+#include "pcore_field.h"
 #include "pcore_platform.h"
 #include "pcore_types.h"
 /* Per-substage timing of one step (microseconds). These fields stay 0 while enabled=0. */
@@ -191,6 +192,14 @@ typedef struct PCoreWorld
     double gravity_softening;
     double gravity;
     double medium_density;
+    /* Accumulated simulated time [s], advanced by dt once per (sub)step and cleared by world_init.
+       Custom force fields receive it as their `sim_time` argument, so time-varying fields are
+       reproducible from the step schedule alone (no wall clock anywhere near physics). */
+    double sim_time;
+#if PCORE_ENABLE_FIELD
+    /* User-registered 3D spatial force fields (value-embedded, see pcore_field.c) */
+    PCoreForceFieldPool fields;
+#endif
 } PCoreWorld;
 
 void pcore_init_tables(PCoreWorld *w);
@@ -228,6 +237,15 @@ void pcore_world_set_joint_limit(PCoreWorld *w, int joint_id, bool enable, doubl
 void pcore_world_set_joint_collide_connected(PCoreWorld *w, int joint_id, bool enable);
 void pcore_world_set_joint_motor(PCoreWorld *w, int joint_id, bool enable, double motor_speed, double max_motor_force);
 void pcore_world_set_mass(PCoreWorld *w, int body_id, double mass);
+/* Teleport a body: position, world AABB and DBVT leaf are updated in place, the body is woken and
+   every contact / separation-axis cache entry recorded for its old pose is dropped.
+   Without that cleanup a teleported body keeps solving last frame's penetration at last frame's
+   lever arm, which launches it (the same reason set_rotation drops the manifolds). */
+void pcore_world_set_position(PCoreWorld *w, int body_id, Vec3 pos);
+/* World-space angular velocity of a body (rad/s), i.e. I^-1 * ang_mom through the body-frame
+   inverse inertia. Zero for static / sleeping bodies. */
+Vec3 pcore_world_get_angular_velocity(const PCoreWorld *w, int body_id);
+void pcore_world_set_angular_momentum(PCoreWorld *w, int body_id, Vec3 ang_mom);
 void pcore_world_set_rotation(PCoreWorld *w, int body_id, Quat rot);
 void pcore_world_set_collision_filter(PCoreWorld *w, int body_id, uint32_t category_bits, uint32_t mask_bits);
 void pcore_world_set_ccd(PCoreWorld *w, int body_id, double motion_threshold);

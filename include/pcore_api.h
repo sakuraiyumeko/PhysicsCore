@@ -155,7 +155,7 @@ PCORE_API void pcore_sdk_set_gravity_source_mu(PCoreWorld* w, int source_idx, do
 PCORE_API void pcore_sdk_set_gravity_softening(PCoreWorld* w, double softening);
 PCORE_API void pcore_sdk_set_circular_orbit(PCoreWorld* w, int body_id, int source_idx);
 
-// Shared Collision Shape & Mesh Assets
+// Shared Collision Shape, Mesh Assets
 PCORE_API int  pcore_sdk_create_sphere_shape(PCoreWorld* w, double radius);
 PCORE_API int  pcore_sdk_create_box_shape(PCoreWorld* w, PCoreVec3 half_extents);
 PCORE_API int  pcore_sdk_create_capsule_shape(PCoreWorld* w, double radius, double half_height);
@@ -171,6 +171,44 @@ PCORE_API bool pcore_sdk_destroy_shape(PCoreWorld* w, int shape_id);
 PCORE_API int  pcore_sdk_add_body_with_shape(PCoreWorld* w, int shape_id, PCoreVec3 pos, double mass, int mat_id);
 PCORE_API bool pcore_sdk_remove_body(PCoreWorld* w, int body_id);
 PCORE_API bool pcore_sdk_remove_joint(PCoreWorld* w, int joint_id);
+
+// Direct state read/write (teleport / velocity introspection)
+/* Teleport. Updates the AABB and the query tree immediately, wakes the body, and drops every
+   contact / separation-axis cache entry recorded for the old pose, so the next raycast already
+   sees the new position and the next solve does not push the body out of a stale contact. */
+PCORE_API void pcore_sdk_set_position(PCoreWorld* w, int body_id, PCoreVec3 pos);
+/* Read-only velocities. Linear = momentum / mass, angular = I^-1 * L in world space.
+   Static bodies and sleeping bodies report zero (a sleeping island has no velocity by definition).
+   Either output pointer may be NULL. Returns false for an invalid body id. */
+PCORE_API bool pcore_sdk_get_velocity(const PCoreWorld* w, int body_id, PCoreVec3* out_lin_vel, PCoreVec3* out_ang_vel);
+/* Sets world-space angular momentum (I^-1 * L); a non-zero value wakes the body. */
+PCORE_API void pcore_sdk_set_angular_momentum(PCoreWorld* w, int body_id, PCoreVec3 ang_mom);
+
+// Analytic function surface terrain: y = f(x, z), Y up
+/* Height callback. Receives **world** (x, z) and returns the **world** y of the sheet.
+   grad_fn may be NULL (engine falls back to a central difference, step 1e-5 m).
+   domain_fn is the inequality predicate (true = on the surface, false = clipped hole); NULL means
+   the whole rectangle is valid. bounds_min / bounds_max are the local clip rectangle:
+   x/z relative to the body position, y the accepted height band relative to the body position.
+   Surfaces are always static (mass forced to 0) and cannot be rotated. */
+typedef double (*PCoreSurfaceHeightFn)(double x, double z, void* ctx);
+typedef void   (*PCoreSurfaceGradFn)(double x, double z, double* out_dhdx, double* out_dhdz, void* ctx);
+typedef bool   (*PCoreSurfaceDomainFn)(double x, double z, void* ctx);
+PCORE_API int  pcore_sdk_create_func_surface_shape(PCoreWorld* w, PCoreSurfaceHeightFn height_fn,
+                                                  PCoreSurfaceGradFn grad_fn, PCoreSurfaceDomainFn domain_fn,
+                                                  void* ctx, PCoreVec3 bounds_min, PCoreVec3 bounds_max);
+
+// Custom 3D spatial force fields
+/* F(body_id, pos, vel, mass, sim_time, ctx) -> force [N]. Applied to every awake/active dynamic
+   body whose category_bits intersect layer_mask. A field force above the wake threshold wakes a
+   sleeping body, so "field on, nothing moves" cannot happen. sim_time is accumulated simulation
+   time (cleared by world init), never wall-clock. */
+typedef PCoreVec3 (*PCoreForceFieldFn)(int body_id, PCoreVec3 pos, PCoreVec3 vel, double mass, double sim_time, void* ctx);
+/* Returns the field id (>= 0), or -1 when the 16 slots are full. */
+PCORE_API int  pcore_sdk_add_force_field(PCoreWorld* w, PCoreForceFieldFn fn, void* ctx, uint32_t layer_mask);
+PCORE_API bool pcore_sdk_remove_force_field(PCoreWorld* w, int field_id);
+/* Drops every field; the stepping hot path then returns on its first compare again. */
+PCORE_API void pcore_sdk_clear_force_fields(PCoreWorld* w);
 
 #ifdef __cplusplus
 }

@@ -7,6 +7,7 @@
 #include "pcore_convex.h"
 #include "pcore_math.h"
 #include "pcore_mesh.h"
+#include "pcore_surface.h"
 #include "pcore_world.h"
 
 /* ============================================================================
@@ -593,6 +594,18 @@ static bool overlap_body_compound(const PCoreBody *b, Vec3 center, double radius
     return false;
 }
 
+#if PCORE_ENABLE_SURFACE
+/* Analytic terrain: the body is static by construction (mass forced to 0 on attach), so it never
+   enters the closed-form integrator and has no frontal area. Explicit rather than "happens to be
+   zero because half_extents is zero". */
+static double area_surface(const PCoreBody *b, const Vec3 axes[3])
+{
+    (void)b;
+    (void)axes;
+    return 0.0;
+}
+#endif
+
 /* ---------- Static policy tables ---------- */
 
 static const PCoreShapeOps g_ops_sphere = {
@@ -607,6 +620,12 @@ static const PCoreShapeOps g_ops_convex = {
     aabb_oriented, inertia_boxlike, area_hull, pcore_convex_raycast, pcore_convex_overlap_sphere};
 static const PCoreShapeOps g_ops_compound = {
     aabb_oriented, inertia_compound, area_hull, ray_body_compound, overlap_body_compound};
+#if PCORE_ENABLE_SURFACE
+/* Analytic height field: asymmetric local box -> its own AABB op, zero inertia, zero drag area,
+   march-and-bisect ray cast, and sphere overlap reusing the exact same contact test. */
+static const PCoreShapeOps g_ops_func_surface = {
+    aabb_func_surface, inertia_zero, area_surface, pcore_surface_raycast, pcore_surface_overlap_sphere};
+#endif
 
 /* Safe fallback for invalid enums: all function pointers NULL, every caller null-checks */
 static const PCoreShapeOps g_ops_invalid = {NULL, NULL, NULL, NULL, NULL};
@@ -627,6 +646,10 @@ const PCoreShapeOps *pcore_shape_get_ops(PCoreShape type)
         return &g_ops_convex;
     case PCORE_SHAPE_COMPOUND:
         return &g_ops_compound;
+#if PCORE_ENABLE_SURFACE
+    case PCORE_SHAPE_FUNC_SURFACE:
+        return &g_ops_func_surface;
+#endif
     default:
         return &g_ops_invalid;
     }
@@ -701,6 +724,13 @@ static int alloc_shape_slot(PCoreWorld *w)
         }
     }
     return PCORE_INVALID_INDEX;
+}
+
+/* Shared slot allocator: pcore_surface.c registers its assets through this instead of keeping a
+   second copy of the sweep (the two copies would drift the moment the slot policy changes). */
+int pcore_shape_alloc_slot(PCoreWorld *w)
+{
+    return alloc_shape_slot(w);
 }
 
 int pcore_world_create_sphere_shape(PCoreWorld *w, double radius)

@@ -111,6 +111,8 @@ step_update_sleep    支撑图 -> 睡眠门禁 -> 整岛入睡 -> 清外力
 | `pcore_world.*` | 世界状态、七阶段管线、SAP、岛屿、睡眠接地审计、形状工厂入口 |
 | `pcore_dbvt.c` | 查询加速树（DBVT）：**只服务**射线/球重叠/AABB 重叠，不参与宽相配对；胖盒 + 定长池 + AVL 平衡，零 malloc |
 | `pcore_query.*` | 射线 / 球重叠 / AABB 重叠的世界级分发 |
+| `pcore_surface.*` | 解析高度场地形 `y = f(x, z)`：定义域谓词、非对称 AABB、球/胶囊/盒/凸包窄相、march+bisect 射线、`overlap_sphere`（`PCORE_ENABLE_SURFACE`） |
+| `pcore_field.*` | 自定义三维力场池（值内嵌 `PCoreWorld`，惰性跳过，`PCORE_ENABLE_FIELD`） |
 | `pcore_sdk.*` | 公开 ABI：句柄构造销毁、分配器与时钟钩子、`PCoreVec3` ↔ `Vec3` 适配 |
 | `pcore_platform.*` | 可插拔分配器 + 单调时钟；不是世界内容，`world_init` 不重置 |
 
@@ -204,6 +206,42 @@ step_update_sleep    支撑图 -> 睡眠门禁 -> 整岛入睡 -> 清外力
 | `PCoreManifoldMeta` | 冷数据 | 跨帧锚点，求解器热循环完全不碰 |
 
 `_Static_assert` 把前两个的尺寸钉死在编译期。
+
+### 4.9 解析函数地形（`PCORE_SHAPE_FUNC_SURFACE`，可选扩展）
+
+用一条数学公式代替网格：`y = f(x, z)`，Y 轴朝上。资产里只有三个回调 + 一个局部矩形，**零堆分配**。
+
+```c
+static double ground(double x, double z, void* ctx) { return 0.4 * sin(x) * cos(z); }
+/* Desmos 风格的定义域：{x² + z² < 4}；传 NULL = 整个矩形都有效 */
+static bool   disk (double x, double z, void* ctx) { return x * x + z * z < 4.0; }
+
+int shape = pcore_sdk_create_func_surface_shape(w, ground, NULL, disk, NULL,
+        /* bounds_min */ (PCoreVec3){-3, -0.4, -3}, /* bounds_max */ (PCoreVec3){3, 0.4, 3});
+pcore_sdk_add_body_with_shape(w, shape, (PCoreVec3){0, 0, 0}, 0.0 /* 强制静态 */, mat);
+```
+
+坐标口径（写错会算歪包围盒）：
+
+- `ground / grad / domain` 收**世界** `x, z`，`ground` 返回**世界** `y`；
+- `bounds` 是**相对刚体位置**的矩形：`x/z` 为水平裁剪矩形，`y` 为可接受高度带；
+- 地形刚体放原点时两者重合。地形不可旋转（`set_rotation` 忽略）、不可改质量。
+
+能力：球/胶囊/盒/凸包/复合体窄相、射线（自适应 march + 二分至 1e-10 m，带解析法线）、
+`overlap_sphere`、CCD 扫掠（走同一射线）。同一世界可放任意多块不同定义的解析地形。
+
+### 4.10 自定义三维力场（可选扩展）
+
+```c
+static PCoreVec3 drag(int id, PCoreVec3 p, PCoreVec3 v, double m, double t, void* ctx)
+{ return (PCoreVec3){-2.0 * v.x, -2.0 * v.y, -2.0 * v.z}; }
+
+int fid = pcore_sdk_add_force_field(w, drag, NULL, 0xFFFFFFFFu /* layer_mask */);
+```
+
+- 最多 `PCORE_MAX_CUSTOM_FIELDS`（16）个；`layer_mask` 与刚体 `category_bits` 相与；
+- 回调收 `sim_time`（仿真时间，每子步 `+dt`，`world_init` 清零），与墙钟无关；
+- 力超过阈值会唤醒休眠体；没注册任何力场时热路径只有一次比较（惰性跳过）。
 
 ---
 
@@ -302,15 +340,16 @@ pcore 渲染桥 / demo 场景），**都不属于内核**。
 
 ## 6. 验收与回归
 
-### 6.1 六套回归（`tests/`）
+### 6.1 七套回归（`tests/`）
 
 ```bash
 export PATH="/d/Support Library/MinGW/MinGW/ucrt64/bin:$PATH"
-for t in test_analytical_upgrade pcore_shape_probe pcore_gjk_sat_fuzz \
+for t in test_analytical_upgrade pcore_surface_field pcore_shape_probe pcore_gjk_sat_fuzz \
          pcore_scene_smoke pcore_gravity pcore_integrator; do
-  W=""; [ "$t" = "test_analytical_upgrade" ] && \
-    W="-Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free"
-  gcc -O2 -std=c11 -Wall -Wextra tests/$t.c sdk/pcore/*.c -Iinclude -Isdk/pcore -lm $W \
+  W=""; case "$t" in test_analytical_upgrade|pcore_surface_field)
+    W="-Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free";; esac
+  I=""; [ "$t" = "pcore_scene_smoke" ] && I="-Iplugins/pcore plugins/pcore/pcore_debug_draw.c"
+  gcc -O2 -std=c11 -Wall -Wextra -Wpedantic tests/$t.c sdk/pcore/*.c $I -Iinclude -Isdk/pcore -lm $W \
       -o build/$t.exe && ./build/$t.exe | tail -2
 done
 ```

@@ -1,14 +1,15 @@
 # PCORE 交接文档（Handoff）
 
-> **最终基线：`6fc8f35`**（三连发收尾）。链：`80e2698` 提交5 收口 → `39fd5f3` 收官纯化
-> → `06b7d99` 提交A 闭式解析快路径 → `a1968a6` 提交B 2×2 块求解 → `6fc8f35` 提交C DBVT。
-> 再往前：
+> **最终基线：本轮扩展（解析地形 + 自定义力场 + 状态接口）**。再往前：`6fc8f35` 三连发收尾
+> （`80e2698` 提交5 收口 → `39fd5f3` 收官纯化 → `06b7d99` 提交A 闭式解析快路径 →
+> `a1968a6` 提交B 2×2 块求解 → `6fc8f35` 提交C DBVT）→
 > `6b5729a` 轨迹探针 → `6132f27` 提交1 射线语义 → `5a74af7` 列场景 →
 > `9b5078d` 提交2' 睡眠审计 → `0d89d37` 提交2 七阶段拆分 → `6694b23` 提交3 剥渲染 →
 > `b745a47` 提交4 物理/几何 bug → `80e2698` 提交5 收口 + `-Wpedantic` →
 > 末尾一笔「收官纯化」（视图尾巴移出内核 + `mass_weight` 笔误）。
 > **状态**：单核性能攻坚四阶段全部完成；真实 bug 组、提交 1~5 全部完成；
-> 主套件 **102 项**、轨迹基线 **1601 行逐位零漂移**、全库 `-Wpedantic` 零告警。
+> 本轮落地两个**可选扩展**（未启用时零开销、零漂移）；
+> 主套件 **102 项 + 专项 56 项**、轨迹基线 **1601 行逐位零漂移**、全库 `-Wpedantic` 两档零告警。
 > **下一轮从 §4「仍未做的」开始**（都是已评估、非阻塞项，没有排期中的必修 bug）。
 > 完整演进账见 `CHANGELOG.md`；模块与接入说明见 `sdk/pcore/README.md`。
 
@@ -83,15 +84,66 @@ A/B：N=1000 −2.5%，N=2000 −3.9%，N=4000 +4.0% —— 在本密集场景�
 ### 1.4 当前审计状态
 
 ```
-六套测试 -O2：      test_analytical_upgrade 102 项全绿；其余五套 0 失败
--O3 -march=native： 六套同样全绿、零告警
-内存账本（--wrap）：alloc == free，净字节 0，未知释放 0
-UBSan trap 全套：   6/6 exit=0（**命令必须带 -Wl,--wrap=...**，见 §5.2 的坑）
-全量 CMake 构建：   零错误零告警（-Wall -Wextra），SDK + base + 5 插件全过
+七套测试 -O2：      test_analytical_upgrade 102 项全绿；pcore_surface_field 56 项全绿；其余五套 0 失败
+-O3 -march=native： 七套同样全绿、零告警（审计目标显式 -fno-fast-math -ffp-contract=off）
+两档条件编译：      PCORE_ENABLE_SURFACE/FIELD 全开 / 全关，均零告警（真编译 -c，不是 -fsyntax-only）
+内存账本（--wrap）：alloc == free，净字节 0，未知释放 0；扩展热路径增量 0 块 / 0 次
+UBSan trap 全套：   8/8 exit=0（**命令必须带 -Wl,--wrap=...**，见 §5.2 的坑）
+全量 CMake 构建：   零错误零告警（-Wall -Wextra -Wpedantic），SDK + base + 5 插件全过
 引擎内 printf：     0
 20 层塔：           1000 步 / 14 迭代 / 20-20 入睡（轨迹与 6132f27 逐位一致）
-物理轨迹：          与 6b5729a 基线逐位一致（731 行）
+物理轨迹：          1601 行逐位零漂移（本轮新增两个模块后仍然 0 行不同）
 ```
+
+### 1.5 本轮（扩展轮）：解析地形 + 自定义力场 + 状态接口
+
+| 文件 | 内容 |
+|---|---|
+| `sdk/pcore/pcore_surface.h/.c` | `y = f(x, z)` 解析高度场地形：定义域谓词、`aabb_func_surface`、球/胶囊/盒/凸包窄相、 march+bisect 射线、`overlap_sphere` |
+| `sdk/pcore/pcore_field.h/.c` | 自定义三维力场池（值内嵌 `PCoreWorld`，`PCORE_MAX_CUSTOM_FIELDS=16`）+ 逐步应用 |
+| `tests/pcore_surface_field.c` | 56 项专项验收（含零分配账本） |
+| `tests/pcore_bench.c` | 新增 `--ext` A/B + 七阶段占比报表 |
+
+**零漂移怎么保住的**：三处都做成"未启用时一行 return / 一个未被走到的分支"——
+`step_integrate` 里的 `pcore_field_apply_all()` 首行是 `active_count == 0 -> return`；
+窄相里地形分支排在 COMPOUND/MESH 之后、CONVEX 之前，世界里没有该形状就永远不会命中；
+`w->sim_time += dt` 不参与任何物理量。实测 1601 行 0 行不同。
+
+**坐标口径（写错会算歪包围盒）**：`func_height/func_grad/func_domain` 收**世界** x,z，返回**世界** y；
+`local_aabb` 是**相对刚体位置**的裁剪矩形（x/z 为水平矩形，y 为可接受高度带）。
+地形刚体放在原点时两者重合。这就是为什么不能复用对称的 `aabb_oriented`。
+
+**踩到并修掉的两件事**：
+
+1. **FMA 合并会打翻 ulp 敏感的验收项。** CMake 的 Release 档是 `-O3 -march=native -ffast-math`，
+   而 `-std=gnu11` 默认 `-ffp-contract=fast`。实测：同一个二进制，只把 `-ffp-contract=fast` 换成 `off`，
+   「长板偏心载荷不翻倒（8 迭代）」就从 FAIL 变 PASS。已给审计目标显式加 `-O2 -fno-fast-math -ffp-contract=off`
+   （这是本轮之前就存在的构建配置问题，不是扩展引入的）。
+2. **`-fsyntax-only` 不会报 `-Wunused-function`。** 用它检查"两档零告警"会漏掉
+   条件编译关掉后闲置的静态函数（`area_surface` 就是这么漏过去的）。检查告警必须真 `-c`。
+
+**发现的一个模型边界（不是 bug，别去"修"）**：球体以静止姿态落在斜坡上时，冲量式摩擦会把它
+锁成静平衡（无相对滑移 → 无摩擦冲量 → 无滚动力矩），于是它既不下滑也不入睡，直到速度阈值满足后睡死。
+`mu > tanθ` 时这是**正确的静摩擦行为**；「球在斜面上会滚下去」需要滚动约束，不在当前模型里。
+测试里用 `mu = 0` + 线性阻力来验"沿曲面滑到波谷"，并在代码里写明了原因。
+
+**扩展的 A/B 与热点（2000 体，60 帧，dt=1/120，8 迭代，5 轮交叉中位数）**：
+
+| 场景 | ms/帧 | FPS | 相对 (A) |
+|---|---|---|---|
+| (A) 原纯刚体场景（2048 三角网格地形 + 混合堆） | 12.70 | 78.7 | — |
+| (B) 解析波形地形（`domain_fn` 菱形裁剪）+ 4 个三维力场，只算步进 | 26.38 | 37.9 | +13.68 ms / **2.08×** |
+| (A) 20000 条射线（同一批射线） | 19.50 | 51.3 | 0.98 µs/ray，20000/20000 命中 |
+| (B) 20000 条射线 | 89.08 | 11.2 | 4.46 µs/ray，1169083/1200000 命中（2.6% 打成裁剪空洞） |
+| (B) 合计 | 114.2 | 8.8 | +105.1 ms / **9.0×** |
+
+七阶段占比（(B)）：`vel_solver 45.7%` ← **热点**、`narrowphase 38.8%`、`pos_solver 13.6%`、
+`integrate 1.5%`、`sleep 0.3%`、`broadphase 0.14%`、`gravity 0.00%`。
+(A) 对照：`vel_solver 46.3%`、`narrowphase 27.2%`、`pos_solver 23.8%`。
+**结论**：扩展把成本主要压在窄相（27.2% → 38.8%，因为同规模下流形从 1633 涨到 4206：
+地形让 1979 个刚体各自多一条接触，而原场景的墙把 1528 个体压成更少的接触对），
+但**最高热点仍然是速度求解器**，与扩展无关。
+射线批次在 `pcore_world_step` 之外，所以七阶段表里看不到它——报表里单独列 µs/ray，不合并进占比。
 
 ---
 
@@ -211,31 +263,36 @@ SAP 配对枚举 65~71% | 几何检测 21% | 流形合并/刷新 4~10% | sep_cac
 
 ## 5. 验收规范（每次开工前 + 收尾后都必须跑）
 
-### 5.1 六套回归
+### 5.1 七套回归
 ```bash
 export PATH="/d/Support Library/MinGW/MinGW/ucrt64/bin:$PATH"
-for t in test_analytical_upgrade pcore_shape_probe pcore_gjk_sat_fuzz \
+for t in test_analytical_upgrade pcore_surface_field pcore_shape_probe pcore_gjk_sat_fuzz \
          pcore_scene_smoke pcore_gravity pcore_integrator; do
-  W=""; [ "$t" = "test_analytical_upgrade" ] && \
-    W="-Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free"
-  gcc -O2 -std=c11 -Wall -Wextra tests/$t.c sdk/pcore/*.c -Iinclude -Isdk/pcore -lm $W \
+  W=""; case "$t" in test_analytical_upgrade|pcore_surface_field)
+    W="-Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free";; esac
+  I=""; [ "$t" = "pcore_scene_smoke" ] && I="-Iplugins/pcore plugins/pcore/pcore_debug_draw.c"
+  gcc -O2 -std=c11 -Wall -Wextra -Wpedantic tests/$t.c sdk/pcore/*.c $I -Iinclude -Isdk/pcore -lm $W \
       -o build/$t.exe && ./build/$t.exe | tail -2
 done
+# 期望：102 项 / 56 项 / 五套 failures: 0
 ```
 
 ### 5.2 UBSan trap 全套
 ```bash
 mkdir -p build/ubsan
-for t in test_analytical_upgrade pcore_shape_probe pcore_gjk_sat_fuzz \
-         pcore_scene_smoke pcore_gravity pcore_integrator; do
-  # test_analytical_upgrade 自己定义 __wrap_malloc/calloc/realloc/free，
+for t in test_analytical_upgrade pcore_surface_field pcore_shape_probe pcore_gjk_sat_fuzz \
+         pcore_scene_smoke pcore_gravity pcore_integrator pcore_trajectory; do
+  # 两个账本套件自己定义 __wrap_malloc/calloc/realloc/free，
   # 漏传 --wrap 会 undefined reference to __real_malloc（exit=127），别当成 UBSan 挂了
-  W=""; [ "$t" = "test_analytical_upgrade" ] && \
-    W="-Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free"
+  W=""; case "$t" in test_analytical_upgrade|pcore_surface_field)
+    W="-Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free";; esac
+  I=""; [ "$t" = "pcore_scene_smoke" ] && I="-Iplugins/pcore plugins/pcore/pcore_debug_draw.c"
+  A=""; [ "$t" = "pcore_trajectory" ] && A="--check tests/baselines/trajectory_baseline.txt"
   gcc -O1 -g -std=c11 -fsanitize=undefined -fsanitize-undefined-trap-on-error \
-      -Iinclude -Isdk/pcore tests/$t.c sdk/pcore/*.c -lm $W -o build/ubsan/$t.exe && ./build/ubsan/$t.exe
+      -Iinclude -Isdk/pcore tests/$t.c sdk/pcore/*.c $I -lm $W -o build/ubsan/$t.exe && ./build/ubsan/$t.exe $A
   echo "$t exit=$?"
 done
+# 一条命令的全套：cmake --build build --target ubsan_check（已包含上述 8 套 + 轨迹 --check）
 ```
 
 ### 5.3 基准（**必须同 `--frames`、≥4 轮交叉取中位数**）
@@ -243,6 +300,8 @@ done
 gcc -O2 -std=c11 -DPCORE_MAX_BODIES=4096 tests/pcore_bench.c sdk/pcore/*.c \
     -Iinclude -Isdk/pcore -lm -o build/bench.exe
 ./build/bench.exe --n 1000 1500 2000 3000 4000 --frames 200
+# 扩展 A/B + 七阶段占比（解析地形 + 4 个力场 + 20000 射线/帧）
+./build/bench.exe --ext --n 2000 --frames 60 --rays 20000
 # 对照树（干净 A/B，流形数必须逐规模一致才说明场景没变）
 rm -rf build/wt_base && mkdir -p build/wt_base && git archive <commit> | tar -x -C build/wt_base
 ```

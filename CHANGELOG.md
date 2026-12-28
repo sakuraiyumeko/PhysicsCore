@@ -13,8 +13,72 @@
 - **性能优化**：有 A/B 数据支撑
 - **已证伪并回滚**：做过、测过、净收益不够或有更好方案，已撤销
 
-每轮验收的固定四项：六套回归（含内存账本）、UBSan trap、
-`traj --check` 逐位零漂移、`-Wall -Wextra`（末轮起 `-Wpedantic`）零告警。
+每轮验收的固定四项：七套回归（含内存账本）、UBSan trap、
+`traj --check` 逐位零漂移、`-Wall -Wextra -Wpedantic` 零告警。
+
+---
+
+## 扩展轮 · 解析函数地形 + 自定义三维力场 + 状态接口 —— **新增特性**
+
+### `pcore_surface.h/.c`：`y = f(x, z)` 解析高度场地形
+
+**问题**：想要"用一条数学公式定义地形"（Desmos 风格），现在只能先把公式烘成三角网格
+（2048 三角 = 一次 100 KB 级分配 + BVH 构建），而且改一个系数就要重建。
+
+**内容**：新增形状 `PCORE_SHAPE_FUNC_SURFACE = 6`，资产里只存三个回调 + 一个局部矩形：
+
+```c
+typedef double (*PCoreSurfaceHeightFn)(double x, double z, void* ctx);
+typedef void   (*PCoreSurfaceGradFn)(double x, double z, double* dhdx, double* dhdz, void* ctx);
+typedef bool   (*PCoreSurfaceDomainFn)(double x, double z, void* ctx); /* 不等式裁剪，NULL = 整矩形 */
+```
+
+- **零分配**：没有顶点/三角形/BVH，建一块地形 = 占用一个 shape 槽位。
+- **定义域是谓词**：`{0<x<1, 0<z<1}` 或 `{x²+z²<4}` 都能直接写，不是包围盒近似。
+- **专用 AABB op** `aabb_func_surface`：非对称 `local_aabb + pos + PCORE_AABB_MARGIN`；
+  复用对称的 `aabb_oriented` 会把 `{0<x<1}` 这类定义域算歪。
+- **窄相优先级**：排在 COMPOUND/MESH 之后、**CONVEX 之前**，否则凸包×地形会被 GJK/EPA 吃掉
+  （对着一个无内部的高度场做 EPA 没有意义）。法线一律 `body_a -> body_b`。
+- **球/胶囊**用水平投影 + 法向距离，带崖边夹紧兜底（球心刚越过矩形但还探出去时不至于一下失去支撑）；
+  **盒/凸包**逐顶点测局部切平面穿透，再 `pcore_pair_prune_points` 剪到 4 点；
+  **复合体**走现有子形状递归。
+- **射线**：AABB slab 得 `[t0,t1]` → 自适应步长（间距 = 1/4 局部特征尺寸，32~1024 采样）
+  找 `y(t) - f(x,z)` 的 **+ → −** 翻转（两端点都必须在域内）→ 二分至 1e-10 m → 二次校验域 + 解析法线。
+  单面语义：从下方往上不命中。
+- 地形不可旋转（`set_rotation` 直接忽略）、不可改质量（`set_mass` 拒绝）、挂上刚体时 mass 强制 0。
+
+### `pcore_field.h/.c`：用户自定义三维空间力场
+
+`F = f(body_id, pos, vel, mass, sim_time, ctx)`，最多 16 个槽位，**值内嵌 `PCoreWorld`**：
+
+- 惰性跳过：`pcore_field_apply_all()` 首行 `active_count == 0 -> return`，没注册力场时热路径代价是一次比较。
+- `layer_mask` 与刚体 `category_bits` 相与：同一世界里可以只推一部分刚体。
+- 休眠体按 `vel = 0` 求值，力超过 `PCORE_FORCE_WAKE_EPS_SQ` 就自动唤醒（否则"力加了但不动"）。
+- `w->sim_time` 每（子）步 `+= dt`，`world_init` 清零；传给回调的是**仿真时间**，与墙钟无关，可重现。
+
+### 状态读写接口
+
+| 接口 | 语义 |
+|---|---|
+| `pcore_sdk_set_position` | 四件事一起做：pos + AABB + **DBVT 叶节点**（下一帧才同步等于查询命中旧位置）、唤醒、删旧流形 + 清分离轴缓存 + `sleep_audit_dirty` |
+| `pcore_sdk_get_velocity` | 线速度 `mom/mass` + 世界系角速度 `I⁻¹L`；静态/休眠体返回零，`NULL` 输出合法 |
+| `pcore_sdk_set_angular_momentum` | 写角动量，非零时唤醒 |
+
+### 验收与实测
+
+- 专项套件 `tests/pcore_surface_field.c` **56 项**全绿（UC: 波谷静止高度误差 2e-4 m、
+  射线对齐解析高度 4.4e-11 m、力场对齐**离散映射精确闭式解** 5.8e-12、热路径堆分配增量 **0**）。
+- **零漂移**：1601 行轨迹 **0 行不同**（两个开关全关时也逐位一致）。
+- 两档条件编译（全开 / 全关）`-Wpedantic` 零告警；UBSan trap 8/8 绿。
+- `bench --ext`：2000 体 5 轮中位数——(A) 12.70 ms/帧 ;(B) 步进 26.38 ms（**2.08×**）;
+  (B)+(2万射线) 114.2 ms（9.0×）；七阶段热点仍是 `vel_solver` 45.7%（窄相 27.2%→38.8%）。
+
+### 修正的构建配置（本轮之前就存在）
+
+审计目标跑在 `-O3 -march=native -ffast-math` 下本来就有一项失败：「长板偏心载荷不翻倒」
+（8 迭代）载到边缘。定位到罪魁是 `-std=gnu11` 默认的 **FMA 合并**（`-ffp-contract=fast`），
+单个 ulp 的重结合就够翻盘；已给审计目标显式加 `-O2 -fno-fast-math -ffp-contract=off`。
+另：`-fsyntax-only` **不会**报 `-Wunused-function`，用它查"两档零告警"会漏（`area_surface` 就是这么漏的）。
 
 ---
 

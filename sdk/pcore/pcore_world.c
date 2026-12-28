@@ -1,4 +1,5 @@
 #include "pcore_world.h"
+#include "pcore_field.h"
 #include "pcore_single.h"
 #include "pcore_gravity.h"
 #include "pcore_pair.h"
@@ -10,6 +11,7 @@
 #include "pcore_math.h"
 #include "pcore_platform.h"
 #include "pcore_shape.h"
+#include "pcore_surface.h"
 
 
 /* The clock always goes through the platform layer (pcore_platform.h): QPC / CLOCK_MONOTONIC /
@@ -1111,6 +1113,11 @@ void pcore_world_init(PCoreWorld *w, double gravity, double medium_density)
     w->gravity = gravity;
     w->medium_density = medium_density;
     pcore_gravity_reset(w);
+    /* Simulated time restarts with the world; custom force fields see the new clock from frame 1 */
+    w->sim_time = 0.0;
+#if PCORE_ENABLE_FIELD
+    pcore_field_reset(w);
+#endif
     /* initial state of the persistent manifold pool and the persistent SAP */
     w->contacts.manifolds = w->contacts.pool;
     w->contacts.count = 0;
@@ -1177,8 +1184,14 @@ int pcore_world_add_body_with_shape(PCoreWorld *w, int shape_id, Vec3 pos, doubl
     b->mask_bits = PCORE_ALL_BITS_MASK;
     b->pos = pos;
     b->rot = (Quat){1.0, 0.0, 0.0, 0.0};
-    // triangle meshes are forced to act as static immovable surfaces (mass = 0)
-    b->mass = (s->type == PCORE_SHAPE_MESH) ? 0.0 : mass;
+    // triangle meshes and analytic height fields are forced to act as static immovable surfaces (mass = 0)
+    b->mass = (s->type == PCORE_SHAPE_MESH ||
+#if PCORE_ENABLE_SURFACE
+               s->type == PCORE_SHAPE_FUNC_SURFACE ||
+#endif
+               false)
+                  ? 0.0
+                  : mass;
     b->radius = s->radius;
     b->half_extents = s->half_extents;
     pcore_shape_update_inertia(b);
@@ -1560,9 +1573,14 @@ void pcore_world_set_mass(PCoreWorld *w, int body_id, double mass)
     if (!w || body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
         return;
     PCoreBody *b = &w->bodies[body_id];
-    /* Policy: triangle meshes are always static surfaces, mass changes are refused (a semantic constraint, not shape dispatch) */
+    /* Policy: triangle meshes and analytic height fields are always static surfaces, mass changes
+       are refused (a semantic constraint, not shape dispatch) */
     if (b->shape == PCORE_SHAPE_MESH)
         return;
+#if PCORE_ENABLE_SURFACE
+    if (b->shape == PCORE_SHAPE_FUNC_SURFACE)
+        return;
+#endif
     if (mass != b->mass)
     {
         /* A mass jump changes inertia and gravity response, so it must wake; the 0 -> positive
@@ -1580,6 +1598,13 @@ void pcore_world_set_rotation(PCoreWorld *w, int body_id, Quat rot)
 {
     if (!w || body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
         return;
+#if PCORE_ENABLE_SURFACE
+    /* An analytic terrain has no meaningful orientation: the callbacks are defined in world space
+       and the domain rectangle is axis aligned, so rotating it would silently shear the domain
+       instead of rotating the surface. Refused explicitly rather than half-applied. */
+    if (w->bodies[body_id].shape == PCORE_SHAPE_FUNC_SURFACE)
+        return;
+#endif
     double n = sqrt(rot.w * rot.w + rot.x * rot.x + rot.y * rot.y + rot.z * rot.z);
     if (n <= PCORE_EPSILON)
         return;
@@ -1597,6 +1622,61 @@ void pcore_world_set_rotation(PCoreWorld *w, int body_id, Quat rot)
     /* rotating a support surface away leaves the sleeping islands on top of it with no path to ground */
     w->islands.sleep_audit_dirty = true;
 }
+/* Teleport. Four things must happen together or the body keeps living in its old pose for one
+   more frame:
+     1. position + AABB, then the DBVT leaf (queries must hit the new spot immediately, not after
+        the next step's sync),
+     2. wake: a sleeping body still has stale zeroed momentum and would ignore the move,
+     3. drop the manifolds recorded for the old pose (their anchors and warm-start impulses now
+        describe a contact that no longer exists),
+     4. drop the separation-axis cache entries, otherwise a cached "these two are apart" axis can
+        suppress a brand-new contact at the destination for a frame.
+   sleep_audit_dirty because removing support from under a sleeping island must be re-audited. */
+void pcore_world_set_position(PCoreWorld *w, int body_id, Vec3 pos)
+{
+    if (!w || body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
+        return;
+    PCoreBody *b = &w->bodies[body_id];
+    b->pos = pos;
+    pcore_shape_update_aabb(b);
+    pcore_world_dbvt_sync(w);
+    if (b->mass > 0.0)
+    {
+        b->sleeping = false;
+        b->sleep_timer = 0.0;
+    }
+    w->islands.sleep_audit_dirty = true;
+    manifold_remove_body(w, body_id);
+    sep_cache_clear_body(w, body_id);
+}
+
+Vec3 pcore_world_get_angular_velocity(const PCoreWorld *w, int body_id)
+{
+    if (!w || body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
+        return (Vec3){0.0, 0.0, 0.0};
+    const PCoreBody *b = &w->bodies[body_id];
+    if (b->mass <= 0.0 || b->sleeping)
+        return (Vec3){0.0, 0.0, 0.0};
+    Vec3 axes[AX_DIM];
+    pcore_single_quat_axes(b->rot, axes);
+    return pcore_single_ang_vel(b, axes);
+}
+
+void pcore_world_set_angular_momentum(PCoreWorld *w, int body_id, Vec3 ang_mom)
+{
+    if (!w || body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
+        return;
+    PCoreBody *b = &w->bodies[body_id];
+    b->ang_mom = ang_mom;
+    /* Same rule as set_momentum: writing a non-zero angular momentum is writing a spin, and a
+       sleeping body would simply swallow it. */
+    if (b->mass > 0.0 && v3_len_sq(ang_mom) > 0.0)
+    {
+        b->sleeping = false;
+        b->sleep_timer = 0.0;
+    }
+}
+
 void pcore_world_set_collision_filter(PCoreWorld *w, int body_id, uint32_t category_bits, uint32_t mask_bits)
 {
     if (!w || body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
@@ -1746,6 +1826,12 @@ static void step_integrate(PCoreWorld *w, double dt, PCoreProfCtx *pc)
     /* Policy queries are loop invariants, hoisted out of the loop (once per frame, no indirect call per body) */
     const double uniform_g = ops->uniform_g(w);
     const bool advance_pos = ops->advance_position(w);
+    /* Custom 3D force fields (stage B): accumulated into b->force before the closed form, so a
+       field force rides the same exponential / constant-acceleration solution as gravity.
+       One compare-and-return when nothing is registered -> bit-identical to the old path. */
+#if PCORE_ENABLE_FIELD
+    pcore_field_apply_all(w);
+#endif
     /* Stage B: uniform gravity / external forces / damping / rotation / CCD / collisions and constraints */
 
     for (int i = 0; i < w->body_count; ++i)
@@ -2245,6 +2331,10 @@ void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
         return;
     if (solver_iterations < PCORE_MIN_SOLVER_ITERS)
         solver_iterations = PCORE_MIN_SOLVER_ITERS;
+
+    /* Simulated time advances by dt once per (sub)step; world time never goes backwards, so
+       time-varying force fields stay reproducible from the step schedule alone. */
+    w->sim_time += dt;
 
     PCoreProfCtx pc;
     pc.enabled = w->stats.enabled;

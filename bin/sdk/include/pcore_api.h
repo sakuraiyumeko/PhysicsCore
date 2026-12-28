@@ -31,16 +31,17 @@ typedef struct {
     PCoreVec3 max;
 } PCoreAABBInfo;
 
-/* 可插拔内存分配器。user 会原样传回两个钩子。
-   只提供 alloc / free：引擎的堆分配只有"建时一次分配、销毁时整块释放"一种形态，
-   没有任何路径需要原地扩容（新增一个永远不被调用的 realloc 只会变成死 API）。 */
+/* Pluggable memory allocator. user is passed back verbatim to both hooks.
+   Only alloc / free: every engine heap allocation is "alloc once at build, free the whole block at
+   destroy"; nothing ever needs to grow in place (an unused realloc would only be dead API). */
 typedef struct {
     void* user;
     void* (*alloc)(void* user, size_t size);
     void  (*free)(void* user, void* ptr);
 } PCoreAllocatorSpec;
 
-/* 单调微秒时钟钩子：返回递增的微秒数（值本身无绝对意义，只看差）。 */
+/* Monotonic microsecond clock hook: returns increasing microseconds (absolute value is meaningless,
+   only deltas matter). */
 typedef double (*PCoreClockFn)(void* ctx);
 
 typedef struct {
@@ -62,29 +63,29 @@ typedef struct {
     double distance;
 } PCoreRayHitInfo;
 
-/* 一个刚体的可绘制部件。复合体会被拆成多个部件，各自带自己的局部位置。
-   points/edges 指向 SDK 内部数据，在对应形状被销毁前一直有效，不要 free。 */
+/* One drawable part of a rigid body. A compound is split into several parts, each with its own local position.
+   points/edges point into SDK-owned data, valid until that shape is destroyed - do not free. */
 typedef struct {
-    int shape;            /* 0 球 / 1 盒 / 2 胶囊 / 4 凸包 */
-    PCoreVec3 local_pos;  /* 相对父体（单体恒为 0） */
-    PCoreVec3 half_ext;   /* 球/盒/胶囊用 */
-    const double* points; /* 3 * point_count，部件局部坐标；非凸包为 NULL */
+    int shape;            /* 0 sphere / 1 box / 2 capsule / 4 convex hull */
+    PCoreVec3 local_pos;  /* relative to the parent body (always 0 for single bodies) */
+    PCoreVec3 half_ext;   /* used by sphere/box/capsule */
+    const double* points; /* 3 * point_count, part-local coords; NULL unless convex */
     int point_count;
-    const int* edges;     /* 2 * edge_count，顶点索引；非凸包为 NULL */
+    const int* edges;     /* 2 * edge_count, vertex indices; NULL unless convex */
     int edge_count;
 } PCoreRenderPart;
 
 // World lifecycle & stepping
 PCORE_API PCoreWorld* pcore_sdk_create_world(double gravity, double medium_density);
-/* 带自定义内存分配器构造世界：spec 为 NULL 等同 pcore_sdk_create_world。
-   世界内部所有堆分配（形状顶点/平面、网格三角形与 BVH、惰性调试棱表）
-   以及 PCoreWorld 自身都走这三个钩子；alloc / free 必须同时给。 */
+/* Create a world with a custom memory allocator: spec == NULL is the same as pcore_sdk_create_world.
+   Every heap allocation inside the world (shape vertices/planes, mesh triangles and BVH, lazy debug
+   edge tables) plus PCoreWorld itself goes through these hooks; alloc / free must both be given. */
 PCORE_API PCoreWorld* pcore_sdk_create_world_ex(double gravity, double medium_density,
                                                const PCoreAllocatorSpec* allocator);
 PCORE_API void        pcore_sdk_world_init(PCoreWorld* w, double gravity, double medium_density);
 PCORE_API void        pcore_sdk_destroy_world(PCoreWorld* w);
 PCORE_API void        pcore_sdk_step(PCoreWorld* w, double dt, int sub_steps, int solver_iterations);
-/* 注入单调微秒时钟（剖析器用）。now_us 为 NULL 则回到平台默认。 */
+/* Inject a monotonic microsecond clock (for the profiler). now_us == NULL falls back to the platform default. */
 PCORE_API void        pcore_sdk_set_clock(PCoreWorld* w, PCoreClockFn now_us, void* ctx);
 
 // Per-world material & surface interaction tables
@@ -154,14 +155,14 @@ PCORE_API void pcore_sdk_set_gravity_source_mu(PCoreWorld* w, int source_idx, do
 PCORE_API void pcore_sdk_set_gravity_softening(PCoreWorld* w, double softening);
 PCORE_API void pcore_sdk_set_circular_orbit(PCoreWorld* w, int body_id, int source_idx);
 
-// Shared Collision Shape & Mesh Assets
+// Shared Collision Shape, Mesh Assets
 PCORE_API int  pcore_sdk_create_sphere_shape(PCoreWorld* w, double radius);
 PCORE_API int  pcore_sdk_create_box_shape(PCoreWorld* w, PCoreVec3 half_extents);
 PCORE_API int  pcore_sdk_create_capsule_shape(PCoreWorld* w, double radius, double half_height);
 PCORE_API int  pcore_sdk_create_mesh_shape(PCoreWorld* w, const PCoreVec3* vertices, int vertex_count, const int* indices, int index_count);
 PCORE_API int  pcore_sdk_create_convex_shape(PCoreWorld* w, const PCoreVec3* vertices, int vertex_count);
 PCORE_API int  pcore_sdk_create_compound_shape(PCoreWorld* w, const int* child_shape_ids, const PCoreVec3* local_positions, const double* weights, int child_count);
-/* 带子形状朝向（PCoreQuat，可为 NULL = 全部单位四元数）。零四元数内部退化为单位四元数。 */
+/* With child orientations (PCoreQuat, may be NULL = all identity). Zero quaternions degrade to identity inside. */
 PCORE_API int  pcore_sdk_create_compound_shape_ex(PCoreWorld* w, const int* child_shape_ids, const PCoreVec3* local_positions,
                                                   const PCoreQuat* local_rotations, const double* weights, int child_count);
 PCORE_API bool pcore_sdk_destroy_shape(PCoreWorld* w, int shape_id);
@@ -170,6 +171,44 @@ PCORE_API bool pcore_sdk_destroy_shape(PCoreWorld* w, int shape_id);
 PCORE_API int  pcore_sdk_add_body_with_shape(PCoreWorld* w, int shape_id, PCoreVec3 pos, double mass, int mat_id);
 PCORE_API bool pcore_sdk_remove_body(PCoreWorld* w, int body_id);
 PCORE_API bool pcore_sdk_remove_joint(PCoreWorld* w, int joint_id);
+
+// Direct state read/write (teleport / velocity introspection)
+/* Teleport. Updates the AABB and the query tree immediately, wakes the body, and drops every
+   contact / separation-axis cache entry recorded for the old pose, so the next raycast already
+   sees the new position and the next solve does not push the body out of a stale contact. */
+PCORE_API void pcore_sdk_set_position(PCoreWorld* w, int body_id, PCoreVec3 pos);
+/* Read-only velocities. Linear = momentum / mass, angular = I^-1 * L in world space.
+   Static bodies and sleeping bodies report zero (a sleeping island has no velocity by definition).
+   Either output pointer may be NULL. Returns false for an invalid body id. */
+PCORE_API bool pcore_sdk_get_velocity(const PCoreWorld* w, int body_id, PCoreVec3* out_lin_vel, PCoreVec3* out_ang_vel);
+/* Sets world-space angular momentum (I^-1 * L); a non-zero value wakes the body. */
+PCORE_API void pcore_sdk_set_angular_momentum(PCoreWorld* w, int body_id, PCoreVec3 ang_mom);
+
+// Analytic function surface terrain: y = f(x, z), Y up
+/* Height callback. Receives **world** (x, z) and returns the **world** y of the sheet.
+   grad_fn may be NULL (engine falls back to a central difference, step 1e-5 m).
+   domain_fn is the inequality predicate (true = on the surface, false = clipped hole); NULL means
+   the whole rectangle is valid. bounds_min / bounds_max are the local clip rectangle:
+   x/z relative to the body position, y the accepted height band relative to the body position.
+   Surfaces are always static (mass forced to 0) and cannot be rotated. */
+typedef double (*PCoreSurfaceHeightFn)(double x, double z, void* ctx);
+typedef void   (*PCoreSurfaceGradFn)(double x, double z, double* out_dhdx, double* out_dhdz, void* ctx);
+typedef bool   (*PCoreSurfaceDomainFn)(double x, double z, void* ctx);
+PCORE_API int  pcore_sdk_create_func_surface_shape(PCoreWorld* w, PCoreSurfaceHeightFn height_fn,
+                                                  PCoreSurfaceGradFn grad_fn, PCoreSurfaceDomainFn domain_fn,
+                                                  void* ctx, PCoreVec3 bounds_min, PCoreVec3 bounds_max);
+
+// Custom 3D spatial force fields
+/* F(body_id, pos, vel, mass, sim_time, ctx) -> force [N]. Applied to every awake/active dynamic
+   body whose category_bits intersect layer_mask. A field force above the wake threshold wakes a
+   sleeping body, so "field on, nothing moves" cannot happen. sim_time is accumulated simulation
+   time (cleared by world init), never wall-clock. */
+typedef PCoreVec3 (*PCoreForceFieldFn)(int body_id, PCoreVec3 pos, PCoreVec3 vel, double mass, double sim_time, void* ctx);
+/* Returns the field id (>= 0), or -1 when the 16 slots are full. */
+PCORE_API int  pcore_sdk_add_force_field(PCoreWorld* w, PCoreForceFieldFn fn, void* ctx, uint32_t layer_mask);
+PCORE_API bool pcore_sdk_remove_force_field(PCoreWorld* w, int field_id);
+/* Drops every field; the stepping hot path then returns on its first compare again. */
+PCORE_API void pcore_sdk_clear_force_fields(PCoreWorld* w);
 
 #ifdef __cplusplus
 }

@@ -41,8 +41,29 @@ typedef enum
     PCORE_SHAPE_CAPSULE = 2,
     PCORE_SHAPE_MESH = 3,
     PCORE_SHAPE_CONVEX = 4,
-    PCORE_SHAPE_COMPOUND = 5
+    PCORE_SHAPE_COMPOUND = 5,
+    /* Analytic height field y = f(x, z). The value is a permanent part of the ABI even when
+       PCORE_ENABLE_SURFACE is 0: the enum is what callers pass around, and renumbering it
+       later would silently turn a "terrain" into something else. With the switch off the
+       dispatch table for this slot stays empty, so such a body simply never collides. */
+    PCORE_SHAPE_FUNC_SURFACE = 6
 } PCoreShape;
+
+#if PCORE_ENABLE_SURFACE
+/* --- analytic surface callbacks, internal (double x, z) flavour ---
+   Public header exposes the same three signatures under different names
+   (PCoreSurfaceHeightFn / ...GradFn / ...DomainFn), because the SDK boundary never hands out
+   internal types. Height is the **world-space** y at world (x, z); the domain predicate returns
+   true when that point is part of the surface (false = hole / clipped away). */
+typedef double (*PCoreSurfaceHeightHook)(double x, double z, void *ctx);
+typedef void (*PCoreSurfaceGradHook)(double x, double z, double *out_dhdx, double *out_dhdz, void *ctx);
+typedef bool (*PCoreSurfaceDomainHook)(double x, double z, void *ctx);
+#endif
+
+/* The custom force-field slot / pool types live in pcore_field.h: they are that module's own
+   PODs, and PCoreWorld (pcore_world.h) reaches them by including it. Same for the surface
+   callbacks below -- they have to sit next to PCoreShapeAsset because the asset embeds them,
+   and pcore_surface.h already includes this header (the reverse would be a cycle). */
 
 typedef struct
 {
@@ -102,7 +123,21 @@ typedef struct PCoreShapeAsset
     int convex_plane_count;
     PCoreCompoundChild children[PCORE_MAX_COMPOUND_CHILDREN];
     int child_count;
+    /* Local bounding box. Meaning is per shape kind: for the symmetric primitives it is the
+       box around the origin, and for FUNC_SURFACE it is the **asymmetric** domain rectangle
+       (x/z form the horizontal clip rectangle relative to the body position, y the accepted
+       height band relative to the body position). That is exactly why the surface needs its
+       own AABB op instead of reusing aabb_oriented. */
     PCoreAABB local_aabb;
+#if PCORE_ENABLE_SURFACE
+    /* Analytic height field payload (only meaningful when type == PCORE_SHAPE_FUNC_SURFACE).
+       func_height is mandatory; func_grad == NULL falls back to a central difference with
+       PCORE_SURFACE_FD_STEP; func_domain == NULL means the whole rectangle is valid. */
+    PCoreSurfaceHeightHook func_height;
+    PCoreSurfaceGradHook func_grad;
+    PCoreSurfaceDomainHook func_domain;
+    void *func_ctx;
+#endif
 } PCoreShapeAsset;
 
 typedef struct

@@ -1,6 +1,8 @@
 #include "pcore_api.h"
+#include "pcore_field.h"
 #include "pcore_platform.h"
 #include "pcore_query.h"
+#include "pcore_surface.h"
 #include "pcore_world.h"
 #include <string.h>
 
@@ -437,6 +439,93 @@ PCORE_API bool pcore_sdk_remove_joint(PCoreWorld *w, int joint_id)
 PCORE_API int pcore_sdk_create_convex_shape(PCoreWorld *w, const PCoreVec3 *vertices, int vertex_count)
 {
     return pcore_world_create_convex_shape(w, (const Vec3 *)vertices, vertex_count);
+}
+
+PCORE_API void pcore_sdk_set_position(PCoreWorld *w, int body_id, PCoreVec3 pos)
+{
+    pcore_world_set_position(w, body_id, to_v3(pos));
+}
+
+PCORE_API bool pcore_sdk_get_velocity(const PCoreWorld *w, int body_id, PCoreVec3 *out_lin_vel, PCoreVec3 *out_ang_vel)
+{
+    if (!w || body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
+        return false;
+    const PCoreBody *b = &w->bodies[body_id];
+    bool has_vel = (b->mass > 0.0 && !b->sleeping);
+    if (out_lin_vel)
+    {
+        *out_lin_vel = has_vel ? (PCoreVec3){b->mom.x / b->mass, b->mom.y / b->mass, b->mom.z / b->mass}
+                               : (PCoreVec3){0.0, 0.0, 0.0};
+    }
+    if (out_ang_vel)
+    {
+        Vec3 av = pcore_world_get_angular_velocity(w, body_id);
+        *out_ang_vel = (PCoreVec3){av.x, av.y, av.z};
+    }
+    return true;
+}
+
+PCORE_API void pcore_sdk_set_angular_momentum(PCoreWorld *w, int body_id, PCoreVec3 ang_mom)
+{
+    pcore_world_set_angular_momentum(w, body_id, to_v3(ang_mom));
+}
+
+PCORE_API int pcore_sdk_create_func_surface_shape(PCoreWorld *w, PCoreSurfaceHeightFn height_fn,
+                                                 PCoreSurfaceGradFn grad_fn, PCoreSurfaceDomainFn domain_fn,
+                                                 void *ctx, PCoreVec3 bounds_min, PCoreVec3 bounds_max)
+{
+#if PCORE_ENABLE_SURFACE
+    /* The public typedefs and the internal hooks have identical signatures, only the names differ
+       (boundary isolation rule), so the assignment needs no cast. */
+    return pcore_surface_create_shape(w, height_fn, grad_fn, domain_fn, ctx, to_v3(bounds_min), to_v3(bounds_max));
+#else
+    (void)w;
+    (void)height_fn;
+    (void)grad_fn;
+    (void)domain_fn;
+    (void)ctx;
+    (void)bounds_min;
+    (void)bounds_max;
+    return -1; /* built without PCORE_ENABLE_SURFACE */
+#endif
+}
+
+/* Adapter for the one place where the public/internal split really does need a cast:
+   PCoreVec3 and Vec3 are two distinct (but layout-identical) struct types, so the two function
+   pointer types are formally incompatible. The cast is applied once, at registration, through
+   void(*)(void) to keep -Wcast-function-type quiet; the hot path pays nothing. */
+PCORE_API int pcore_sdk_add_force_field(PCoreWorld *w, PCoreForceFieldFn fn, void *ctx, uint32_t layer_mask)
+{
+#if PCORE_ENABLE_FIELD
+    PCoreForceFieldHook hook = (PCoreForceFieldHook)(void (*)(void))fn;
+    return pcore_field_add(w, hook, ctx, layer_mask);
+#else
+    (void)w;
+    (void)fn;
+    (void)ctx;
+    (void)layer_mask;
+    return -1; /* built without PCORE_ENABLE_FIELD */
+#endif
+}
+
+PCORE_API bool pcore_sdk_remove_force_field(PCoreWorld *w, int field_id)
+{
+#if PCORE_ENABLE_FIELD
+    return pcore_field_remove(w, field_id);
+#else
+    (void)w;
+    (void)field_id;
+    return false;
+#endif
+}
+
+PCORE_API void pcore_sdk_clear_force_fields(PCoreWorld *w)
+{
+#if PCORE_ENABLE_FIELD
+    pcore_field_clear(w);
+#else
+    (void)w;
+#endif
 }
 
 PCORE_API int pcore_sdk_create_compound_shape(PCoreWorld *w, const int *child_shape_ids, const PCoreVec3 *local_positions, const double *weights, int child_count)

@@ -221,4 +221,40 @@
 #define PCORE_BVH_STACK_SIZE 64    /* fixed traversal stack depth, zero dynamic allocation */
 #define PCORE_FORCE_EPS_SQ 1e-8 /* force-application wake threshold (N)^2 */
 
+/* ============================================================================
+   Optional extensions. Both are compiled in by default and both are **inert**
+   when unused: with no analytic surface in the world the narrowphase dispatch
+   branch is never taken, and with no custom force field registered
+   pcore_field_apply_all() is a single `return`. That is what keeps the main
+   stepping pipeline bit-identical for scenes that use neither.
+   Setting either to 0 removes the module from the build entirely (the shape
+   enum value / the API entry points then simply report "unsupported").
+   ============================================================================ */
+#ifndef PCORE_ENABLE_SURFACE
+#define PCORE_ENABLE_SURFACE 1 /* y = f(x, z) analytic height-field terrain (pcore_surface.c) */
+#endif
+#ifndef PCORE_ENABLE_FIELD
+#define PCORE_ENABLE_FIELD 1 /* user-registered 3D spatial force fields (pcore_field.c) */
+#endif
+
+/* ---------- analytic function surface ---------- */
+#define PCORE_SURFACE_FD_STEP 1e-5      /* central-difference step when only the height callback is given m */
+#define PCORE_SURFACE_BAND_SLOP 1e-6    /* allowed overshoot of the declared height band m */
+/* Ray march: the step spacing is capped at FACTOR * local feature size (the smallest of the
+   horizontal half-extents and the vertical extent), so a "2 m wide, 2 mm tall" sheet is not
+   skipped over by a fixed sample count. Clamped to MIN/MAX samples per ray. */
+#define PCORE_SURFACE_RAY_STEP_FRAC 0.25 /* dimensionless */
+#define PCORE_SURFACE_RAY_STEPS_MIN 32
+#define PCORE_SURFACE_RAY_STEPS_MAX 1024
+#define PCORE_SURFACE_RAY_BISECT_TOL 1e-10    /* bisection interval termination width m */
+#define PCORE_SURFACE_RAY_BISECT_STEPS_MAX 200
+/* Candidate contact points gathered from a box / convex hull before prune-to-4.
+   A hull may have far more vertices than the manifold can hold; when the buffer is full the
+   shallowest candidate is replaced, so the deepest 64 survive -> deterministic, fixed memory. */
+#define PCORE_SURFACE_MAX_CANDIDATES 64
+#define PCORE_SURFACE_POINT_DEDUP_SQ 1e-10 /* two candidates closer than 1e-5 m are the same contact m^2 */
+
+/* ---------- custom 3D force fields ---------- */
+#define PCORE_MAX_CUSTOM_FIELDS 16 /* value-embedded slot count inside PCoreWorld */
+
 #endif

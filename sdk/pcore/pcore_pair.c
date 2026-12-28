@@ -1,6 +1,7 @@
 #include "pcore_pair.h"
 #include "pcore_mesh.h"
 #include "pcore_convex.h"
+#include "pcore_surface.h"
 #include <math.h>
 #include <string.h>
 #include "pcore_math.h"
@@ -816,6 +817,17 @@ bool pcore_pair_detect_bodies(const PCoreBody *a, int idx_a, const PCoreBody *b,
         else
             return pcore_mesh_detect_body(b, idx_b, a, idx_a, false, prop, out_m);
     }
+#if PCORE_ENABLE_SURFACE
+    /* Analytic height field: same priority tier as MESH and **strictly above CONVEX**, so a
+       "convex hull vs terrain" pair can never fall through into GJK/EPA (EPA on an unbounded
+       height field is meaningless: the sheet has no interior to inflate a simplex into). */
+    if (a->shape == PCORE_SHAPE_FUNC_SURFACE || b->shape == PCORE_SHAPE_FUNC_SURFACE)
+    {
+        if (a->shape == PCORE_SHAPE_FUNC_SURFACE)
+            return pcore_surface_detect_body(a, idx_a, b, idx_b, true, prop, out_m);
+        return pcore_surface_detect_body(b, idx_b, a, idx_a, false, prop, out_m);
+    }
+#endif
     if (a->shape == PCORE_SHAPE_CONVEX || b->shape == PCORE_SHAPE_CONVEX)
     {
         return pcore_convex_detect_bodies(a, idx_a, b, idx_b, prop, out_m);

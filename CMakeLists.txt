@@ -95,19 +95,39 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     add_executable(upgrade_test tests/test_analytical_upgrade.c ${PCORE_SDK_SOURCES})
     target_include_directories(upgrade_test PRIVATE include sdk/pcore)
     target_link_libraries(upgrade_test PRIVATE m)
+    # The acceptance thresholds were co-calibrated on IEEE double arithmetic at -O2. The shipping
+    # Release flags carry -ffast-math (deliberate for the SDK); -std=gnu11 additionally leaves FMA
+    # contraction on by default, and measured here that single-ulp reassociation is enough to tip
+    # one ULP-sensitive test ("eccentric weight on a plank", 8 iterations) over its threshold.
+    # Audits therefore run in the calibrated configuration: no fast-math, no contraction.
+    target_compile_options(upgrade_test PRIVATE -O2 -fno-fast-math -ffp-contract=off)
     target_link_options(upgrade_test PRIVATE
         -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free)
     set_target_properties(upgrade_test PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/build")
 
+    # Extension acceptance suite (analytic surface + custom force fields + state interface).
+    # Same --wrap ledger: it asserts that the whole hot path (surface collision, force fields,
+    # 20k ray queries) allocates nothing at all.
+    add_executable(surface_field_test tests/pcore_surface_field.c ${PCORE_SDK_SOURCES})
+    target_include_directories(surface_field_test PRIVATE include sdk/pcore)
+    target_link_libraries(surface_field_test PRIVATE m)
+    target_compile_options(surface_field_test PRIVATE -O2 -fno-fast-math -ffp-contract=off)
+    target_link_options(surface_field_test PRIVATE
+        -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free)
+    set_target_properties(surface_field_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/build")
+
     # Full UBSan trap set: compile each one + run it immediately, any UB exits straight through ud2
     set(PCORE_AUDIT_SUITES
         test_analytical_upgrade
+        pcore_surface_field
         pcore_shape_probe
         pcore_gjk_sat_fuzz
         pcore_scene_smoke
         pcore_gravity
-        pcore_integrator)
+        pcore_integrator
+        pcore_trajectory)
 
     add_custom_target(ubsan_check
         COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_SOURCE_DIR}/build/ubsan"
@@ -115,20 +135,32 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
         VERBATIM)
 
     foreach(suite ${PCORE_AUDIT_SUITES})
-        # The acceptance suite carries the memory ledger, the UBSan build needs --wrap too, or __real_* stays undefined
+        # The two ledger suites need --wrap too, otherwise __real_* stays undefined
         set(SUITE_WRAP "")
-        if(suite STREQUAL "test_analytical_upgrade")
+        if(suite STREQUAL "test_analytical_upgrade" OR suite STREQUAL "pcore_surface_field")
             set(SUITE_WRAP -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free)
+        endif()
+        # pcore_scene_smoke pulls the debug-draw helper out of the pcore plugin, so it needs that path
+        set(SUITE_INCLUDES "")
+        set(SUITE_EXTRA_SOURCES "")
+        if(suite STREQUAL "pcore_scene_smoke")
+            set(SUITE_INCLUDES "-I${CMAKE_SOURCE_DIR}/plugins/pcore")
+            set(SUITE_EXTRA_SOURCES ${CMAKE_SOURCE_DIR}/plugins/pcore/pcore_debug_draw.c)
+        endif()
+        # pcore_trajectory is the zero-drift ruler: run it against the checked-in baseline
+        set(SUITE_ARGS "")
+        if(suite STREQUAL "pcore_trajectory")
+            set(SUITE_ARGS --check ${CMAKE_SOURCE_DIR}/tests/baselines/trajectory_baseline.txt)
         endif()
         add_custom_command(TARGET ubsan_check POST_BUILD
             COMMAND ${CMAKE_C_COMPILER}
                     -O1 -g -std=c11 -fsanitize=undefined
                     -fsanitize-undefined-trap-on-error -fno-omit-frame-pointer
                     ${PCORE_POSIX_DEFINE}
-                    -I${CMAKE_SOURCE_DIR}/include -I${CMAKE_SOURCE_DIR}/sdk/pcore
-                    ${CMAKE_SOURCE_DIR}/tests/${suite}.c ${PCORE_SDK_SOURCES}
+                    -I${CMAKE_SOURCE_DIR}/include -I${CMAKE_SOURCE_DIR}/sdk/pcore ${SUITE_INCLUDES}
+                    ${CMAKE_SOURCE_DIR}/tests/${suite}.c ${PCORE_SDK_SOURCES} ${SUITE_EXTRA_SOURCES}
                     -lm ${SUITE_WRAP} -o "${CMAKE_SOURCE_DIR}/build/ubsan/${suite}.exe"
-            COMMAND "${CMAKE_SOURCE_DIR}/build/ubsan/${suite}.exe"
+            COMMAND "${CMAKE_SOURCE_DIR}/build/ubsan/${suite}.exe" ${SUITE_ARGS}
             COMMENT "UBSan: ${suite}"
             VERBATIM)
     endforeach()

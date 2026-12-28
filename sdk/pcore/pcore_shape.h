@@ -11,6 +11,8 @@
 
 #include "pcore_types.h"
 
+struct PCoreWorld;
+
 /* Static behaviour set for one shape kind. Tables are const: process-wide read-only, stateless. */
 typedef struct PCoreShapeOps
 {
@@ -38,5 +40,9 @@ bool pcore_shape_overlap_sphere(const PCoreBody *b, Vec3 center, double radius);
 
 /* Shape asset factory/destroy still live in this module under the public pcore_world_* signatures,
    declared in pcore_world.h (public API unchanged); not re-exported here. */
+
+/* Slot allocator shared with the analytic-surface module (pcore_surface.c). Returns a cleared,
+   active asset slot or PCORE_INVALID_INDEX when the 128 slots are exhausted. */
+int pcore_shape_alloc_slot(struct PCoreWorld *w);
 
 #endif
