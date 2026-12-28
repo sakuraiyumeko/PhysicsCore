@@ -281,7 +281,8 @@ bool pcore_surface_detect_body(const PCoreBody *surface_body, int surface_idx, c
     }
     else if (other->shape == PCORE_SHAPE_CONVEX)
     {
-        if (!asset || !other->shape_asset || !other->shape_asset->convex_verts || other->shape_asset->convex_vert_count <= 0)
+        /* asset itself is already proven non-NULL at function entry */
+        if (!other->shape_asset || !other->shape_asset->convex_verts || other->shape_asset->convex_vert_count <= 0)
             return false;
         Vec3 axes[AX_DIM];
         pcore_single_quat_axes(other->rot, axes);

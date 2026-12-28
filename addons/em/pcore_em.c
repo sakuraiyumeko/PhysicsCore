@@ -65,6 +65,11 @@ typedef struct
 typedef struct
 {
     bool active;
+    /* true when the source was created with q == 0, i.e. "mirror the host body's charge".
+       Recorded once at creation: testing `src->q == 0.0` later would keep re-anchoring a source
+       whose host charge legitimately returned to zero, and would also hijack a fixed world-point
+       source that happens to sit at q == 0. */
+    bool mirror_host_charge;
     int body_id; /* -1 = fixed world point */
     double q;
     PCoreVec3 pos; /* snapshot for body-bound sources */
@@ -202,10 +207,17 @@ static PCoreVec3 em_dipole_grad_force(const PCoreEMContext *em, const EMBody *bi
 }
 
 /* Potential energy of one dipole pair (used by pcore_em_get_energy and by the demo HUD) */
-static double em_dipole_pair_energy(const PCoreEMContext *em, const EMBody *bi, const EMBody *bj)
+/* Pair energy from an explicit world-frame moment pair, so the read-only query path (which computes
+   the moments into a local snapshot) and the stepping path (which uses the snapshot refreshed by
+   em_step) share exactly one formula. */
+static double em_dipole_pair_energy_wm(const PCoreEMContext *em, const PCoreVec3 *mi, const PCoreVec3 *pi,
+                                       const PCoreVec3 *mj, const PCoreVec3 *pj)
 {
-    return -em_dot(bj->world_m, em_dipole_field_at(em, bi->world_m, bi->pos, bj->pos));
+    /* Position matters as much as the moment: pairing a freshly read moment with a stale snapshot
+       position is what made the conservation check go from 4e-6 to 2e-4 of E0. */
+    return -em_dot(*mj, em_dipole_field_at(em, *mi, *pi, *pj));
 }
+
 
 /* Total magnetic field at x, skipping `skip` body */
 static void em_b_field(const PCoreEMContext *em, int skip, PCoreVec3 x, PCoreVec3 *out)
@@ -410,6 +422,7 @@ int pcore_em_add_charge_source(PCoreEMContext *em, PCoreVec3 pos, double q)
     if (!s)
         return -1;
     s->active = true;
+    s->mirror_host_charge = false; /* fixed world points never mirror a host */
     s->body_id = -1;
     s->q = q;
     s->pos = pos;
@@ -426,6 +439,7 @@ int pcore_em_add_charge_source_for_body(PCoreEMContext *em, int body_id, double 
     if (!s)
         return -1;
     s->active = true;
+    s->mirror_host_charge = (q == 0.0);
     s->body_id = body_id;
     s->q = q;
     s->pos = em_v3(0.0, 0.0, 0.0);
@@ -460,6 +474,20 @@ static void em_refresh_body_count(PCoreEMContext *em)
             em->tracked_body_count = i + 1;
 }
 
+
+/* Does any live EMSource hang off this body? A hosted charge source keeps the body's snapshot
+   alive even when the body itself carries no property any more. */
+static bool em_body_referenced_by_source(const PCoreEMContext *em, int body_id)
+{
+    for (int s = 0; s < PCORE_EM_MAX_SOURCES; ++s)
+    {
+        const EMSource *src = &em->sources[s];
+        if (src->active && src->body_id == body_id)
+            return true;
+    }
+    return false;
+}
+
 void pcore_em_set_body_charge(PCoreEMContext *em, int body_id, double q)
 {
     if (!em || body_id < 0 || body_id >= PCORE_EM_MAX_BODIES)
@@ -467,7 +495,10 @@ void pcore_em_set_body_charge(PCoreEMContext *em, int body_id, double q)
     EMBody *b = &em->bodies[body_id];
     b->q = q;
     b->active = (q != 0.0) || !em_is_zero(b->local_iL) || !em_is_zero(b->local_m0);
-    b->tracked = true;
+    /* Keep the snapshot only while the body still has a job: an inactive body that no hosted source
+       points at must stop being tracked, otherwise tracked_body_count (and the per-substep snapshot
+       loop) grows forever and never shrinks. */
+    b->tracked = b->active || em_body_referenced_by_source(em, body_id);
     em_refresh_body_count(em);
 }
 
@@ -479,7 +510,7 @@ void pcore_em_set_body_current(PCoreEMContext *em, int body_id, PCoreVec3 local_
     b->local_iL = local_iL;
     b->world_iL = local_iL;
     b->active = (b->q != 0.0) || !em_is_zero(local_iL) || !em_is_zero(b->local_m0);
-    b->tracked = true;
+    b->tracked = b->active || em_body_referenced_by_source(em, body_id);
     em_refresh_body_count(em);
 }
 
@@ -491,7 +522,7 @@ void pcore_em_set_body_magnetic_moment(PCoreEMContext *em, int body_id, PCoreVec
     b->local_m0 = local_m0;
     b->world_m = local_m0;
     b->active = (b->q != 0.0) || !em_is_zero(b->local_iL) || !em_is_zero(local_m0);
-    b->tracked = true;
+    b->tracked = b->active || em_body_referenced_by_source(em, body_id);
     em_refresh_body_count(em);
 }
 
@@ -500,38 +531,59 @@ double pcore_em_dipole_energy(const PCoreEMContext *em)
 {
     if (!em)
         return 0.0;
-    /* refresh the world-frame moments from the live transforms, so the number is valid even when
-       called outside pcore_em_step */
-    PCoreEMContext *m = (PCoreEMContext *)em;
+    /* Read-only query: the world-frame moment of every body is recomputed into a local snapshot so
+       the number is valid even outside pcore_em_step, WITHOUT writing back through a cast-away
+       const. That cast was a data race the moment two threads touched the same context, and it
+       also silently mutated the "cold" state of a context the caller believed was read-only.
+       The snapshot is PCORE_EM_MAX_BODIES * sizeof(PCoreVec3) = 24 KiB of stack: this is a
+       diagnostic called by tests / HUD, not a hot path. */
+    typedef struct
+    {
+        PCoreVec3 m;
+        PCoreVec3 p;
+    } Snapshot;
+    Snapshot snap[PCORE_EM_MAX_BODIES];
+    for (int i = 0; i < PCORE_EM_MAX_BODIES; ++i)
+    {
+        snap[i].m = em_v3(0.0, 0.0, 0.0);
+        snap[i].p = em_v3(0.0, 0.0, 0.0);
+    }
     if (em->world)
     {
         int n = pcore_sdk_get_body_count(em->world);
         for (int i = 0; i < n && i < PCORE_EM_MAX_BODIES; ++i)
         {
-            EMBody *b = &m->bodies[i];
-            if (!b->active)
+            const EMBody *b = &em->bodies[i];
+            if (!b->active || em_is_zero(b->local_m0))
                 continue;
             PCoreVec3 pos;
             PCoreQuat rot;
             if (pcore_sdk_get_transform(em->world, i, &pos, &rot))
             {
-                b->pos = pos;
-                b->world_m = em_quat_rotate(rot, b->local_m0);
+                snap[i].m = em_quat_rotate(rot, b->local_m0);
+                snap[i].p = pos;
             }
+        }
+    }
+    else
+    {
+        /* no world bound: fall back to the last snapshot taken by em_step */
+        for (int i = 0; i < PCORE_EM_MAX_BODIES; ++i)
+        {
+            snap[i].m = em->bodies[i].world_m;
+            snap[i].p = em->bodies[i].pos;
         }
     }
     double u = 0.0;
     for (int i = 0; i < em->em_body_count; ++i)
     {
-        const EMBody *bi = &em->bodies[i];
-        if (!bi->active || em_is_zero(bi->world_m))
+        if (!em->bodies[i].active || em_is_zero(snap[i].m))
             continue;
         for (int j = i + 1; j < em->em_body_count; ++j)
         {
-            const EMBody *bj = &em->bodies[j];
-            if (!bj->active || em_is_zero(bj->world_m))
+            if (!em->bodies[j].active || em_is_zero(snap[j].m))
                 continue;
-            u += em_dipole_pair_energy(em, bi, bj);
+            u += em_dipole_pair_energy_wm(em, &snap[i].m, &snap[i].p, &snap[j].m, &snap[j].p);
         }
     }
     return u;
@@ -587,8 +639,11 @@ void pcore_em_step(PCoreEMContext *em, double dt)
         if (pcore_sdk_get_transform(w, src->body_id, &pos, &rot))
             src->pos = pos;
         src->vel = host->vel;
-        if (src->q == 0.0 && host->active)
-            src->q = host->q; /* q == 0 means "mirror the host body's charge" */
+        if (src->mirror_host_charge)
+            /* Unconditional on purpose: gating this on host->active left the last non-zero charge
+               in place when the host's own charge dropped to zero (a body with q == 0 and no
+               current element is "inactive"), so the field never went away. */
+            src->q = host->q;
     }
 
     /* --- auto dB/dt from the frame-to-frame change of B0 --- */

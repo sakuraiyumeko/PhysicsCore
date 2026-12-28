@@ -1138,6 +1138,11 @@ bool pcore_world_destroy_shape(PCoreWorld *w, int shape_id)
             int cid = s->children[c].child_shape_id;
             if (cid >= 0 && cid < PCORE_MAX_SHAPES && w->shapes[cid].ref_count > 0)
                 w->shapes[cid].ref_count--;
+            /* The child asset is a raw pointer into the shape table, and that slot may be recycled
+               by a completely different shape later. Leaving it dangling means a render query on a
+               half-destroyed compound reads somebody else's vertices. */
+            s->children[c].child_asset = NULL;
+            s->children[c].child_shape_id = PCORE_INVALID_INDEX;
         }
     }
     s->child_count = 0;

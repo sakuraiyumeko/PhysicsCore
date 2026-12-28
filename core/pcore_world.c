@@ -1753,6 +1753,11 @@ void pcore_world_set_rotation(PCoreWorld *w, int body_id, Quat rot)
     b->rot = (Quat){rot.w / n, rot.x / n, rot.y / n, rot.z / n};
     /* inertia is computed in body coordinates and does not change with orientation; only the AABB needs recomputing */
     pcore_shape_update_aabb(b);
+    /* A rotation moves the query volume exactly like a teleport does (a long box turned 90 degrees
+       occupies a different slice of space), so the DBVT leaf has to follow in the same frame.
+       Deferring to the next step's sync leaves one frame where rays / overlap queries hit the old
+       orientation. */
+    pcore_world_dbvt_sync(w);
     /* An external jump must wake the body: a sleeping body has been placed at a new orientation
        while the old contact anchors were recorded for the old one, so next frame point_refresh
        would solve a bogus penetration and feed it into the warm-start impulses.
@@ -1760,6 +1765,9 @@ void pcore_world_set_rotation(PCoreWorld *w, int body_id, Quat rot)
     b->sleeping = false;
     b->sleep_timer = 0.0;
     manifold_remove_body(w, body_id, true);
+    /* Same reason as set_position: a cached "these two are apart" axis was measured against the
+       old orientation and can suppress a brand-new contact for a frame. */
+    sep_cache_clear_body(w, body_id);
     /* rotating a support surface away leaves the sleeping islands on top of it with no path to ground */
     w->islands.sleep_audit_dirty = true;
 }

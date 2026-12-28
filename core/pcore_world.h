@@ -281,11 +281,15 @@ void pcore_world_dbvt_reset(PCoreWorld *w);
 void pcore_world_dbvt_sync(PCoreWorld *w); /* end of each step: reinsert bodies whose real AABB escaped the fat box */
 void pcore_world_dbvt_remove_body_hook(PCoreWorld *w, int body_id); /* detach the leaf on remove_body */
 bool pcore_world_dbvt_usable(const PCoreWorld *w);
+/* The last parameter reports "the traversal stack ran out, the answer may be incomplete".
+   Callers must then redo the query with the linear scan -- dropping subtrees silently is how a
+   body ends up invisible to rays. */
 bool pcore_world_dbvt_raycast(const PCoreWorld *w, Vec3 origin, Vec3 dir, double max_dist, uint32_t layer_mask,
-                              int *out_body, double *out_t, Vec3 *out_n);
+                              int *out_body, double *out_t, Vec3 *out_n, bool *out_overflow);
 int pcore_world_dbvt_overlap_sphere(const PCoreWorld *w, Vec3 center, double radius, uint32_t layer_mask, int *out_ids,
-                                    int max_results);
-int pcore_world_dbvt_overlap_aabb(const PCoreWorld *w, PCoreAABB box, uint32_t layer_mask, int *out_ids, int max_results);
+                                    int max_results, bool *out_overflow);
+int pcore_world_dbvt_overlap_aabb(const PCoreWorld *w, PCoreAABB box, uint32_t layer_mask, int *out_ids, int max_results,
+                                  bool *out_overflow);
 // Per-step profiling switch (off by default)
 void pcore_world_set_profiling(PCoreWorld *w, bool enable);
 void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations);

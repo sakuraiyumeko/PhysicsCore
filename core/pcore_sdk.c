@@ -293,11 +293,12 @@ static Vec3 display_half_ext(PCoreShape type, double radius, Vec3 half_ext)
    Callers that want wireframes call pcore_debug_build_convex_edges() into their own buffer.
    So this function is read-only: no more writing to the world just to lazily build caches. */
 static void fill_render_part(PCoreRenderPart *p, PCoreShape type, Vec3 half_ext, Vec3 local_pos,
-                             const PCoreShapeAsset *asset)
+                             const PCoreShapeAsset *asset, Quat local_rot)
 {
     Vec3 disp = display_half_ext(type, asset ? asset->radius : 0.0, half_ext);
     p->shape = (int)type;
     p->local_pos = (PCoreVec3){local_pos.x, local_pos.y, local_pos.z};
+    p->local_rot = (PCoreQuat){local_rot.w, local_rot.x, local_rot.y, local_rot.z};
     p->half_ext = (PCoreVec3){disp.x, disp.y, disp.z};
     p->points = NULL;
     p->point_count = 0;
@@ -328,13 +329,14 @@ PCORE_API int pcore_sdk_get_body_render_parts(const PCoreWorld *w, int body_id, 
             if (!ch->child_asset)
                 continue;
             fill_render_part(&out_parts[n], ch->child_asset->type, ch->child_asset->half_extents, ch->local_pos,
-                             ch->child_asset);
+                             ch->child_asset, ch->local_rot);
             n++;
         }
         return n;
     }
 
-    fill_render_part(&out_parts[0], b->shape, b->half_extents, (Vec3){0.0, 0.0, 0.0}, b->shape_asset);
+    fill_render_part(&out_parts[0], b->shape, b->half_extents, (Vec3){0.0, 0.0, 0.0}, b->shape_asset,
+                     (Quat){1.0, 0.0, 0.0, 0.0});
     /* Bare shapes have no shape_asset, so the size has to come from the body's own radius */
     Vec3 disp = display_half_ext(b->shape, b->radius, b->half_extents);
     out_parts[0].half_ext = (PCoreVec3){disp.x, disp.y, disp.z};
@@ -530,11 +532,26 @@ PCORE_API int pcore_sdk_create_func_surface_shape(PCoreWorld *w, PCoreSurfaceHei
    PCoreVec3 and Vec3 are two distinct (but layout-identical) struct types, so the two function
    pointer types are formally incompatible. The cast is applied once, at registration, through
    void(*)(void) to keep -Wcast-function-type quiet; the hot path pays nothing. */
+/* Type-safe bridge between the public PCoreVec3 callback and the internal Vec3 hook.
+   The old code pushed PCoreForceFieldFn through void(*)(void) and had pcore_field.c call it as a
+   different type -- undefined behaviour (C11 6.3.2.3p8) that happened to work on x86-64. Here the
+   trampoline IS a PCoreForceFieldHook, converts field by field, and calls the user function through
+   its own type. */
+static Vec3 sdk_force_field_bridge(int body_id, Vec3 pos, Vec3 vel, double mass, double sim_time, void *ctx)
+{
+    const PCoreForceFieldUser *u = (const PCoreForceFieldUser *)ctx;
+    const PCoreVec3 p = {pos.x, pos.y, pos.z};
+    const PCoreVec3 v = {vel.x, vel.y, vel.z};
+    const PCoreVec3 f = u->user_fn(body_id, p, v, mass, sim_time, u->user_ctx);
+    return (Vec3){f.x, f.y, f.z};
+}
+
 PCORE_API int pcore_sdk_add_force_field(PCoreWorld *w, PCoreForceFieldFn fn, void *ctx, uint32_t layer_mask)
 {
 #if PCORE_ENABLE_FIELD
-    PCoreForceFieldHook hook = (PCoreForceFieldHook)(void (*)(void))fn;
-    return pcore_field_add(w, hook, ctx, layer_mask);
+    if (!fn)
+        return -1;
+    return pcore_field_add_bridged(w, sdk_force_field_bridge, fn, ctx, layer_mask);
 #else
     (void)w;
     (void)fn;

@@ -166,6 +166,118 @@ static inline bool ray_triangle_local(const PCoreTriangle *tri, Vec3 o_loc, Vec3
     return true;
 }
 
+/* Sphere / capsule / box against one mesh triangle, shared by the BVH path and the brute-force
+   fallback. Both paths used to carry a byte-identical copy of this block; the two had already
+   started to drift (an earlier fix landed in one of them first), so the only way to keep them
+   honest is to have exactly one implementation. */
+static void mesh_collide_triangle_with_body(const PCoreBody *mesh_body, const Vec3 m_axes[AX_DIM],
+                                            const PCoreTriangle *tri, const PCoreBody *other_body,
+                                            Vec3 o_pos_loc, const Vec3 o_axes_loc[AX_DIM],
+                                            PCoreManifold *out_m, Vec3 *avg_n_loc, double *max_pen)
+{
+    if (other_body->shape == PCORE_SHAPE_SPHERE)
+    {
+        Vec3 cp = closest_pt_on_triangle(o_pos_loc, tri->v0, tri->v1, tri->v2);
+        Vec3 diff = v3_sub(o_pos_loc, cp);
+        double d2 = v3_len_sq(diff);
+        double r = other_body->radius;
+        if (d2 <= r * r)
+        {
+            double d = sqrt(d2);
+            Vec3 n_loc = (d > PCORE_GEOM_EPS) ? v3_scale(diff, 1.0 / d) : tri->normal;
+            if (v3_dot(n_loc, tri->normal) < 0.0)
+                n_loc = tri->normal;
+            double pen = r - d;
+            Vec3 w_pt = local_to_world(mesh_body, m_axes, cp);
+            add_contact_unique(out_m, w_pt, pen);
+            *avg_n_loc = v3_add(*avg_n_loc, v3_scale(n_loc, pen));
+            if (pen > *max_pen)
+                *max_pen = pen;
+        }
+    }
+    else if (other_body->shape == PCORE_SHAPE_CAPSULE)
+    {
+        double h = other_body->half_extents.y;
+        double r = other_body->radius;
+        Vec3 seg_a = v3_sub(o_pos_loc, v3_scale(o_axes_loc[1], h));
+        Vec3 seg_b = v3_add(o_pos_loc, v3_scale(o_axes_loc[1], h));
+
+        // Sample 5 sphere centres along the capsule axis and take closest points on the triangle,
+        // covering both caps and the side wall
+        const int samples = 5;
+        for (int s = 0; s < samples; ++s)
+        {
+            double frac = (double)s / (double)(samples - 1);
+            Vec3 sc = v3_add(seg_a, v3_scale(v3_sub(seg_b, seg_a), frac));
+            Vec3 cp = closest_pt_on_triangle(sc, tri->v0, tri->v1, tri->v2);
+            Vec3 diff = v3_sub(sc, cp);
+            double d2 = v3_len_sq(diff);
+            if (d2 <= r * r)
+            {
+                double d = sqrt(d2);
+                Vec3 n_loc = (d > PCORE_GEOM_EPS) ? v3_scale(diff, 1.0 / d) : tri->normal;
+                if (v3_dot(n_loc, tri->normal) < 0.0)
+                    n_loc = tri->normal;
+                double pen = r - d;
+                Vec3 w_pt = local_to_world(mesh_body, m_axes, cp);
+                add_contact_unique(out_m, w_pt, pen);
+                *avg_n_loc = v3_add(*avg_n_loc, v3_scale(n_loc, pen));
+                if (pen > *max_pen)
+                    *max_pen = pen;
+            }
+        }
+    }
+    else if (other_body->shape == PCORE_SHAPE_BOX)
+    {
+        // Project the OBB's 8 corners plus face centres / edge midpoints (14 sample points in total)
+        // onto the triangle to get penetration
+        Vec3 he = other_body->half_extents;
+        Vec3 pts[14];
+        int idx = 0;
+        for (int sx = -1; sx <= 1; sx += 2)
+        {
+            for (int sy = -1; sy <= 1; sy += 2)
+            {
+                for (int sz = -1; sz <= 1; sz += 2)
+                {
+                    pts[idx++] = v3_add(o_pos_loc,
+                                        v3_add(v3_scale(o_axes_loc[0], sx * he.x),
+                                               v3_add(v3_scale(o_axes_loc[1], sy * he.y),
+                                                      v3_scale(o_axes_loc[2], sz * he.z))));
+                }
+            }
+        }
+        for (int ax = 0; ax < 3; ++ax)
+        {
+            double ext = (ax == 0) ? he.x : ((ax == 1) ? he.y : he.z);
+            pts[idx++] = v3_add(o_pos_loc, v3_scale(o_axes_loc[ax], ext));
+            pts[idx++] = v3_sub(o_pos_loc, v3_scale(o_axes_loc[ax], ext));
+        }
+
+        for (int p = 0; p < 14; ++p)
+        {
+            Vec3 q = pts[p];
+            double signed_dist = v3_dot(v3_sub(q, tri->v0), tri->normal);
+            // Only handle points penetrating no deeper than one-sided surface thickness
+            // (prevents suction from the back face)
+            if (signed_dist <= 0.0 && signed_dist >= -PCORE_MESH_BACKFACE_THICKNESS)
+            {
+                Vec3 proj = v3_sub(q, v3_scale(tri->normal, signed_dist));
+                Vec3 cp = closest_pt_on_triangle(proj, tri->v0, tri->v1, tri->v2);
+                if (v3_len_sq(v3_sub(proj, cp)) <= PCORE_MESH_TRI_EDGE_MARGIN * PCORE_MESH_TRI_EDGE_MARGIN)
+                {
+                    double pen = -signed_dist;
+                    Vec3 w_pt = local_to_world(mesh_body, m_axes, q);
+                    add_contact_unique(out_m, w_pt, pen);
+                    *avg_n_loc = v3_add(*avg_n_loc, v3_scale(tri->normal, pen));
+                    if (pen > *max_pen)
+                        *max_pen = pen;
+                }
+            }
+        }
+    }
+}
+
 bool pcore_mesh_detect_body(const PCoreBody *mesh_body, int mesh_idx,
                             const PCoreBody *other_body, int other_idx,
                             bool mesh_is_a, PCorePairProp prop, PCoreManifold *out_m)
@@ -212,7 +324,9 @@ bool pcore_mesh_detect_body(const PCoreBody *mesh_body, int mesh_idx,
     Vec3 avg_n_loc = {0.0, 0.0, 0.0};
     double max_pen = 0.0;
 
-    if (asset->bvh_nodes && asset->bvh_node_count > 0)
+    bool bvh_overflow = false;
+    const bool has_bvh = (asset->bvh_nodes && asset->bvh_node_count > 0);
+    if (has_bvh)
     {
         int stack[PCORE_BVH_STACK_SIZE];
         int sp = 0;
@@ -230,107 +344,8 @@ bool pcore_mesh_detect_body(const PCoreBody *mesh_body, int mesh_idx,
                     if (!tri_aabb_overlap(&query_loc, &tri->aabb))
                         continue;
 
-                if (other_body->shape == PCORE_SHAPE_SPHERE)
-                {
-                    Vec3 cp = closest_pt_on_triangle(o_pos_loc, tri->v0, tri->v1, tri->v2);
-                    Vec3 diff = v3_sub(o_pos_loc, cp);
-                    double d2 = v3_len_sq(diff);
-                    double r = other_body->radius;
-                    if (d2 <= r * r)
-                    {
-                        double d = sqrt(d2);
-                        Vec3 n_loc = (d > PCORE_GEOM_EPS) ? v3_scale(diff, 1.0 / d) : tri->normal;
-                        if (v3_dot(n_loc, tri->normal) < 0.0)
-                            n_loc = tri->normal;
-                        double pen = r - d;
-                        Vec3 w_pt = local_to_world(mesh_body, m_axes, cp);
-                        add_contact_unique(out_m, w_pt, pen);
-                        avg_n_loc = v3_add(avg_n_loc, v3_scale(n_loc, pen));
-                        if (pen > max_pen)
-                            max_pen = pen;
-                    }
-                }
-                else if (other_body->shape == PCORE_SHAPE_CAPSULE)
-                {
-                    double h = other_body->half_extents.y;
-                    double r = other_body->radius;
-                    Vec3 seg_a = v3_sub(o_pos_loc, v3_scale(o_axes_loc[1], h));
-                    Vec3 seg_b = v3_add(o_pos_loc, v3_scale(o_axes_loc[1], h));
-
-                    // Sample 5 sphere centres along the capsule axis and take closest points on the triangle,
-                    // covering both caps and the side wall
-                    const int samples = 5;
-                    for (int s = 0; s < samples; ++s)
-                    {
-                        double frac = (double)s / (double)(samples - 1);
-                        Vec3 sc = v3_add(seg_a, v3_scale(v3_sub(seg_b, seg_a), frac));
-                        Vec3 cp = closest_pt_on_triangle(sc, tri->v0, tri->v1, tri->v2);
-                        Vec3 diff = v3_sub(sc, cp);
-                        double d2 = v3_len_sq(diff);
-                        if (d2 <= r * r)
-                        {
-                            double d = sqrt(d2);
-                            Vec3 n_loc = (d > PCORE_GEOM_EPS) ? v3_scale(diff, 1.0 / d) : tri->normal;
-                            if (v3_dot(n_loc, tri->normal) < 0.0)
-                                n_loc = tri->normal;
-                            double pen = r - d;
-                            Vec3 w_pt = local_to_world(mesh_body, m_axes, cp);
-                            add_contact_unique(out_m, w_pt, pen);
-                            avg_n_loc = v3_add(avg_n_loc, v3_scale(n_loc, pen));
-                            if (pen > max_pen)
-                                max_pen = pen;
-                        }
-                    }
-                }
-                else if (other_body->shape == PCORE_SHAPE_BOX)
-                {
-                    // Project the OBB's 8 corners plus face centres / edge midpoints (14 sample points in total)
-                    // onto the triangle to get penetration
-                    Vec3 he = other_body->half_extents;
-                    Vec3 pts[14];
-                    int idx = 0;
-                    for (int sx = -1; sx <= 1; sx += 2)
-                    {
-                        for (int sy = -1; sy <= 1; sy += 2)
-                        {
-                            for (int sz = -1; sz <= 1; sz += 2)
-                            {
-                                pts[idx++] = v3_add(o_pos_loc,
-                                                    v3_add(v3_scale(o_axes_loc[0], sx * he.x),
-                                                           v3_add(v3_scale(o_axes_loc[1], sy * he.y),
-                                                                  v3_scale(o_axes_loc[2], sz * he.z))));
-                            }
-                        }
-                    }
-                    for (int ax = 0; ax < 3; ++ax)
-                    {
-                        double ext = (ax == 0) ? he.x : ((ax == 1) ? he.y : he.z);
-                        pts[idx++] = v3_add(o_pos_loc, v3_scale(o_axes_loc[ax], ext));
-                        pts[idx++] = v3_sub(o_pos_loc, v3_scale(o_axes_loc[ax], ext));
-                    }
-
-                    for (int p = 0; p < 14; ++p)
-                    {
-                        Vec3 q = pts[p];
-                        double signed_dist = v3_dot(v3_sub(q, tri->v0), tri->normal);
-                        // Only handle points penetrating no deeper than one-sided surface thickness
-                        // (prevents suction from the back face)
-                        if (signed_dist <= 0.0 && signed_dist >= -0.35)
-                        {
-                            Vec3 proj = v3_sub(q, v3_scale(tri->normal, signed_dist));
-                            Vec3 cp = closest_pt_on_triangle(proj, tri->v0, tri->v1, tri->v2);
-                            if (v3_len_sq(v3_sub(proj, cp)) <= 0.02 * 0.02)
-                            {
-                                double pen = -signed_dist;
-                                Vec3 w_pt = local_to_world(mesh_body, m_axes, q);
-                                add_contact_unique(out_m, w_pt, pen);
-                                avg_n_loc = v3_add(avg_n_loc, v3_scale(tri->normal, pen));
-                                if (pen > max_pen)
-                                    max_pen = pen;
-                            }
-                        }
-                    }
-                }
+                mesh_collide_triangle_with_body(mesh_body, m_axes, tri, other_body, o_pos_loc, o_axes_loc,
+                                                      out_m, &avg_n_loc, &max_pen);
                 }
             }
             else if (sp + 2 <= PCORE_BVH_STACK_SIZE)
@@ -338,117 +353,31 @@ bool pcore_mesh_detect_body(const PCoreBody *mesh_body, int mesh_idx,
                 stack[sp++] = node->left;
                 stack[sp++] = node->right_or_first;
             }
+            else
+            {
+                /* Fixed-size stack exhausted: dropping this subtree would silently miss contacts
+                   (a body falls through a thin part of the mesh). Record it and redo the query
+                   linearly below instead. */
+                bvh_overflow = true;
+            }
         }
     }
-    else
+    if (!has_bvh || bvh_overflow)
     {
+        /* Restart from scratch: the BVH pass may already have emitted contacts and accumulated
+           normals/penetration for this body, and replaying the linear scan on top would duplicate
+           every one of them. */
+        out_m->point_count = 0;
+        avg_n_loc = (Vec3){0.0, 0.0, 0.0};
+        max_pen = 0.0;
         for (int t = 0; t < asset->triangle_count; ++t)
         {
             const PCoreTriangle *tri = &asset->triangles[t];
             if (!tri_aabb_overlap(&query_loc, &tri->aabb))
                 continue;
 
-            if (other_body->shape == PCORE_SHAPE_SPHERE)
-            {
-                Vec3 cp = closest_pt_on_triangle(o_pos_loc, tri->v0, tri->v1, tri->v2);
-                Vec3 diff = v3_sub(o_pos_loc, cp);
-                double d2 = v3_len_sq(diff);
-                double r = other_body->radius;
-                if (d2 <= r * r)
-                {
-                    double d = sqrt(d2);
-                    Vec3 n_loc = (d > PCORE_GEOM_EPS) ? v3_scale(diff, 1.0 / d) : tri->normal;
-                    if (v3_dot(n_loc, tri->normal) < 0.0)
-                        n_loc = tri->normal;
-                    double pen = r - d;
-                    Vec3 w_pt = local_to_world(mesh_body, m_axes, cp);
-                    add_contact_unique(out_m, w_pt, pen);
-                    avg_n_loc = v3_add(avg_n_loc, v3_scale(n_loc, pen));
-                    if (pen > max_pen)
-                        max_pen = pen;
-                }
-            }
-            else if (other_body->shape == PCORE_SHAPE_CAPSULE)
-            {
-                double h = other_body->half_extents.y;
-                double r = other_body->radius;
-                Vec3 seg_a = v3_sub(o_pos_loc, v3_scale(o_axes_loc[1], h));
-                Vec3 seg_b = v3_add(o_pos_loc, v3_scale(o_axes_loc[1], h));
-
-                // Sample 5 sphere centres along the capsule axis and take closest points on the triangle,
-                // covering both caps and the side wall
-                const int samples = 5;
-                for (int s = 0; s < samples; ++s)
-                {
-                    double frac = (double)s / (double)(samples - 1);
-                    Vec3 sc = v3_add(seg_a, v3_scale(v3_sub(seg_b, seg_a), frac));
-                    Vec3 cp = closest_pt_on_triangle(sc, tri->v0, tri->v1, tri->v2);
-                    Vec3 diff = v3_sub(sc, cp);
-                    double d2 = v3_len_sq(diff);
-                    if (d2 <= r * r)
-                    {
-                        double d = sqrt(d2);
-                        Vec3 n_loc = (d > PCORE_GEOM_EPS) ? v3_scale(diff, 1.0 / d) : tri->normal;
-                        if (v3_dot(n_loc, tri->normal) < 0.0)
-                            n_loc = tri->normal;
-                        double pen = r - d;
-                        Vec3 w_pt = local_to_world(mesh_body, m_axes, cp);
-                        add_contact_unique(out_m, w_pt, pen);
-                        avg_n_loc = v3_add(avg_n_loc, v3_scale(n_loc, pen));
-                        if (pen > max_pen)
-                            max_pen = pen;
-                    }
-                }
-            }
-            else if (other_body->shape == PCORE_SHAPE_BOX)
-            {
-                // Project the OBB's 8 corners plus face centres / edge midpoints (14 sample points in total)
-                // onto the triangle to get penetration
-                Vec3 he = other_body->half_extents;
-                Vec3 pts[14];
-                int idx = 0;
-                for (int sx = -1; sx <= 1; sx += 2)
-                {
-                    for (int sy = -1; sy <= 1; sy += 2)
-                    {
-                        for (int sz = -1; sz <= 1; sz += 2)
-                        {
-                            pts[idx++] = v3_add(o_pos_loc,
-                                                v3_add(v3_scale(o_axes_loc[0], sx * he.x),
-                                                       v3_add(v3_scale(o_axes_loc[1], sy * he.y),
-                                                              v3_scale(o_axes_loc[2], sz * he.z))));
-                        }
-                    }
-                }
-                for (int ax = 0; ax < 3; ++ax)
-                {
-                    double ext = (ax == 0) ? he.x : ((ax == 1) ? he.y : he.z);
-                    pts[idx++] = v3_add(o_pos_loc, v3_scale(o_axes_loc[ax], ext));
-                    pts[idx++] = v3_sub(o_pos_loc, v3_scale(o_axes_loc[ax], ext));
-                }
-
-                for (int p = 0; p < 14; ++p)
-                {
-                    Vec3 q = pts[p];
-                    double signed_dist = v3_dot(v3_sub(q, tri->v0), tri->normal);
-                    // Only handle points penetrating no deeper than one-sided surface thickness
-                    // (prevents suction from the back face)
-                    if (signed_dist <= 0.0 && signed_dist >= -0.35)
-                    {
-                        Vec3 proj = v3_sub(q, v3_scale(tri->normal, signed_dist));
-                        Vec3 cp = closest_pt_on_triangle(proj, tri->v0, tri->v1, tri->v2);
-                        if (v3_len_sq(v3_sub(proj, cp)) <= 0.02 * 0.02)
-                        {
-                            double pen = -signed_dist;
-                            Vec3 w_pt = local_to_world(mesh_body, m_axes, q);
-                            add_contact_unique(out_m, w_pt, pen);
-                            avg_n_loc = v3_add(avg_n_loc, v3_scale(tri->normal, pen));
-                            if (pen > max_pen)
-                                max_pen = pen;
-                        }
-                    }
-                }
-            }
+            mesh_collide_triangle_with_body(mesh_body, m_axes, tri, other_body, o_pos_loc, o_axes_loc,
+                                                  out_m, &avg_n_loc, &max_pen);
         }
     }
     if (out_m->point_count == 0)
@@ -465,6 +394,7 @@ bool pcore_mesh_detect_body(const PCoreBody *mesh_body, int mesh_idx,
 bool pcore_mesh_raycast(const PCoreBody *mesh_body, Vec3 orig, Vec3 dir, double max_dist,
                         double *out_t, Vec3 *out_n)
 {
+    bool ray_overflow = false;
     const PCoreShapeAsset *asset = mesh_body->shape_asset;
     if (!asset || !asset->triangles || asset->triangle_count <= 0)
         return false;
@@ -517,11 +447,19 @@ bool pcore_mesh_raycast(const PCoreBody *mesh_body, Vec3 orig, Vec3 dir, double 
                 stack[sp++] = node->left;
                 stack[sp++] = node->right_or_first;
             }
+            else
+            {
+                /* Stack exhausted: missing part of the tree would let a ray pass through geometry.
+                   Mark it and fall through to the full scan below. */
+                ray_overflow = true;
+            }
         }
     }
-    else
+    if (!(asset->bvh_nodes && asset->bvh_node_count > 0) || ray_overflow)
     {
-        /* No BVH (build failed or not a mesh): fall back to a full scan */
+        /* No BVH (build failed or not a mesh), or the BVH pass ran out of stack: full scan.
+           best_t / hit / best_n_loc are kept as-is -- a hit found in the partial BVH pass is
+           still a valid nearest hit, the scan can only improve it. */
         for (int i = 0; i < asset->triangle_count; ++i)
         {
             const PCoreTriangle *tri = &asset->triangles[i];
@@ -557,6 +495,7 @@ static inline bool sphere_triangle_overlap(const PCoreTriangle *tri, const PCore
 
 bool pcore_mesh_overlap_sphere(const PCoreBody *mesh_body, Vec3 center, double radius)
 {
+    bool ov_overflow = false;
     const PCoreShapeAsset *asset = mesh_body->shape_asset;
     if (!asset || !asset->triangles || asset->triangle_count <= 0)
         return false;
@@ -592,8 +531,13 @@ bool pcore_mesh_overlap_sphere(const PCoreBody *mesh_body, Vec3 center, double r
                 stack[sp++] = node->left;
                 stack[sp++] = node->right_or_first;
             }
+            else
+            {
+                ov_overflow = true; /* see the raycast notes: never drop subtrees silently */
+            }
         }
-        return false;
+        if (!ov_overflow)
+            return false;
     }
 
     for (int i = 0; i < asset->triangle_count; ++i)

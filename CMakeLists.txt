@@ -184,6 +184,17 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     set_target_properties(contact_events_test PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/build")
 
+    # Batch TB: rotation/query sync, compound child orientation, EM host charge, field bridge
+    add_executable(rotation_query_test tests/pcore_rotation_query.c ${PCORE_SDK_SOURCES})
+    target_include_directories(rotation_query_test PRIVATE include ${PCORE_CORE_DIR} ${PCORE_ADDON_DIR}/gravity
+                                                           ${PCORE_ADDON_DIR}/em ${PCORE_ADDON_DIR}/optics)
+    target_link_libraries(rotation_query_test PRIVATE m)
+    target_compile_options(rotation_query_test PRIVATE -O2 -fno-fast-math -ffp-contract=off)
+    target_link_options(rotation_query_test PRIVATE
+        -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free)
+    set_target_properties(rotation_query_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/build")
+
     # Full UBSan trap set: compile each one + run it immediately, any UB exits straight through ud2
     set(PCORE_AUDIT_SUITES
         test_analytical_upgrade
@@ -197,7 +208,8 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
         pcore_integrator
         pcore_trajectory
         pcore_body_controls
-        pcore_contact_events)
+        pcore_contact_events
+        pcore_rotation_query)
 
     add_custom_target(ubsan_check
         COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_SOURCE_DIR}/build/ubsan"
@@ -209,7 +221,8 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
         set(SUITE_WRAP "")
         if(suite STREQUAL "test_analytical_upgrade" OR suite STREQUAL "pcore_surface_field"
            OR suite STREQUAL "pcore_wings" OR suite STREQUAL "pcore_demo_smoke"
-           OR suite STREQUAL "pcore_body_controls" OR suite STREQUAL "pcore_contact_events")
+           OR suite STREQUAL "pcore_body_controls" OR suite STREQUAL "pcore_contact_events"
+           OR suite STREQUAL "pcore_rotation_query")
             set(SUITE_WRAP -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free)
         endif()
         # pcore_scene_smoke pulls the debug-draw helper out of the pcore plugin, so it needs that path

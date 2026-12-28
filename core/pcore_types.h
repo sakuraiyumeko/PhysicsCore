@@ -10,9 +10,6 @@
 #define PCORE_PAIR_TABLE_SIZE ((PCORE_MAX_MATERIALS * (PCORE_MAX_MATERIALS + 1)) / 2)
 #define PCORE_MAX_SHAPES 128
 #define PCORE_MAX_COMPOUND_CHILDREN 16
-#ifndef PCORE_MAX_BODIES
-#define PCORE_MAX_BODIES 1024
-#endif
 #define PCORE_MAX_PLANES 32
 #define PCORE_MAX_JOINTS 256
 #define PCORE_MAX_GRAVITY_SOURCES 64
@@ -154,6 +151,29 @@ typedef struct
     double e;
     double mu;
 } PCorePairProp;
+
+/* Public-facing bridge types, shared with pcore_api.h behind one macro.
+   Why duplicate instead of include: the public header must stay self-contained, and no internal
+   header may include pcore_api.h (that would invert the dependency). Both sides therefore carry
+   the identical definition and the first one included wins. */
+#ifndef PCORE_FIELD_BRIDGE_TYPES_DEFINED
+#define PCORE_FIELD_BRIDGE_TYPES_DEFINED
+typedef struct
+{
+    double x, y, z;
+} PCoreVec3;
+
+/* User force-field callback (public flavour). Kept here so the SDK bridge can hold it with its own
+   real type instead of casting a function pointer through void(*)(void) -- calling through a cast
+   pointer is undefined behaviour (C11 6.3.2.3p8). */
+struct PCoreForceFieldSlotTag;
+#ifndef PCORE_FORCE_FIELD_FN_DEFINED
+#define PCORE_FORCE_FIELD_FN_DEFINED
+typedef PCoreVec3 (*PCoreForceFieldFn)(int body_id, PCoreVec3 pos, PCoreVec3 vel, double mass,
+                                       double sim_time, void *ctx);
+#endif
+#endif /* PCORE_FIELD_BRIDGE_TYPES_DEFINED */
+
 
 /* Contact lifecycle event (Batch TA). The same guarded block also lives in pcore_api.h: the
    public header may not include an internal one, and internal headers may not include the public
