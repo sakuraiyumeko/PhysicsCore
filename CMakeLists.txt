@@ -13,9 +13,9 @@ endif()
 
 set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 if(MINGW OR CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
-    set(CMAKE_C_FLAGS_RELEASE "-O3 -march=native -DNDEBUG -ffast-math")
+    set(CMAKE_C_FLAGS_RELEASE "-O3 -march=native -DNDEBUG -fno-math-errno")
 elseif(MSVC)
-    set(CMAKE_C_FLAGS_RELEASE "/O2 /DNDEBUG /fp:fast")
+    set(CMAKE_C_FLAGS_RELEASE "/O2 /DNDEBUG /fp:precise")
 endif()
 
 # "One kernel, four wings": the microkernel lives in core/, the extensions in addons/<wing>/.
@@ -116,10 +116,12 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     add_executable(upgrade_test tests/test_analytical_upgrade.c ${PCORE_SDK_SOURCES})
     target_include_directories(upgrade_test PRIVATE include ${PCORE_CORE_DIR} ${PCORE_ADDON_DIR}/gravity)
     target_link_libraries(upgrade_test PRIVATE m)
-    # The acceptance thresholds were co-calibrated on IEEE double arithmetic at -O2. The shipping
-    # Release flags carry -ffast-math (deliberate for the SDK); -std=gnu11 additionally leaves FMA
-    # contraction on by default, and measured here that single-ulp reassociation is enough to tip
-    # one ULP-sensitive test ("eccentric weight on a plank", 8 iterations) over its threshold.
+    # The acceptance thresholds were co-calibrated on IEEE double arithmetic at -O2. The kernel
+    # relies on threshold comparisons (> PCORE_EPSILON) and isnan semantics, both of which
+    # -ffast-math breaks, so the Release flags deliberately carry -fno-math-errno instead.
+    # -std=gnu11 additionally leaves FMA contraction on by default, and measured here that
+    # single-ulp reassociation is enough to tip one ULP-sensitive test ("eccentric weight on a
+    # plank", 8 iterations) over its threshold.
     # Audits therefore run in the calibrated configuration: no fast-math, no contraction.
     target_compile_options(upgrade_test PRIVATE -O2 -fno-fast-math -ffp-contract=off)
     target_link_options(upgrade_test PRIVATE
