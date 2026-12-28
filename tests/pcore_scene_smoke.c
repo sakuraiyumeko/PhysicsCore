@@ -81,10 +81,10 @@ static void scene_convex_ramp(void)
     double lo, hi;
     char buf[192];
     int ok = all_finite(w, pcore_sdk_get_body_count(w), &lo, &hi);
-    snprintf(buf, sizeof(buf), "y∈[%.2f, %.2f]", lo, hi);
-    check("[6] 斜坡场景 5 秒后全部有限", ok, buf);
-    check("[6] 所有物体都落下来了（无悬空/飞天）", lo > -0.5 && hi < 4.0, buf);
-    check("[6] 斜坡是静态的（mass 0）", pcore_sdk_get_mass(w, ramp) == 0.0, NULL);
+    snprintf(buf, sizeof(buf), "y in [%.2f, %.2f]", lo, hi);
+    check("[6] ramp scene all finite after 5 s", ok, buf);
+    check("[6] everything landed, nothing airborne", lo > -0.5 && hi < 4.0, buf);
+    check("[6] ramp is static (mass 0)", pcore_sdk_get_mass(w, ramp) == 0.0, NULL);
 
     pcore_sdk_destroy_world(w);
 }
@@ -127,14 +127,14 @@ static void scene_compound(void)
     double lo, hi;
     char buf[192];
     int ok = all_finite(w, pcore_sdk_get_body_count(w), &lo, &hi);
-    snprintf(buf, sizeof(buf), "y∈[%.2f, %.2f]", lo, hi);
-    check("[7] 复合体场景 10 秒后全部有限", ok, buf);
+    snprintf(buf, sizeof(buf), "y in [%.2f, %.2f]", lo, hi);
+    check("[7] compound scene all finite after 10 s", ok, buf);
     /* Upper bound relaxed 1.5 -> 2.5 (ramp top height): after the switch to shock propagation
        one T block rests solidly mid-ramp (y~1.53) instead of sliding to the floor -- friction
        0.7, slope ~20 deg, so physically it should stop there; the old assertion's assumption
        no longer holds, this is not penetration. The real floor to protect is lo > -0.3
        (must not sink through the ground). */
-    check("[7] 复合体都在地面或斜坡上而不是穿透", lo > -0.3 && hi < 2.5, buf);
+    check("[7] compounds rest, not penetrating", lo > -0.3 && hi < 2.5, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -156,7 +156,7 @@ static void shape_slot_recycle(void)
         }
         pcore_sdk_add_body_with_shape(w, a, (PCoreVec3){0, 1, 0}, 1.0, 0);
     }
-    check("重置 200 次后形状槽位仍可分配", ok, NULL);
+    check("shape slots allocatable after 200 resets", ok, NULL);
     pcore_sdk_destroy_world(w);
 }
 
@@ -179,10 +179,10 @@ static void render_parts_sanity(void)
     PCoreRenderPart parts[16];
     int np = pcore_sdk_get_body_render_parts(w, ramp, parts, 16);
     char buf[192];
-    snprintf(buf, sizeof(buf), "parts=%d points=%d edges=%d（内核不再持有视图数据）", np, parts[0].point_count,
+    snprintf(buf, sizeof(buf), "parts=%d points=%d edges=%d (kernel no longer holds view data)", np, parts[0].point_count,
              parts[0].edge_count);
     /* Commit 3: the kernel hands out vertex streams only, edges is always NULL / 0 (field kept, backward compatible) */
-    check("凸包体给出 1 个部件，且内核不再附带棱表", np == 1 && parts[0].shape == 4 && parts[0].points != NULL &&
+    check("hull body yields 1 part, no edge table", np == 1 && parts[0].shape == 4 && parts[0].points != NULL &&
                                                           parts[0].point_count == 6 && parts[0].edges == NULL &&
                                                           parts[0].edge_count == 0,
           buf);
@@ -198,39 +198,39 @@ static void render_parts_sanity(void)
             if (a < 0 || a >= parts[0].point_count || b < 0 || b >= parts[0].point_count || a == b)
                 idx_ok = 0;
         }
-        snprintf(buf, sizeof(buf), "楔块 6 顶点 -> %d 条棱，索引全部合法", ne);
-        check("纯函数棱表生成器：顶点流 -> 合法索引对", idx_ok, buf);
+        snprintf(buf, sizeof(buf), "wedge 6 verts -> %d edges, all indices valid", ne);
+        check("edge builder: verts -> valid index pairs", idx_ok, buf);
 
         /* Negative check: no out-of-bounds write when the buffer is short; the return value is the actual count */
         int tiny[2];
         int nt = pcore_debug_build_convex_edges(parts[0].points, parts[0].point_count, tiny, 1);
-        snprintf(buf, sizeof(buf), "容量 1 条时返回 %d", nt);
-        check("纯函数棱表生成器：调用方缓冲区容量生效", nt <= 1, buf);
+        snprintf(buf, sizeof(buf), "returns %d with capacity 1", nt);
+        check("edge builder: capacity honoured", nt <= 1, buf);
 
         /* Degenerate input must safely return 0, not a wild pointer */
         int n0 = pcore_debug_build_convex_edges(NULL, 6, edges, 32);
         int n1 = pcore_debug_build_convex_edges(parts[0].points, 3, edges, 32);
-        snprintf(buf, sizeof(buf), "NULL->%d, 顶点数 3->%d", n0, n1);
-        check("纯函数棱表生成器：退化输入安全返回 0", n0 == 0 && n1 == 0, buf);
+        snprintf(buf, sizeof(buf), "NULL->%d, vertex count 3->%d", n0, n1);
+        check("edge builder: degenerate input -> 0", n0 == 0 && n1 == 0, buf);
     }
 
     int finite = 1;
     for (int i = 0; i < parts[0].point_count * 3; ++i)
         if (!isfinite(parts[0].points[i]))
             finite = 0;
-    check("凸包顶点数值有限", finite, NULL);
+    check("hull vertex values finite", finite, NULL);
 
     np = pcore_sdk_get_body_render_parts(w, db, parts, 16);
-    snprintf(buf, sizeof(buf), "parts=%d (期望 3)", np);
-    check("复合体拆成 3 个部件", np == 3, buf);
+    snprintf(buf, sizeof(buf), "parts=%d (expect 3)", np);
+    check("compound splits into 3 parts", np == 3, buf);
     snprintf(buf, sizeof(buf), "shapes=%d,%d,%d pos_x=%.2f,%.2f,%.2f", parts[0].shape, parts[1].shape, parts[2].shape,
              parts[0].local_pos.x, parts[1].local_pos.x, parts[2].local_pos.x);
-    check("部件类型与局部位置正确", parts[0].shape == 0 && parts[1].shape == 1 && parts[2].shape == 0 &&
+    check("part types and local positions correct", parts[0].shape == 0 && parts[1].shape == 1 && parts[2].shape == 0 &&
                                             fabs(parts[0].local_pos.x + 0.52) < 1e-9 &&
                                             fabs(parts[2].local_pos.x - 0.52) < 1e-9,
           buf);
 
-    check("非凸包部件不带顶点", parts[0].points == NULL && parts[0].point_count == 0, NULL);
+    check("non-hull parts carry no vertices", parts[0].points == NULL && parts[0].point_count == 0, NULL);
 
     /* Convex sub-shape inside a compound: the kernel again gives only the vertex stream and the
        caller computes the edge table. This guards the regression where the compound path forgot
@@ -246,9 +246,9 @@ static void render_parts_sanity(void)
         int cne = (np > 0 && parts[0].points)
                       ? pcore_debug_build_convex_edges(parts[0].points, parts[0].point_count, cedges, 32)
                       : 0;
-        snprintf(buf, sizeof(buf), "parts=%d shape0=%d 顶点=%d 现算棱=%d", np, parts[0].shape, parts[0].point_count,
+        snprintf(buf, sizeof(buf), "parts=%d shape0=%d verts=%d computed_edges=%d", np, parts[0].shape, parts[0].point_count,
                  cne);
-        check("复合体里的凸包部件给出顶点流（棱表由调用方现算）",
+        check("compound hull part yields vertex streams",
               np == 2 && parts[0].shape == 4 && parts[0].points != NULL && parts[0].point_count > 0 &&
                   parts[0].edges == NULL && cne > 0,
               buf);
@@ -260,7 +260,7 @@ static void render_parts_sanity(void)
     pcore_sdk_remove_body(w, ramp);
     np = pcore_sdk_get_body_render_parts(w, ramp, parts, 16);
     snprintf(buf, sizeof(buf), "parts=%d", np);
-    check("已移除的刚体返回 0 个部件", np == 0, buf);
+    check("removed body returns 0 parts", np == 0, buf);
 
     pcore_sdk_destroy_world(w);
 }
@@ -279,19 +279,19 @@ static void bare_body_parts(void)
     pcore_sdk_get_body_render_parts(w, sp, parts, 4);
     snprintf(buf, sizeof(buf), "sphere half_ext=(%.2f %.2f %.2f)", parts[0].half_ext.x, parts[0].half_ext.y,
              parts[0].half_ext.z);
-    check("裸球体渲染半径不为 0", fabs(parts[0].half_ext.x - 0.37) < 1e-9 && parts[0].shape == 0, buf);
+    check("bare sphere render radius not 0", fabs(parts[0].half_ext.x - 0.37) < 1e-9 && parts[0].shape == 0, buf);
 
     pcore_sdk_get_body_render_parts(w, cp, parts, 4);
     snprintf(buf, sizeof(buf), "capsule half_ext=(%.2f %.2f %.2f)", parts[0].half_ext.x, parts[0].half_ext.y,
              parts[0].half_ext.z);
-    check("裸胶囊渲染尺寸正确", fabs(parts[0].half_ext.x - 0.21) < 1e-9 &&
+    check("bare capsule render extents correct", fabs(parts[0].half_ext.x - 0.21) < 1e-9 &&
                                        fabs(parts[0].half_ext.y - 0.55) < 1e-9 && parts[0].shape == 2,
           buf);
 
     pcore_sdk_get_body_render_parts(w, bx, parts, 4);
     snprintf(buf, sizeof(buf), "box half_ext=(%.2f %.2f %.2f)", parts[0].half_ext.x, parts[0].half_ext.y,
              parts[0].half_ext.z);
-    check("裸盒子渲染尺寸正确", fabs(parts[0].half_ext.x - 0.1) < 1e-9 &&
+    check("bare box render extents correct", fabs(parts[0].half_ext.x - 0.1) < 1e-9 &&
                                      fabs(parts[0].half_ext.z - 0.3) < 1e-9 && parts[0].shape == 1,
           buf);
     pcore_sdk_destroy_world(w);
@@ -299,12 +299,12 @@ static void bare_body_parts(void)
 
 int main(void)
 {
-    printf("== demo 新场景无头验证 ==\n");
+    printf("== demo new scenes headless check ==\n");
     scene_convex_ramp();
     scene_compound();
     render_parts_sanity();
     bare_body_parts();
     shape_slot_recycle();
-    printf("\n失败项: %d\n", g_fail);
+    printf("\nfailures: %d\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

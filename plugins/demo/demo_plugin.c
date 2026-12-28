@@ -32,6 +32,8 @@ static int g_mat_meta_count = 0;
 
 static int g_rocket_id = -1;
 static double g_rocket_fuel = 0.0;
+static double g_rocket_log_timer = 0.0;
+static double g_rocket_elapsed = 0.0;
 
 static int g_wheel_motors[4] = {-1, -1, -1, -1};
 static int g_lift_slider = -1;
@@ -85,8 +87,8 @@ static bool demo_load_materials(PCoreWorld *w, const char *mat_path, const char 
                    name, &dens, surf, &e, &mu, &cd1, &cd2, &rdrag) == 8)
         {
             int id = g_mat_meta_count++;
-            /* 用 snprintf 而不是 strncpy：后者在 -Wstringop-truncation 下会报"可能不补 \0"，
-               而且这里本来就要求一定截断。 */
+            /* Use snprintf, not strncpy: the latter trips -Wstringop-truncation ("may not append \0"),
+               and truncation is exactly what is wanted here anyway. */
             snprintf(g_mat_meta[id].name, DEMO_NAME_LEN, "%s", name);
             snprintf(g_mat_meta[id].surface_key, DEMO_NAME_LEN, "%s", surf);
             g_mat_meta[id].density = dens;
@@ -137,8 +139,8 @@ static void load_config(PCoreWorld *w)
     if (last_slash)
         *last_slash = '\0';
 
-    /* buf 开 2*MAX_PATH+32：exe_dir 本身就能长达 MAX_PATH，再拼子路径必然超出。
-       GCC 的 -Wformat-truncation 只按声明容量做静态推断，容量够就能证明不会截断。 */
+    /* Buffers are 2*MAX_PATH+32: exe_dir alone can already be MAX_PATH long, appending a subpath is bound to exceed it.
+       GCC's -Wformat-truncation only infers statically from the declared capacity, so enough capacity proves no truncation. */
     char mat_path[2 * MAX_PATH + 32], pair_path[2 * MAX_PATH + 32];
     snprintf(mat_path, sizeof(mat_path), "%s\\assets\\materials.mat", exe_dir);
     snprintf(pair_path, sizeof(pair_path), "%s\\assets\\interactions.matpair", exe_dir);
@@ -164,6 +166,9 @@ static PCoreWorld *prepare_scene(void)
         return NULL;
     g_rocket_id = -1;
     g_rocket_fuel = 0.0;
+    g_rocket_log_timer = 0.0;
+    g_rocket_elapsed = 0.0;
+
     g_lift_slider = -1;
     for (int i = 0; i < 4; ++i)
         g_wheel_motors[i] = -1;
@@ -447,22 +452,19 @@ static void scene_mesh_terrain(void)
         g_host->log_info("MESH", "[5] 512-Tri Wave Valley Mesh! Press [V] to remove body, [B] to spawn & recycle slot!");
     }
 }
-/* ---- [6] 凸包斜坡  /  [7] 复合体 ---- */
+/* ---- [6] Convex hull ramp  /  [7] Compound bodies ---- */
 
-/* 三棱柱斜坡：x=-3.2 处高 2.4，x=3.2 处落地，z 方向 ±2.2 */
+/* Triangular prism ramp: 2.4 high at x=-3.2, lands on the ground at x=3.2, ±2.2 along z */
 static const PCoreVec3 RAMP_VERTS[6] = {
-    {-3.2, 0.0, -2.2}, {3.2, 0.0, -2.2}, {-3.2, 2.4, -2.2},
-    {-3.2, 0.0, 2.2},  {3.2, 0.0, 2.2},  {-3.2, 2.4, 2.2}};
+    {-3.2, 0.0, -2.2}, {3.2, 0.0, -2.2}, {-3.2, 2.4, -2.2}, {-3.2, 0.0, 2.2}, {3.2, 0.0, 2.2}, {-3.2, 2.4, 2.2}};
 
-/* 五面锥（5 顶点，刚好卡在凸包最小顶点数上） */
+/* Five-faced pyramid (5 vertices, sitting exactly on the convex hull minimum) */
 static const PCoreVec3 PYRAMID_VERTS[5] = {
-    {-0.34, -0.34, -0.34}, {0.34, -0.34, -0.34}, {0.34, -0.34, 0.34},
-    {-0.34, -0.34, 0.34},  {0.0, 0.42, 0.0}};
+    {-0.34, -0.34, -0.34}, {0.34, -0.34, -0.34}, {0.34, -0.34, 0.34}, {-0.34, -0.34, 0.34}, {0.0, 0.42, 0.0}};
 
-/* 不对称楔块，丢下去会拖歪 */
+/* Asymmetric wedge, it drops and drags itself crooked */
 static const PCoreVec3 TUMBLER_VERTS[6] = {
-    {-0.45, -0.30, -0.25}, {0.45, -0.30, -0.25}, {0.45, -0.30, 0.25}, {-0.45, -0.30, 0.25},
-    {0.10, 0.45, 0.0},     {-0.35, 0.40, 0.05}};
+    {-0.45, -0.30, -0.25}, {0.45, -0.30, -0.25}, {0.45, -0.30, 0.25}, {-0.45, -0.30, 0.25}, {0.10, 0.45, 0.0}, {-0.35, 0.40, 0.05}};
 
 static double mat_density(int mat_id)
 {
@@ -494,20 +496,20 @@ static void scene_convex_ramp(void)
     pcore_sdk_world_init(w, 9.8, 0.0);
     pcore_sdk_add_plane(w, (PCoreVec3){0.0, 0.0, 0.0}, (PCoreVec3){0.0, 1.0, 0.0}, mat_concrete);
 
-    /* 静态斜坡。凸包只能靠烘焙顶点定方向，所以斜面直接写进顶点里 */
+    /* Static ramp. A convex hull is oriented only by its baked vertices, so the slope goes straight into the vertex data */
     spawn_convex_by_mat(w, RAMP_VERTS, 6, (PCoreVec3){0.0, 0.0, 0.0}, 0.0, mat_steel, true);
 
-    /* 斜面上一排不规则楔块，带初速往下拖 */
+    /* A row of irregular wedges on the slope, dragging themselves down with some initial speed */
     for (int i = 0; i < 4; ++i)
     {
         int body = spawn_convex_by_mat(w, TUMBLER_VERTS, 6,
                                        (PCoreVec3){-2.4 + i * 0.55, 2.5 + i * 0.9, -0.8 + i * 0.55},
                                        0.10, (i % 2) ? mat_oak : mat_rubber, false);
-        pcore_sdk_set_rotation(w, body, (PCoreQuat){0.9239, 0.0, 0.0, 0.3827}); /* 绕 z 转 45° */
+        pcore_sdk_set_rotation(w, body, (PCoreQuat){0.9239, 0.0, 0.0, 0.3827}); /* 45° about z */
         pcore_sdk_set_momentum(w, body, (PCoreVec3){60.0, 0.0, 20.0});
     }
 
-    /* 静态锥体障碍 + 一把球 */
+    /* Static pyramid obstacle + a handful of balls */
     spawn_convex_by_mat(w, PYRAMID_VERTS, 5, (PCoreVec3){0.6, 0.36, 0.0}, 0.0, mat_steel, true);
     for (int i = 0; i < 6; ++i)
         spawn_sphere_by_mat(w, (PCoreVec3){-2.0 + i * 0.4, 3.4 + i * 0.5, 1.2 - i * 0.42}, 0.22, mat_rubber, false);
@@ -538,21 +540,21 @@ static void scene_compound_shapes(void)
     int bar_shape = pcore_sdk_create_box_shape(w, (PCoreVec3){0.36, 0.05, 0.05});
     int head_shape = pcore_sdk_create_box_shape(w, (PCoreVec3){0.10, 0.16, 0.16});
 
-    /* 哑铃：球 + 杆 + 球 */
+    /* Dumbbell: ball + rod + ball */
     int dumbell_kids[3] = {ball_shape, rod_shape, ball_shape};
     PCoreVec3 dumbell_local[3] = {{-0.52, 0.0, 0.0}, {0.0, 0.0, 0.0}, {0.52, 0.0, 0.0}};
     double dumbell_w[3] = {1.0, 0.35, 1.0};
     int dumbell_shape = pcore_sdk_create_compound_shape(w, dumbell_kids, dumbell_local, dumbell_w, 3);
     double dumbell_vol = 2.0 * (4.0 / 3.0) * PI_VAL * 0.24 * 0.24 * 0.24 + 8.0 * 0.30 * 0.07 * 0.07;
 
-    /* T 型块 */
+    /* T-block */
     int t_kids[2] = {plate_shape, stem_shape};
     PCoreVec3 t_local[2] = {{0.0, 0.0, 0.0}, {0.0, 0.40, 0.0}};
     double t_w[2] = {1.6, 1.0};
     int t_shape = pcore_sdk_create_compound_shape(w, t_kids, t_local, t_w, 2);
     double t_vol = 8.0 * (0.42 * 0.08 * 0.14 + 0.08 * 0.32 * 0.14);
 
-    /* 锤子：柄偏一头，质心不在几何中心 */
+    /* Hammer: the handle sits off to one side, so the centre of mass is not the geometric centre */
     int hammer_kids[2] = {bar_shape, head_shape};
     PCoreVec3 hammer_local[2] = {{0.0, 0.0, 0.0}, {0.40, 0.0, 0.0}};
     double hammer_w[2] = {0.6, 1.4};
@@ -584,7 +586,7 @@ static void scene_compound_shapes(void)
         g_host->log_info("COMPOUND", "[7] Compound bodies: dumbbell / T-block / hammer, each part gets its own colour.");
 }
 
-/* ---- [8] 平方反比引力轨道  /  [9] 八字三体 ---- */
+/* ---- [8] Inverse-square gravity orbits  /  [9] Figure-eight three-body ---- */
 
 static int spawn_orbiter(PCoreWorld *w, double mu, double radius, double theta, double speed_ratio,
                          int kind, int mat_id, int source_idx)
@@ -599,7 +601,7 @@ static int spawn_orbiter(PCoreWorld *w, double mu, double radius, double theta, 
         b = pcore_sdk_add_sphere(w, pos, 0.13, 1.0, mat_id);
     if (b < 0)
         return -1;
-    /* 轨道场景里让天体互不碰撞，否则一次擦身就把轨道毁了 */
+    /* Keep orbiting bodies from colliding, otherwise a single grazing pass wrecks the orbit */
     pcore_sdk_set_collision_filter(w, b, 0x2u, 0x0u);
     if (speed_ratio == 1.0)
     {
@@ -622,24 +624,24 @@ static void scene_gravity_orbits(void)
     int mat_rubber = find_mat_id("rubber");
     int mat_oak = find_mat_id("oak_wood");
 
-    /* 只有平方反比引力，没有均匀重力也没有阻力 */
+    /* Inverse-square gravity only, no uniform gravity and no drag */
     pcore_sdk_world_init(w, 0.0, 0.0);
     const double mu = 40.0;
     int src = pcore_sdk_add_gravity_source(w, (PCoreVec3){0.0, 0.0, 0.0}, mu);
     pcore_sdk_set_gravity_softening(w, 0.02);
-    /* 中心天体：静态球，只负责好看（质量 0 就不参与动力学） */
+    /* Central body: a static sphere, purely for looks (mass 0 keeps it out of the dynamics) */
     pcore_sdk_add_sphere(w, (PCoreVec3){0.0, 0.0, 0.0}, 0.45, 0.0, mat_steel);
 
-    /* 圆轨道：半径越大越慢，T = 2π√(r³/μ) */
+    /* Circular orbits: the larger the radius the slower the body, T = 2π√(r³/μ) */
     const double radii[5] = {2.0, 2.8, 3.7, 4.8, 6.2};
     for (int i = 0; i < 5; ++i)
         spawn_orbiter(w, mu, radii[i], 0.7 * (double)i, 1.0, 0, (i % 2) ? mat_oak : mat_rubber, src);
 
-    /* 椭圆：速度取 0.58 倍圆速度，出发点变成远地点，会掉到 r≈1 再荡回来 */
-    spawn_orbiter(w, mu, 6.6, 2.1, 0.58, 1, mat_steel, src);   /* 盒子：椭圆 */
+    /* Ellipse: speed is 0.58x circular, so the start point becomes apoapsis; it falls to r≈1 and swings back */
+    spawn_orbiter(w, mu, 6.6, 2.1, 0.58, 1, mat_steel, src); /* box: ellipse */
 
-    /* 双曲线掠过：速度大于逃逸速度，只来一次 */
-    spawn_orbiter(w, mu, 9.0, 3.6, 1.35, 2, mat_oak, src);     /* 胶囊：掠飞 */
+    /* Hyperbolic fly-by: speed above escape velocity, it only comes through once */
+    spawn_orbiter(w, mu, 9.0, 3.6, 1.35, 2, mat_oak, src); /* capsule: fly-by */
 
     g_host->tracked_body_id = -1;
     if (g_host->log_info)
@@ -659,8 +661,8 @@ static void scene_figure_eight(void)
     pcore_sdk_world_init(w, 0.0, 0.0);
     pcore_sdk_set_gravity_softening(w, 0.01);
 
-    /* Chenciner-Montgomery 八字解：三个等质量天体互相吸引，走同一条 8 字轨道。
-       放大 s 倍时位置 ×s、速度 ×s、mu = G*m ×s³，周期保持不变（≈6.33 s）。 */
+    /* Chenciner-Montgomery figure-eight solution: three equal-mass bodies attract each other along one 8-shaped orbit.
+       Scaling by s multiplies positions by s, velocities by s and mu = G*m by s³, the period stays put (~6.33 s). */
     const double s = 4.0;
     const double mu = s * s * s;
     static const double base_p[3][2] = {{-0.97000436, 0.24308753}, {0.0, 0.0}, {0.97000436, -0.24308753}};
@@ -669,7 +671,7 @@ static void scene_figure_eight(void)
     for (int i = 0; i < 3; ++i)
     {
         int b = pcore_sdk_add_sphere(w, (PCoreVec3){base_p[i][0] * s, base_p[i][1] * s, 0.0}, 0.16, 1.0, mats[i]);
-        pcore_sdk_set_collision_filter(w, b, 0x2u, 0x0u); /* 只看引力，不碰撞 */
+        pcore_sdk_set_collision_filter(w, b, 0x2u, 0x0u); /* gravity only, no collisions */
         pcore_sdk_set_momentum(w, b, (PCoreVec3){base_v[i][0] * s, base_v[i][1] * s, 0.0});
         pcore_sdk_add_gravity_source_for_body(w, b, mu);
     }
@@ -742,17 +744,39 @@ static void on_update(BaseHost *host, double dt)
         g_perf_accum_ms = 0.0;
         g_perf_frames = 0;
     }
-    if (g_rocket_id >= 0 && g_rocket_fuel > 0.0)
+    if (g_rocket_id >= 0)
     {
-        double dm = 2.5 * dt;
-        if (dm > g_rocket_fuel)
-            dm = g_rocket_fuel;
-        g_rocket_fuel -= dm;
-        double cur_m = pcore_sdk_get_mass(g_world, g_rocket_id);
-        if (cur_m - dm > 0.5)
-            pcore_sdk_set_mass(g_world, g_rocket_id, cur_m - dm);
-        pcore_sdk_apply_impulse(g_world, g_rocket_id, (PCoreVec3){0.0, dm * 48.0, 0.0}, (PCoreVec3){0.0, 0.0, 0.0});
+        if (g_rocket_fuel > 0.0 && dt > 0.0)
+        {
+            double dm = 2.5 * dt;
+            if (dm > g_rocket_fuel)
+                dm = g_rocket_fuel;
+            g_rocket_fuel -= dm;
+            double cur_m = pcore_sdk_get_mass(g_world, g_rocket_id);
+            if (cur_m - dm > 0.5)
+                pcore_sdk_set_mass(g_world, g_rocket_id, cur_m - dm);
+            double thrust_force = (dm / dt) * 160.0;
+            pcore_sdk_apply_force(g_world, g_rocket_id, (PCoreVec3){0.0, thrust_force, 0.0}, (PCoreVec3){0.0, 0.0, 0.0});
+        }
+        g_rocket_elapsed += dt;
+        g_rocket_log_timer += dt;
+        if (g_rocket_log_timer >= 0.5)
+        {
+            g_rocket_log_timer -= 0.5;
+            PCoreVec3 pos = {0};
+            PCoreQuat rot = {1, 0, 0, 0};
+            pcore_sdk_get_transform(g_world, g_rocket_id, &pos, &rot);
+            char rmsg[256];
+            snprintf(rmsg, sizeof(rmsg),
+                     "t=%.2fs | fuel=%.2f mass=%.2f | pos=(%.2f, %.2f, %.2f) | rot=(%.2f, %.2f, %.2f, %.2f) | contacts=%d",
+                     g_rocket_elapsed, g_rocket_fuel, pcore_sdk_get_mass(g_world, g_rocket_id),
+                     pos.x, pos.y, pos.z, rot.w, rot.x, rot.y, rot.z,
+                     pcore_sdk_get_contact_count(g_world));
+            if (host->log_info)
+                host->log_info("ROCKET", rmsg);
+        }
     }
+
     if (!host->renderer)
         return;
     if (g_wheel_motors[0] >= 0)
@@ -860,7 +884,7 @@ static void on_update(BaseHost *host, double dt)
         if (down && !num_was_down[i])
         {
             host->on_reset_scene = scenes[i];
-            scenes[i]();   /* 少了这对括号就是空语句，按数字键只会换掉回调不会建场景 */
+            scenes[i](); /* without these parentheses it is an empty statement: the digit key would swap the callback but build nothing */
         }
         num_was_down[i] = down;
     }

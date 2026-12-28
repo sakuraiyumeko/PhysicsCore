@@ -59,8 +59,8 @@ static void test_circular_orbit(void)
             rmax = d;
     }
     char buf[192];
-    snprintf(buf, sizeof(buf), "r∈[%.4f, %.4f] 起始 %.2f, 10 个周期", rmin, rmax, r0);
-    check("圆轨道半径漂移 < 3%", (rmax - rmin) / r0 < 0.03 && rmin > r0 * 0.97, buf);
+    snprintf(buf, sizeof(buf), "r in [%.4f, %.4f] start %.2f, 10 periods", rmin, rmax, r0);
+    check("circular orbit radius drift < 3%", (rmax - rmin) / r0 < 0.03 && rmin > r0 * 0.97, buf);
 
     /* Period: the time to come back near the start must match the analytic value */
     double t = 0.0;
@@ -77,8 +77,8 @@ static void test_circular_orbit(void)
         prev_x = p.x;
     }
     double t_measured = t / (double)(crossings ? crossings : 1);
-    snprintf(buf, sizeof(buf), "实测 %.3f s, 解析 %.3f s", t_measured, period);
-    check("轨道周期与解析值一致（<1%）", crossings >= 2 && fabs(t_measured - period) / period < 0.01, buf);
+    snprintf(buf, sizeof(buf), "measured %.3f s, analytic %.3f s", t_measured, period);
+    check("orbit period matches analytic (<1%)", crossings >= 2 && fabs(t_measured - period) / period < 0.01, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -118,8 +118,8 @@ static void test_kepler_third_law(void)
     char buf[192];
     double measured = (periods[1] > 0.0) ? (periods[1] / periods[0]) : 0.0;
     double analytic = pow(radii[1] / radii[0], 1.5);
-    snprintf(buf, sizeof(buf), "T2/T1 实测 %.4f, 解析 (r2/r1)^1.5 = %.4f", measured, analytic);
-    check("Kepler 第三定律 T ∝ r^1.5", measured > 0.0 && fabs(measured - analytic) / analytic < 0.02, buf);
+    snprintf(buf, sizeof(buf), "T2/T1 measured %.4f, analytic (r2/r1)^1.5 = %.4f", measured, analytic);
+    check("Kepler third law T ~ r^1.5", measured > 0.0 && fabs(measured - analytic) / analytic < 0.02, buf);
 }
 
 /* Ellipse: launch tangentially from r=4 at 0.62x circular speed; orbit must stay within a(1-e)..a(1+e) */
@@ -151,8 +151,8 @@ static void test_elliptic_orbit(void)
             rmax = d;
     }
     char buf[192];
-    snprintf(buf, sizeof(buf), "r∈[%.3f, %.3f] 解析 [%.3f, %.3f]", rmin, rmax, peri, aph);
-    check("椭圆轨道近/远地点符合开普勒", fabs(rmin - peri) / peri < 0.05 && fabs(rmax - aph) / aph < 0.05, buf);
+    snprintf(buf, sizeof(buf), "r in [%.3f, %.3f] analytic [%.3f, %.3f]", rmin, rmax, peri, aph);
+    check("elliptic apoapsis/periapsis match Kepler", fabs(rmin - peri) / peri < 0.05 && fabs(rmax - aph) / aph < 0.05, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -207,10 +207,10 @@ static void test_figure_eight(void)
         if (d > worst)
             worst = d;
     }
-    snprintf(buf, sizeof(buf), "一个周期后最大偏离 %.3f（轨道尺寸 ~%.1f）", worst, s * 0.97);
-    check("八字解跑满一个周期后回到原位（<15%）", worst < 0.15 * s * 0.97, buf);
-    snprintf(buf, sizeof(buf), "rmax=%.2f（应 ≈%.2f）", rmax, s * 0.97);
-    check("八字解不发散", rmax < s * 1.3, buf);
+    snprintf(buf, sizeof(buf), "max deviation after one period %.3f (orbit size ~%.1f)", worst, s * 0.97);
+    check("figure-eight returns after one period (<15%)", worst < 0.15 * s * 0.97, buf);
+    snprintf(buf, sizeof(buf), "rmax=%.2f (expected ~%.2f)", rmax, s * 0.97);
+    check("figure-eight stays bounded", rmax < s * 1.3, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -235,8 +235,8 @@ static void test_softening(void)
     }
     char buf[192];
     PCoreVec3 p = pos_of(w, body);
-    snprintf(buf, sizeof(buf), "终点 (%.3f %.3f %.3f)", p.x, p.y, p.z);
-    check("头部俯冲经 softening 后仍有限", ok, buf);
+    snprintf(buf, sizeof(buf), "end point (%.3f %.3f %.3f)", p.x, p.y, p.z);
+    check("head-on dive stays finite with softening", ok, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -253,20 +253,20 @@ static void test_no_sleep(void)
         pcore_sdk_step(w, 1.0 / 120.0, 4, 8);
     char buf[192];
     double d = dist_to(pos_of(w, body), (PCoreVec3){0, 0, 0});
-    snprintf(buf, sizeof(buf), "r=%.3f（起始 %.1f），若睡眠会卡死在原地", d, r0);
-    check("引力场中的刚体不会睡着", fabs(d - r0) / r0 < 0.05, buf);
+    snprintf(buf, sizeof(buf), "r=%.3f (start %.1f), would stall in place if asleep", d, r0);
+    check("rigid body in gravity field never sleeps", fabs(d - r0) / r0 < 0.05, buf);
     pcore_sdk_destroy_world(w);
 }
 
 int main(void)
 {
-    printf("== 平方反比引力验证 ==\n");
+    printf("== inverse-square gravity check ==\n");
     test_circular_orbit();
     test_kepler_third_law();
     test_elliptic_orbit();
     test_figure_eight();
     test_softening();
     test_no_sleep();
-    printf("\n失败项: %d\n", g_fail);
+    printf("\nfailures: %d\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -91,7 +91,7 @@ static void compare_line(const char *got)
         if (g_first_bad_line < 0)
         {
             g_first_bad_line = g_base_line + 1;
-            snprintf(g_first_bad_detail, sizeof(g_first_bad_detail), "基线提前结束（缺这一行）");
+            snprintf(g_first_bad_detail, sizeof(g_first_bad_detail), "baseline ends early (this line missing)");
         }
         g_mismatch_lines++;
         g_base_line++;
@@ -121,7 +121,7 @@ static void compare_line(const char *got)
                 {
                     g_first_bad_line = g_base_line;
                     snprintf(g_first_bad_detail, sizeof(g_first_bad_detail),
-                             "token 个数不同\n  基线: %.300s\n  当前: %.300s", base, got);
+                             "token count differs\n  baseline: %.300s\n  current: %.300s", base, got);
                 }
             }
             return;
@@ -153,7 +153,7 @@ static void compare_line(const char *got)
             {
                 g_first_bad_line = g_base_line;
                 snprintf(g_first_bad_detail, sizeof(g_first_bad_detail),
-                         "token '%.*s' != '%.*s'\n  基线: %.300s\n  当前: %.300s", (int)plen, p, (int)qlen, q, base, got);
+                         "token '%.*s' != '%.*s'\n  baseline: %.300s\n  current: %.300s", (int)plen, p, (int)qlen, q, base, got);
             }
         }
         p = pe;
@@ -327,7 +327,7 @@ static void summary(const char *scene, const PCoreWorld *w, const int *ids, int 
         if (b->sleeping)
             asleep++;
     }
-    printf("  >> %s 汇总：入睡 %d/%d  max|xz| %.5f  max|mom| %.5f  KE %.6g  skip_solves %d\n", scene, asleep, n,
+    printf("  >> %s summary: asleep %d/%d  max|xz| %.5f  max|mom| %.5f  KE %.6g  skip_solves %d\n", scene, asleep, n,
            max_xz, max_pm, total_kinetic(w, ids, n), w->islands.skip_manifold_solves);
 }
 
@@ -441,7 +441,7 @@ static void scene_chain(void)
             max_seg = d;
     }
     if (g_mode == VIEW_HUMAN)
-        printf("  >> chain 最大段长 %.5f（理想 %.4f，拉长 %.2f%%）\n", max_seg, 2 * hy,
+        printf("  >> chain max segment %.5f (ideal %.4f, stretch %.2f%%)\n", max_seg, 2 * hy,
                100.0 * (max_seg - 2 * hy) / (2 * hy));
     summary("chain", w, aud, 1 + N);
     pcore_sdk_destroy_world(w);
@@ -552,8 +552,8 @@ static void scene_column_knock(void)
         {
             bool ok = pcore_sdk_remove_body(w, ids[0]);
             if (g_mode == VIEW_HUMAN)
-                printf("\n\n### 第 %d 帧：remove_body(底球 %d) -> %s；上面 7 个都在睡，看会不会醒 ###\n", s, ids[0],
-                       ok ? "成功" : "失败");
+                printf("\n\n### frame %d: remove_body(bottom sphere %d) -> %s; the 7 above are all asleep, watch for waking ###\n", s, ids[0],
+                       ok ? "ok" : "failed");
         }
         pcore_sdk_step(w, 1.0 / 120.0, 1, 14);
         if (s % 60 == 0 || (s >= settle && s % 10 == 0))
@@ -629,7 +629,7 @@ int main(int argc, char **argv)
         g_base = fopen(argv[2], "r");
         if (!g_base)
         {
-            fprintf(stderr, "打不开基线文件：%s\n", argv[2]);
+            fprintf(stderr, "cannot open baseline file: %s\n", argv[2]);
             return 2;
         }
     }
@@ -661,16 +661,16 @@ int main(int argc, char **argv)
             if (g_first_bad_line < 0)
             {
                 g_first_bad_line = g_base_line + 1;
-                snprintf(g_first_bad_detail, sizeof(g_first_bad_detail), "基线还有 %d 行多余内容", tail);
+                snprintf(g_first_bad_detail, sizeof(g_first_bad_detail), "baseline has %d extra lines", tail);
             }
         }
-        printf("轨迹比对：%ld 行，不一致 %ld 行，最大数值偏差 %.3g\n", g_compared_lines, g_mismatch_lines, g_max_dev);
+        printf("trajectory compare: %ld lines, %ld mismatched, max numeric deviation %.3g\n", g_compared_lines, g_mismatch_lines, g_max_dev);
         if (g_mismatch_lines == 0)
         {
-            printf("ZERO-DRIFT PASS（逐位一致）\n");
+            printf("ZERO-DRIFT PASS (bit-identical)\n");
             return 0;
         }
-        printf("ZERO-DRIFT FAIL：首个不一致在第 %ld 行\n  %s\n", g_first_bad_line, g_first_bad_detail);
+        printf("ZERO-DRIFT FAIL: first mismatch at line %ld\n  %s\n", g_first_bad_line, g_first_bad_detail);
         return 1;
     }
     return 0;

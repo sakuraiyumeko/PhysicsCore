@@ -45,9 +45,9 @@ static void test_free_fall_exact(void)
     double expect = y0 + v0 * t - 0.5 * g * t * t;
     double got = pos(w, b).y;
     char buf[192];
-    snprintf(buf, sizeof(buf), "实测 %.9f 解析 %.9f 误差 %.2e (相对 %.2e)", got, expect, fabs(got - expect),
+    snprintf(buf, sizeof(buf), "measured %.9f analytic %.9f error %.2e (relative %.2e)", got, expect, fabs(got - expect),
              fabs(got - expect) / fabs(expect));
-    check("自由落体与解析抛物线一致（<1e-9）", fabs(got - expect) < 1e-9, buf);
+    check("free fall matches analytic parabola (<1e-9)", fabs(got - expect) < 1e-9, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -69,8 +69,8 @@ static void test_constant_force_exact(void)
     double expect = 0.5 * (fx / mass) * t * t;
     double got = pos(w, b).x;
     char buf[192];
-    snprintf(buf, sizeof(buf), "实测 %.9f 解析 %.9f 误差 %.2e", got, expect, fabs(got - expect));
-    check("恒外力下 x=½at²（<1e-6）", fabs(got - expect) < 1e-6, buf);
+    snprintf(buf, sizeof(buf), "measured %.9f analytic %.9f error %.2e", got, expect, fabs(got - expect));
+    check("constant force gives x=0.5*a*t^2 (<1e-6)", fabs(got - expect) < 1e-6, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -98,8 +98,8 @@ static void test_terminal_velocity(void)
     double k = density * area * 0.5;
     double expect = fx / k;
     char buf[192];
-    snprintf(buf, sizeof(buf), "末速度 %.4f，理论 F/k = %.4f", v, expect);
-    check("阻力下稳到终端速度 F/k_eff", fabs(v - expect) / expect < 0.02, buf);
+    snprintf(buf, sizeof(buf), "terminal velocity %.4f, theoretical F/k = %.4f", v, expect);
+    check("with drag settles at terminal velocity F/k_eff", fabs(v - expect) / expect < 0.02, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -115,9 +115,9 @@ static void test_diagonal_force_direction(void)
     }
     PCoreVec3 p = pos(w, b);
     char buf[192];
-    snprintf(buf, sizeof(buf), "位移比 x:y:z = %.4f : %.4f : %.4f", p.x, p.y, p.z);
+    snprintf(buf, sizeof(buf), "displacement ratio x:y:z = %.4f : %.4f : %.4f", p.x, p.y, p.z);
     /* force ratio 1:2:-3, displacement must share the same ratio */
-    check("三轴位移比等于力比", fabs(p.y / p.x - 2.0) < 1e-9 && fabs(p.z / p.x + 3.0) < 1e-9, buf);
+    check("axis displacement ratios equal force ratios", fabs(p.y / p.x - 2.0) < 1e-9 && fabs(p.z / p.x + 3.0) < 1e-9, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -137,19 +137,19 @@ static void test_source_path_consistency(void)
     /* Uniform gravity now shares the 4th-order symplectic scheme with inverse-square gravity,
        so free fall in a mixed field must match the analytic parabola: no N*0.5*g*dt^2 truncation term left */
     char buf[192];
-    snprintf(buf, sizeof(buf), "实测 %.12f 解析 %.12f 差 %.2e", got, expect, fabs(got - expect));
-    check("混合引力场下自由落体与解析一致（<1e-12）", fabs(got - expect) < 1e-12, buf);
+    snprintf(buf, sizeof(buf), "measured %.12f analytic %.12f diff %.2e", got, expect, fabs(got - expect));
+    check("mixed-field fall matches analytic (<1e-12)", fabs(got - expect) < 1e-12, buf);
     pcore_sdk_destroy_world(w);
 }
 
 int main(void)
 {
-    printf("== 积分器验证 ==\n");
+    printf("== integrator check ==\n");
     test_free_fall_exact();
     test_constant_force_exact();
     test_terminal_velocity();
     test_diagonal_force_direction();
     test_source_path_consistency();
-    printf("\n失败项: %d\n", g_fail);
+    printf("\nfailures: %d\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

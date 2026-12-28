@@ -111,7 +111,7 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
 
     add_custom_target(ubsan_check
         COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_SOURCE_DIR}/build/ubsan"
-        COMMENT "UBSan trap 模式：编译并运行全部审计套件"
+        COMMENT "UBSan trap mode: build and run every audit suite"
         VERBATIM)
 
     foreach(suite ${PCORE_AUDIT_SUITES})

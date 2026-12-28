@@ -162,10 +162,10 @@ int main(void)
         }
     }
 
-    printf("\n清晰用例 %d：漏报 %d (%.2f%%)  误报 %d (%.2f%%)\n", cases, miss,
+    printf("\nclear cases %d: misses %d (%.2f%%)  false positives %d (%.2f%%)\n", cases, miss,
            100.0 * miss / (cases ? cases : 1), false_pos, 100.0 * false_pos / (cases ? cases : 1));
-    printf("穿透深度误差：均值 %.4f  最大 %.4f（比较 %d 例）\n", sum_pen_err / (pen_cases ? pen_cases : 1),
+    printf("penetration depth error: mean %.4f  max %.4f (%d cases)\n", sum_pen_err / (pen_cases ? pen_cases : 1),
            worst_pen_err, pen_cases);
-    printf("法线最大夹角 %.2f°\n", worst_ang_err);
+    printf("max normal angle %.2f deg\n", worst_ang_err);
     return 0;
 }

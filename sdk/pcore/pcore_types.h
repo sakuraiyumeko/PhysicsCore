@@ -294,7 +294,7 @@ typedef struct
     double pad; /* align to 64 B */
 } PCoreSolverInertia;
 
-_Static_assert(sizeof(PCoreSolverInertia) == 64, "PCoreSolverInertia 必须是 64 字节（1 条 cache line）");
+_Static_assert(sizeof(PCoreSolverInertia) == 64, "PCoreSolverInertia must be 64 bytes (one cache line)");
 
 /* Per-contact-point precomputation block for the velocity solver (separate parallel arrays,
    **not** inside PCoreManifold).
@@ -328,7 +328,7 @@ typedef struct
     double denom_lock_t2;
 } PCoreContactCache;
 
-_Static_assert(sizeof(PCoreContactCache) == 96, "PCoreContactCache 必须是 96 字节");
+_Static_assert(sizeof(PCoreContactCache) == 96, "PCoreContactCache must be 96 bytes");
 
 /* Cold data slot in one-to-one correspondence with PCoreManifold: not walked by the solver. */
 typedef struct

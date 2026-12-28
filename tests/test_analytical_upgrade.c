@@ -289,10 +289,10 @@ static void bench_raycast(void)
     pcore_sdk_destroy_world(w);
 
     char buf[256];
-    snprintf(buf, sizeof(buf), "Cyrus-Beck %.1f ms / GJK 回退 %.1f ms，加速比 %.1fx（命中 %d vs %d）",
+    snprintf(buf, sizeof(buf), "Cyrus-Beck %.1f ms / GJK fallback %.1f ms, speedup %.1fx (hits %d vs %d)",
              ms_cb, ms_gjk, (ms_cb > 0.01) ? (ms_gjk / ms_cb) : 0.0, hits1, hits2);
-    check("10 万条射线：解析路径显著快于 GJK 回退", ms_cb > 0.0 && ms_gjk > ms_cb, buf);
-    printf("    [参考] 两条路径命中数应当接近（同几何、同随机序列）: 差 %d\n",
+    check("100000 rays: the analytic path is markedly faster than the GJK fallback", ms_cb > 0.0 && ms_gjk > ms_cb, buf);
+    printf("    [ref] the two paths should report close hit counts (same geometry, same random sequence): diff %d\n",
            (hits1 > hits2) ? (hits1 - hits2) : (hits2 - hits1));
 }
 
@@ -314,9 +314,9 @@ static void bench_rotation(void)
     pcore_sdk_get_transform(w, b, &p, &q);
     double qn = sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
     char buf[256];
-    snprintf(buf, sizeof(buf), "%d 步耗时 %.1f ms（%.2f µs/步），末态 ‖q‖=%.15f", STEPS, ms,
+    snprintf(buf, sizeof(buf), "%d steps took %.1f ms (%.2f us/step), final |q|=%.15f", STEPS, ms,
              ms * 1000.0 / STEPS, qn);
-    check("百万步带力矩+阻尼旋转积分", ms > 0.0 && fabs(qn - 1.0) < 1e-13, buf);
+    check("million-step rotational integration with torque + damping", ms > 0.0 && fabs(qn - 1.0) < 1e-13, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -365,10 +365,10 @@ static void test_angular_analytic(void)
     double qn = sqrt(qf.w * qf.w + qf.x * qf.x + qf.y * qf.y + qf.z * qf.z);
 
     char buf[256];
-    snprintf(buf, sizeof(buf), "θ=%.12f 解析 %.12f 相对误差 %.2e", angle, theta, rel);
-    check("恒定力矩+阻尼：转角对齐解析解（<1e-11）", rel < 1e-11, buf);
+    snprintf(buf, sizeof(buf), "theta=%.12f analytic %.12f relative error %.2e", angle, theta, rel);
+    check("constant torque + damping: rotation angle matches the analytic solution (<1e-11)", rel < 1e-11, buf);
     snprintf(buf, sizeof(buf), "|‖q‖-1| = %.3e", fabs(qn - 1.0));
-    check("四元数模长漂移（<1e-14）", fabs(qn - 1.0) < 1e-14, buf);
+    check("quaternion norm drift (<1e-14)", fabs(qn - 1.0) < 1e-14, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -389,9 +389,9 @@ static void test_octahedron_raycast(void)
        normal is not unique by construction. */
     int h = pcore_sdk_raycast(w, v3(0.3, 5.0, 0.2), v3(0, -1, 0), 10.0, 0xFFFFFFFFu, &hit);
     double nx = 1.0 / sqrt(3.0);
-    snprintf(buf, sizeof(buf), "距离 %.15f（解析 4.5），法线 (%.15f %.15f %.15f)", hit.distance, hit.normal.x,
+    snprintf(buf, sizeof(buf), "distance %.15f (analytic 4.5), normal (%.15f %.15f %.15f)", hit.distance, hit.normal.x,
              hit.normal.y, hit.normal.z);
-    check("八面体：垂直射线距离与法线精确",
+    check("octahedron: vertical-ray distance and normal are exact",
           h && hit.body_id == body && fabs(hit.distance - 4.5) < 1e-12 && fabs(hit.normal.x - nx) < 1e-12 &&
               fabs(hit.normal.y - nx) < 1e-12 && fabs(hit.normal.z - nx) < 1e-12,
           buf);
@@ -403,8 +403,8 @@ static void test_octahedron_raycast(void)
         PCoreVec3 d = v3(-nrm.x, -nrm.y, -nrm.z);
         h = pcore_sdk_raycast(w, o, d, 20.0, 0xFFFFFFFFu, &hit);
         double expect = 5.0 - nx;
-        snprintf(buf, sizeof(buf), "距离 %.15f（解析 %.15f）", hit.distance, expect);
-        check("八面体：沿面法线入射距离与法线精确",
+        snprintf(buf, sizeof(buf), "distance %.15f (analytic %.15f)", hit.distance, expect);
+        check("octahedron: distance and normal exact along the face normal",
               h && fabs(hit.distance - expect) < 1e-12 && fabs(hit.normal.x - nx) < 1e-12 &&
                   fabs(hit.normal.y - nx) < 1e-12 && fabs(hit.normal.z - nx) < 1e-12,
               buf);
@@ -421,8 +421,8 @@ static void test_octahedron_raycast(void)
         PCoreVec3 o = v3(sx * 5.0, sy * 5.0, sz * 5.0);
         PCoreVec3 d = v3(-sx, -sy, -sz);
         h = pcore_sdk_raycast(w, o, d, 20.0, 0xFFFFFFFFu, &hit);
-        snprintf(buf, sizeof(buf), "倾斜后法线 (%.15f %.15f %.15f)", hit.normal.x, hit.normal.y, hit.normal.z);
-        check("八面体：倾斜后法线精确旋转", h && fabs(hit.normal.x - sx) < 1e-12 && fabs(hit.normal.y - sy) < 1e-12 &&
+        snprintf(buf, sizeof(buf), "normal after the tilt (%.15f %.15f %.15f)", hit.normal.x, hit.normal.y, hit.normal.z);
+        check("octahedron: normal rotates exactly after the tilt", h && fabs(hit.normal.x - sx) < 1e-12 && fabs(hit.normal.y - sy) < 1e-12 &&
                                                     fabs(hit.normal.z - sz) < 1e-12,
               buf);
     }
@@ -446,8 +446,8 @@ static void test_mixed_gravity_fall(void)
     PCoreQuat q;
     pcore_sdk_get_transform(w, b, &p, &q);
     char buf[256];
-    snprintf(buf, sizeof(buf), "实测 %.12f 解析 %.12f 差 %.2e", p.y, expect, fabs(p.y - expect));
-    check("混合引力场自由落体（<1e-12）", fabs(p.y - expect) < 1e-12, buf);
+    snprintf(buf, sizeof(buf), "measured %.12f analytic %.12f diff %.2e", p.y, expect, fabs(p.y - expect));
+    check("free fall in a mixed gravity field (<1e-12)", fabs(p.y - expect) < 1e-12, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -488,8 +488,8 @@ static void test_rotation_edge_cases(void)
             !isfinite(p.x) || !isfinite(p.y) || !isfinite(p.z))
             ok = 0;
     }
-    snprintf(buf, sizeof(buf), "零/极小/大转角后姿态均有限且单位化");
-    check("旋转边界：NaN / 除零安全", ok, buf);
+    snprintf(buf, sizeof(buf), "orientation finite and unit after zero / tiny / large rotations");
+    check("rotation edges: NaN / divide-by-zero safe", ok, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -509,13 +509,13 @@ static void test_raycast_edge_cases(void)
     double nlen = len3(hit.normal);
     snprintf(buf, sizeof(buf), "distance=%.6f ‖n‖=%.15f n=(%.3f %.3f %.3f)", hit.distance, nlen,
              hit.normal.x, hit.normal.y, hit.normal.z);
-    check("射线起点在凸包内部：距离 0 且法线归一", h && fabs(hit.distance) < 1e-12 && fabs(nlen - 1.0) < 1e-12,
+    check("ray origin inside the hull: distance 0 and unit normal", h && fabs(hit.distance) < 1e-12 && fabs(nlen - 1.0) < 1e-12,
           buf);
 
     /* parallel to the surface (grazes past it, never intersects) */
     h = pcore_sdk_raycast(w, v3(-5, 1.5, 0), v3(1, 0, 0), 20.0, 0xFFFFFFFFu, &hit);
     snprintf(buf, sizeof(buf), "hit=%d body=%d", h, hit.body_id);
-    check("射线平行于表面且在外侧：不命中", !h || hit.body_id != body, buf);
+    check("ray parallel to a face and outside: no hit", !h || hit.body_id != body, buf);
 
     /* Runs exactly along the face (y = 1): a boundary case, may or may not hit, but must not crash and must not produce NaN */
     h = pcore_sdk_raycast(w, v3(-5, 1.0, 0), v3(1, 0, 0), 20.0, 0xFFFFFFFFu, &hit);
@@ -523,7 +523,7 @@ static void test_raycast_edge_cases(void)
     if (h)
         ok = isfinite(hit.distance) && fabs(len3(hit.normal) - 1.0) < 1e-12;
     snprintf(buf, sizeof(buf), "hit=%d distance=%.6f", h, hit.distance);
-    check("射线与表面共面：结果有限且法线归一", ok, buf);
+    check("ray coplanar with the surface: finite result and unit normal", ok, buf);
 
     /* graze a vertex */
     h = pcore_sdk_raycast(w, v3(-5, 1.0, 1.0), v3(1, 0, 0), 20.0, 0xFFFFFFFFu, &hit);
@@ -531,11 +531,11 @@ static void test_raycast_edge_cases(void)
     if (h)
         ok = isfinite(hit.distance) && fabs(len3(hit.normal) - 1.0) < 1e-12;
     snprintf(buf, sizeof(buf), "hit=%d distance=%.6f", h, hit.distance);
-    check("射线擦棱/擦顶点：结果有限且法线归一", ok, buf);
+    check("ray grazing an edge / vertex: finite result and unit normal", ok, buf);
 
     /* shot away from the hull */
     h = pcore_sdk_raycast(w, v3(-5, 0, 0), v3(-1, 0, 0), 20.0, 0xFFFFFFFFu, &hit);
-    check("背向凸包的射线不命中", !h, NULL);
+    check("ray pointing away from the hull does not hit", !h, NULL);
 
     /* more than 24 vertices -> GJK fallback, must still be correct */
     PCoreVec3 big[26];
@@ -550,7 +550,7 @@ static void test_raycast_edge_cases(void)
     int body2 = pcore_sdk_add_body_with_shape(w, s2, v3(4, 0, 0), 0.0, 0);
     h = pcore_sdk_raycast(w, v3(4, 5, 0), v3(0, -1, 0), 20.0, 0xFFFFFFFFu, &hit);
     snprintf(buf, sizeof(buf), "hit=%d body=%d distance=%.4f", h, hit.body_id, hit.distance);
-    check("超过 24 顶点自动回退 GJK 步进且仍命中", h && hit.body_id == body2 && hit.distance < 5.0, buf);
+    check("more than 24 vertices falls back to GJK marching and still hits", h && hit.body_id == body2 && hit.distance < 5.0, buf);
 
     pcore_sdk_destroy_world(w);
 }
@@ -570,8 +570,8 @@ static void test_raycast_dir_normalisation(void)
     char buf[256];
     int h1 = pcore_sdk_raycast(w, v3(0.2, 10, 0.3), v3(0, -1, 0), 30.0, 0xFFFFFFFFu, &a);
     int h2 = pcore_sdk_raycast(w, v3(0.2, 10, 0.3), v3(0, -3, 0), 30.0, 0xFFFFFFFFu, &b);
-    snprintf(buf, sizeof(buf), "mesh：单位 dir t=%.6f，3 倍 dir t=%.6f", a.distance, b.distance);
-    check("网格射线：非单位 dir 仍返回世界距离", h1 && h2 && fabs(a.distance - 5.0) < 1e-12 &&
+    snprintf(buf, sizeof(buf), "mesh: unit dir t=%.6f, 3x dir t=%.6f", a.distance, b.distance);
+    check("mesh raycast: non-unit dir still returns the world distance", h1 && h2 && fabs(a.distance - 5.0) < 1e-12 &&
                                                     fabs(b.distance - 5.0) < 1e-12,
           buf);
     pcore_sdk_destroy_world(w);
@@ -584,8 +584,8 @@ static void test_raycast_dir_normalisation(void)
     pcore_sdk_add_body_with_shape(w, cs, v3(0, 0, 0), 0.0, 0);
     h1 = pcore_sdk_raycast(w, v3(0.2, 10, 0.3), v3(0, -1, 0), 30.0, 0xFFFFFFFFu, &a);
     h2 = pcore_sdk_raycast(w, v3(0.2, 10, 0.3), v3(0, -3, 0), 30.0, 0xFFFFFFFFu, &b);
-    snprintf(buf, sizeof(buf), "凸包：单位 dir t=%.6f，3 倍 dir t=%.6f", a.distance, b.distance);
-    check("凸包射线：非单位 dir 仍返回世界距离", h1 && h2 && fabs(a.distance - 9.0) < 1e-12 &&
+    snprintf(buf, sizeof(buf), "hull: unit dir t=%.6f, 3x dir t=%.6f", a.distance, b.distance);
+    check("hull raycast: non-unit dir still returns the world distance", h1 && h2 && fabs(a.distance - 9.0) < 1e-12 &&
                                                      fabs(b.distance - 9.0) < 1e-12,
           buf);
     pcore_sdk_destroy_world(w);
@@ -612,7 +612,7 @@ static void test_raycast_branch_parity(void)
     int bid = pcore_sdk_add_body_with_shape(w, cs, v3(0, 0, 0), 0.0, 0);
     if (cs < 0 || bid < 0)
     {
-        check("射线分支对拍：形状创建", 0, "create/add 失败");
+        check("ray branch parity: shape creation", 0, "create/add failed");
         pcore_sdk_destroy_world(w);
         return;
     }
@@ -624,9 +624,9 @@ static void test_raycast_branch_parity(void)
     PCoreBody march = parse;
     march.shape_asset = &naked;
 
-    snprintf(buf, sizeof(buf), "平面表 %d 个（解析分支），摘除后走采样分支",
+    snprintf(buf, sizeof(buf), "plane table has %d entries (analytic branch); removing it selects the sampling branch",
              parse.shape_asset->convex_plane_count);
-    check("射线分支对拍：前置条件成立", parse.shape_asset->convex_plane_count > 0, buf);
+    check("ray branch parity: preconditions hold", parse.shape_asset->convex_plane_count > 0, buf);
 
     struct
     {
@@ -677,11 +677,11 @@ static void test_raycast_branch_parity(void)
             t_m0 = tm;
         }
     }
-    snprintf(buf, sizeof(buf), "竖直射线（dir 长 3）：解析 t=%.15f，采样 t=%.15f，理论 9", t_p0, t_m0);
-    check("凸包解析分支：非单位 dir 返回世界距离（旧代码返回 t/dir_len）",
+    snprintf(buf, sizeof(buf), "vertical ray (dir length 3): analytic t=%.15f, sampling t=%.15f, expected 9", t_p0, t_m0);
+    check("hull analytic branch: non-unit dir returns the world distance (old code returned t/dir_len)",
           fabs(t_p0 - 9.0) < 1e-12 && fabs(t_m0 - 9.0) < 1e-9, buf);
-    snprintf(buf, sizeof(buf), "四条射线（含非单位/斜射/打空）最大偏差 %.3e", worst_parity);
-    check("解析分支 vs 采样分支：同一射线距离一致（<1e-9）", all_parity && all_expect && worst_parity < 1e-9,
+    snprintf(buf, sizeof(buf), "four rays (non-unit / oblique / miss): worst deviation %.3e", worst_parity);
+    check("analytic branch vs sampling branch: same ray, same distance (<1e-9)", all_parity && all_expect && worst_parity < 1e-9,
           buf);
     pcore_sdk_destroy_world(w);
 
@@ -724,8 +724,8 @@ static void test_raycast_branch_parity(void)
     /* analytic: local y = -s*x + c*y; entering from below, local_y = -0.001 at the plate
        -> y = x0 - 0.001*sqrt(2); start y = -5 -> t = 5 + x0 - 0.001*sqrt(2) */
     double tV_expect = 5.0 + 0.3 - 0.001 * sqrt(2.0);
-    snprintf(buf, sizeof(buf), "45° 薄板竖直射线：解析 t=%.12f / 采样 t=%.12f（理论 %.12f）", tVp, tVm, tV_expect);
-    check("薄板凸包：采样分支不再跳过壳层且与解析一致",
+    snprintf(buf, sizeof(buf), "45 deg thin plate, vertical ray: analytic t=%.12f / sampling t=%.12f (expected %.12f)", tVp, tVm, tV_expect);
+    check("thin-plate hull: the sampling branch no longer skips the shell and matches the analytic result",
           hVp && hVm && fabs(tVp - tVm) < 1e-9 && fabs(tVp - tV_expect) < 1e-9, buf);
 
     /* Second check: travel along the in-plane direction but shifted 3 mm along the plate
@@ -738,8 +738,8 @@ static void test_raycast_branch_parity(void)
     Vec3 nm1 = {0, 0, 0}, nm2 = {0, 0, 0};
     int hm1 = pcore_convex_raycast(&pp, oMiss, slab_u, 40.0, &tm1, &nm1);
     int hm2 = pcore_convex_raycast(&pm, oMiss, slab_u, 40.0, &tm2, &nm2);
-    snprintf(buf, sizeof(buf), "法向外挪 3 mm：解析 hit=%d，采样 hit=%d（板半厚 1 mm，应双双判否）", hm1, hm2);
-    check("薄板凸包：脱靶射线两边一致判否（反向验证）", hm1 == 0 && hm2 == 0, buf);
+    snprintf(buf, sizeof(buf), "3 mm offset along the normal: analytic hit=%d, sampling hit=%d (plate half-thickness 1 mm, both must miss)", hm1, hm2);
+    check("thin-plate hull: an off-target ray is rejected by both branches (reverse check)", hm1 == 0 && hm2 == 0, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -763,8 +763,8 @@ static void test_micro_hull_epa(void)
     int hit = pcore_convex_detect_bodies(&w->bodies[a_id], a_id, &w->bodies[b_id], b_id, prop, &m);
     double pen = hit ? m.points[0].penetration : -1.0;
     double nx = hit ? m.normal.x : 0.0;
-    snprintf(buf, sizeof(buf), "2 mm 凸包对叠 1.5 mm：穿透 %.6f mm（理论 0.5000 mm），法线 x=%.4f", pen * 1000.0, nx);
-    check("毫米级微小凸包：EPA 仍给出正确穿透量（不退化到特征尺度下限）",
+    snprintf(buf, sizeof(buf), "2 mm hull overlapping by 1.5 mm: penetration %.6f mm (expected 0.5000 mm), normal x=%.4f", pen * 1000.0, nx);
+    check("millimetre-scale micro hull: EPA still returns the correct penetration (no fallback to the feature floor)",
           hit && fabs(pen - 0.0005) < 1e-5 && nx > 0.999, buf);
     pcore_sdk_destroy_world(w);
 }
@@ -794,13 +794,13 @@ static void test_flat_hull_fallback_normal(void)
     Vec3 pt = {0, 0, 0};
     pcore_convex_fallback_contact(&w->bodies[a_id], ax_a, &w->bodies[b_id], ax_b, &n, &pen, &pt);
     double centroid_ny = 0.0003 / sqrt(0.0002 * 0.0002 + 0.0003 * 0.0003);
-    snprintf(buf, sizeof(buf), "回退法线 y=%.4f（质心连线 y≈%.4f），穿透 %.6f mm", n.y, centroid_ny,
+    snprintf(buf, sizeof(buf), "fallback normal y=%.4f (centroid line y~=%.4f), penetration %.6f mm", n.y, centroid_ny,
              pen * 1000.0);
-    check("扁平凸包退化回退：法线取板面法线而不是质心连线", fabs(n.y) > 0.999 && pen > 0.0 && pen < 0.01, buf);
+    check("flat-hull degenerate fallback: normal is the plate normal, not the centroid line", fabs(n.y) > 0.999 && pen > 0.0 && pen < 0.01, buf);
 
     /* Reverse check: the true centroid line really does lie almost inside the plate plane, otherwise this case proves nothing */
-    snprintf(buf, sizeof(buf), "质心连线 |ny|=%.4f < 0.9：旧回退会得到错误法线", fabs(centroid_ny));
-    check("扁平回退用例的前置条件成立（质心连线不可用）", fabs(centroid_ny) < 0.9, buf);
+    snprintf(buf, sizeof(buf), "centroid line |ny|=%.4f < 0.9: the old fallback would pick the wrong normal", fabs(centroid_ny));
+    check("preconditions of the flat-fallback case hold (the centroid line is unusable)", fabs(centroid_ny) < 0.9, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -841,8 +841,8 @@ static void test_commit4_fixes(void)
         double dg = sqrt(pg.x * pg.x + (pg.y - 0.5) * (pg.y - 0.5) + pg.z * pg.z);
         /* holder2 sits at z=10, so the rotated anchor is (0, 0.5, 10) */
         double db = sqrt(pb.x * pb.x + (pb.y - 0.5) * (pb.y - 0.5) + (pb.z - 10.0) * (pb.z - 10.0));
-        snprintf(buf, sizeof(buf), "正确锚点漂移 %.4f m，错位锚点收敛到 %.4f m（都应≈0）", dg, db);
-        check("静态刚体关节锚点随旋转变换", dg < 2e-3 && db < 2e-3, buf);
+        snprintf(buf, sizeof(buf), "correct anchor drift %.4f m, misaligned anchor settles at %.4f m (both should be ~0)", dg, db);
+        check("static body joint anchor follows the rotation", dg < 2e-3 && db < 2e-3, buf);
         pcore_sdk_destroy_world(w);
     }
 
@@ -867,23 +867,23 @@ static void test_commit4_fixes(void)
         pcore_sdk_get_body_aabb(w, b_up, &ab_up);
         double hy_flat = 0.5 * (ab_flat.max.y - ab_flat.min.y);
         double hy_up = 0.5 * (ab_up.max.y - ab_up.min.y);
-        snprintf(buf, sizeof(buf), "平躺 half_y=%.3f，转 90° 后 half_y=%.3f（期望 0.05 / 0.60）", hy_flat, hy_up);
+        snprintf(buf, sizeof(buf), "lying flat half_y=%.3f, after a 90 deg turn half_y=%.3f (expected 0.05 / 0.60)", hy_flat, hy_up);
         /* the body AABB is inflated by PCORE_AABB_MARGIN(5 mm), so the expected values are 0.055 / 0.605 */
-        check("复合体 local_rot：子形状 AABB 按朝向旋转", fabs(hy_flat - 0.055) < 1e-6 && fabs(hy_up - 0.605) < 1e-6,
+        check("compound local_rot: child AABB is rotated by the orientation", fabs(hy_flat - 0.055) < 1e-6 && fabs(hy_up - 0.605) < 1e-6,
               buf);
 
         double iax = w->bodies[b_flat].inv_inertia_b.x, iay = w->bodies[b_flat].inv_inertia_b.y;
         double ibx = w->bodies[b_up].inv_inertia_b.x, iby = w->bodies[b_up].inv_inertia_b.y;
-        snprintf(buf, sizeof(buf), "平躺 inv_i=(%.2f,%.2f)，竖立 inv_i=(%.2f,%.2f)", iax, iay, ibx, iby);
-        check("复合体 local_rot：子形状惯量按主轴旋转后再叠加", iax > iay * 10.0 && iby > ibx * 10.0, buf);
+        snprintf(buf, sizeof(buf), "lying flat inv_i=(%.2f,%.2f), upright inv_i=(%.2f,%.2f)", iax, iay, ibx, iby);
+        check("compound local_rot: child inertia rotated onto the principal axes, then summed", iax > iay * 10.0 && iby > ibx * 10.0, buf);
 
         PCoreRayHitInfo hit;
         int h1 = pcore_sdk_raycast(w, v3(0, 8, -2), v3(0, -1, 0), 20.0, 0xFFFFFFFFu, &hit);
         double y1 = hit.point.y;
         int h2 = pcore_sdk_raycast(w, v3(0, 8, 2), v3(0, -1, 0), 20.0, 0xFFFFFFFFu, &hit);
         double y2 = hit.point.y;
-        snprintf(buf, sizeof(buf), "射线打平躺杆顶 y=%.3f，打竖立杆顶 y=%.3f（期望 3.05 / 3.60）", y1, y2);
-        check("复合体 local_rot：射线求交合成世界朝向", h1 && h2 && fabs(y1 - 3.05) < 1e-3 && fabs(y2 - 3.60) < 1e-3, buf);
+        snprintf(buf, sizeof(buf), "ray hits the flat rod top at y=%.3f, the upright rod top at y=%.3f (expected 3.05 / 3.60)", y1, y2);
+        check("compound local_rot: raycast composes the world orientation", h1 && h2 && fabs(y1 - 3.05) < 1e-3 && fabs(y2 - 3.60) < 1e-3, buf);
         pcore_sdk_destroy_world(w);
     }
 
@@ -917,9 +917,9 @@ static void test_commit4_fixes(void)
                 xmax = fabs(px);
         }
         double centroid = (m.point_count > 0) ? cx / (double)m.point_count : 99.0;
-        snprintf(buf, sizeof(buf), "%d 点，横跨 |x|<=%.2f，质心 x=%.2f（按遍历截断只会拿到 −2.3~−1.7）", m.point_count,
+        snprintf(buf, sizeof(buf), "%d points, spanning |x|<=%.2f, centroid x=%.2f (traversal-order truncation only keeps -2.3..-1.7)", m.point_count,
                  xmax, centroid);
-        check("复合体-平面：接触点按支撑面积剪枝（横跨全宽、质心居中）",
+        check("compound-plane: contact points pruned by support area (full width, centred centroid)",
               ok && m.point_count == PCORE_MAX_MANIFOLD_POINTS && xmax > 2.2 && fabs(centroid) < 0.3, buf);
         pcore_sdk_destroy_world(w);
     }
@@ -944,8 +944,8 @@ static void test_commit4_fixes(void)
         PCoreQuat q;
         pcore_sdk_get_transform(w, body, &p, &q);
         double ang = 2.0 * atan2(q.y, q.w);
-        snprintf(buf, sizeof(buf), "绕 rail 扭转从 20° 收敛到 %.2f°（单轴版本会一直停在 20°）", ang * 180.0 / 3.14159265358979);
-        check("单端滑块：三轴全姿态锁定（绕 rail 的静态扭转被纠正）", fabs(ang) < 0.02, buf);
+        snprintf(buf, sizeof(buf), "twist about the rail converges from 20 deg to %.2f deg (the single-axis version stays at 20 deg)", ang * 180.0 / 3.14159265358979);
+        check("single-ended slider: all three rotational DOFs locked (static twist about the rail corrected)", fabs(ang) < 0.02, buf);
         pcore_sdk_destroy_world(w);
     }
 
@@ -970,8 +970,8 @@ static void test_commit4_fixes(void)
         PCoreQuat q;
         pcore_sdk_get_transform(w, arm, &p, &q);
         double final_ang = 2.0 * atan2(q.z, q.w);
-        snprintf(buf, sizeof(buf), "从 0.600 rad 越界状态出发，400 帧后 %.4f rad（纯速度钳位原地不动）", final_ang);
-        check("铰链限位：带死区的温和偏置能把越界姿态拉回限位内", final_ang < 0.405 && final_ang > 0.30, buf);
+        snprintf(buf, sizeof(buf), "start 0.600 rad out of bounds, %.4f rad after 400 frames (pure velocity clamping stays put)", final_ang);
+        check("hinge limit: a gentle bias with a dead zone pulls the out-of-bounds pose back inside", final_ang < 0.405 && final_ang > 0.30, buf);
         pcore_sdk_destroy_world(w);
     }
 
@@ -989,8 +989,8 @@ static void test_commit4_fixes(void)
         for (int s = 0; s < 30; ++s)
             pcore_sdk_step(w, 1.0 / 120.0, 1, 10);
         int c_on = pcore_sdk_get_contact_count(w);
-        snprintf(buf, sizeof(buf), "默认接触 %d（关节连接对不碰），打开后接触 %d", c_default, c_on);
-        check("collide_connected 开关生效（默认关、打开后开始碰撞）", c_default == 0 && c_on > 0, buf);
+        snprintf(buf, sizeof(buf), "default contacts %d (joint-connected pairs do not collide), after enabling %d", c_default, c_on);
+        check("collide_connected flag works (off by default, collides once enabled)", c_default == 0 && c_on > 0, buf);
         pcore_sdk_destroy_world(w);
     }
 }
@@ -1049,8 +1049,8 @@ static void test_capsule_box_closed_form(void)
         PCorePairProp prop = {0.2, 0.7};
         int hit = pcore_pair_detect_bodies(&w->bodies[cap], cap, &w->bodies[box], box, prop, &m);
         double pen = hit ? m.points[0].penetration : -1.0;
-        snprintf(buf, sizeof(buf), "细胶囊斜擦盒角：hit=%d pen=%.6f（理论 0.008-0.005=0.003）", hit, pen);
-        check("胶囊-盒：闭式最近点命中 8 步采样会漏掉的擦角构型", hit && fabs(pen - 0.003) < 1e-12, buf);
+        snprintf(buf, sizeof(buf), "slender capsule grazing a box corner: hit=%d pen=%.6f (expected 0.008-0.005=0.003)", hit, pen);
+        check("capsule-box: closed-form closest point catches the corner graze that 8-step sampling misses", hit && fabs(pen - 0.003) < 1e-12, buf);
         pcore_sdk_destroy_world(w);
     }
     /* Reverse control: an ordinary face-on contact where the closed form must match the "geometrically obvious answer" */
@@ -1063,8 +1063,8 @@ static void test_capsule_box_closed_form(void)
         PCorePairProp prop = {0.2, 0.7};
         int hit = pcore_pair_detect_bodies(&w->bodies[cap], cap, &w->bodies[box], box, prop, &m);
         double pen = hit ? m.points[0].penetration : -1.0;
-        snprintf(buf, sizeof(buf), "竖直胶囊压盒顶：pen=%.6f（理论 0.1+0.3-0.6+0.5=0.3）", pen);
-        check("胶囊-盒：正对盒面的穿透深度精确", hit && fabs(pen - 0.3) < 1e-9, buf);
+        snprintf(buf, sizeof(buf), "upright capsule pressing the box top: pen=%.6f (expected 0.1+0.3-0.6+0.5=0.3)", pen);
+        check("capsule-box: penetration depth is exact face-on", hit && fabs(pen - 0.3) < 1e-9, buf);
         pcore_sdk_destroy_world(w);
     }
 }
@@ -1093,8 +1093,8 @@ static void test_quadratic_drag_closed_form(void)
         double p_ref, x_ref;
         quad_ode_reference(b.mass, beta, 0.0, 10.0, 0.5, &p_ref, &x_ref);
         double dx = b.pos.x - before.pos.x;
-        snprintf(buf, sizeof(buf), "dt=0.5 纯二次减速：p=%.12f（RK4 %.12f）Δx=%.12f（RK4 %.12f）", b.mom.x, p_ref, dx, x_ref);
-        check("二次风阻：大步长纯减速与 ODE 数值真值一致（log1p 分支）",
+        snprintf(buf, sizeof(buf), "dt=0.5 pure quadratic deceleration: p=%.12f (RK4 %.12f) dx=%.12f (RK4 %.12f)", b.mom.x, p_ref, dx, x_ref);
+        check("quadratic drag: large-step pure deceleration matches the ODE ground truth (log1p branch)",
               fabs(b.mom.x - p_ref) < 1e-9 && fabs(dx - x_ref) < 1e-9, buf);
     }
 
@@ -1119,9 +1119,9 @@ static void test_quadratic_drag_closed_form(void)
         int finite = isfinite(b.mom.x) && isfinite(dx);
         double p_ref, x_ref;
         quad_ode_reference(b.mass, k2 / (b.mass * b.mass), 10.0, 0.0, 50.0, &p_ref, &x_ref);
-        snprintf(buf, sizeof(buf), "dt=50 顺风加速：p=%.9f（ξt=%.9f，RK4 %.9f）Δx=%.6f（RK4 %.6f）", b.mom.x, p_term, p_ref, dx,
+        snprintf(buf, sizeof(buf), "dt=50 tailwind acceleration: p=%.9f (xi*t=%.9f, RK4 %.9f) dx=%.6f (RK4 %.6f)", b.mom.x, p_term, p_ref, dx,
                  x_ref);
-        check("二次风阻：大 τ 顺风加速不溢出且命中终端速度（tanh/lncosh 分支）",
+        check("quadratic drag: large tau tailwind does not overflow and hits terminal velocity (tanh/lncosh branch)",
               finite && fabs(b.mom.x - p_term) < 1e-6 && fabs(b.mom.x - p_ref) < 1e-6 &&
                   fabs(dx - x_ref) / x_ref < 1e-6,
               buf);
@@ -1145,8 +1145,8 @@ static void test_quadratic_drag_closed_form(void)
         double p_ref, x_ref;
         quad_ode_reference(b.mass, k2 / (b.mass * b.mass), -10.0, 5.0, 1.0, &p_ref, &x_ref);
         double dx = b.pos.x - before.pos.x;
-        snprintf(buf, sizeof(buf), "跨零点：p=%.12f（RK4 %.12f）Δx=%.12f（RK4 %.12f）", b.mom.x, p_ref, dx, x_ref);
-        check("二次风阻：逆风跨速度归零点的两段解析与 ODE 真值一致",
+        snprintf(buf, sizeof(buf), "zero crossing: p=%.12f (RK4 %.12f) dx=%.12f (RK4 %.12f)", b.mom.x, p_ref, dx, x_ref);
+        check("quadratic drag: both analytic segments across the zero-velocity instant match the ODE ground truth",
               b.mom.x < 0.0 && fabs(b.mom.x - p_ref) < 1e-8 && fabs(dx - x_ref) < 1e-8, buf);
     }
 
@@ -1163,9 +1163,9 @@ static void test_quadratic_drag_closed_form(void)
         memset(&mat, 0, sizeof(mat));
         mat.drag_cd2 = cd2;
         pcore_single_step(&b, &mat, 0.5, 0.0, rho, S, true);
-        snprintf(buf, sizeof(buf), "非共线一步后 (%.4f, %.4f, %.4f)，全部有限=%d", b.mom.x, b.mom.y, b.mom.z,
+        snprintf(buf, sizeof(buf), "after one non-collinear step (%.4f, %.4f, %.4f), all finite=%d", b.mom.x, b.mom.y, b.mom.z,
                  isfinite(b.mom.x) && isfinite(b.mom.z));
-        check("二次风阻：三维非共线退化回指数解且数值有限",
+        check("quadratic drag: 3D non-collinear input degrades to the exponential solution and stays finite",
               isfinite(b.mom.x) && isfinite(b.mom.z) && b.mom.x > 0.0 && b.mom.z < 0.0, buf);
     }
 }
@@ -1214,12 +1214,12 @@ static void test_normal_block2(void)
     double tilt200 = run_plank(200, &y200);
 
     /* 8 iterations: the block solve must land straight on the right answer (baseline PGS stalls at 3.578° and more iterations do not move it) */
-    snprintf(buf, sizeof(buf), "8 迭代：倾角 %.3f°，板心 y=%.4f（半厚 0.025）", tilt8, y8);
-    check("法向 2×2 块求解：偏心重物压长木板不倾覆", tilt8 < 1.5 && y8 > 0.024 && y8 < 0.027, buf);
+    snprintf(buf, sizeof(buf), "8 iterations: tilt %.3f deg, plank centre y=%.4f (half-thickness 0.025)", tilt8, y8);
+    check("normal 2x2 block solve: an eccentric weight on a long plank does not tip it", tilt8 < 1.5 && y8 > 0.024 && y8 < 0.027, buf);
 
     /* Convergence: gap between 8 and 200 iterations -- the block solve is there in one go */
-    snprintf(buf, sizeof(buf), "8 迭代 %.3f° vs 200 迭代 %.3f°（PGS 会一直停在 3.578°）", tilt8, tilt200);
-    check("法向 2×2 块求解：低迭代即达到高迭代的收敛解", fabs(tilt8 - tilt200) < 0.05, buf);
+    snprintf(buf, sizeof(buf), "8 iterations %.3f deg vs 200 iterations %.3f deg (PGS stalls at 3.578 deg)", tilt8, tilt200);
+    check("normal 2x2 block solve: low iteration counts reach the high-iteration converged solution", fabs(tilt8 - tilt200) < 0.05, buf);
 
     /* Guard rail: a 10-layer tower with only 3 iterations must not be slowed down by the block solve (4-point face contacts stay on the old PGS path) */
     {
@@ -1241,8 +1241,8 @@ static void test_normal_block2(void)
                 mx = fabs(p.x);
         }
         double top = w->bodies[ids[9]].pos.y;
-        snprintf(buf, sizeof(buf), "3 迭代：最大 |x| %.4f m，顶球 y=%.3f（理想 5.7）", mx, top);
-        check("法向 2×2 块求解：3 次迭代下 10 层塔仍直立", mx < 0.005 && fabs(top - 5.7) < 0.05, buf);
+        snprintf(buf, sizeof(buf), "3 iterations: max |x| %.4f m, top box y=%.3f (ideal 5.7)", mx, top);
+        check("normal 2x2 block solve: a 10-layer tower still stands at 3 iterations", mx < 0.005 && fabs(top - 5.7) < 0.05, buf);
         pcore_sdk_destroy_world(w);
     }
 }
@@ -1343,15 +1343,15 @@ static void test_dbvt_queries(void)
     for (int s = 0; s < 5; ++s)
         pcore_sdk_step(w, 1.0 / 120.0, 1, 10); /* let the tree sync run */
 
-    snprintf(buf, sizeof(buf), "%d 个刚体，树深 %d，节点 %d（活跃 2N-1=%d）", total, dbvt_depth(w, w->dbvt.root),
+    snprintf(buf, sizeof(buf), "%d bodies, tree depth %d, nodes %d (active 2N-1=%d)", total, dbvt_depth(w, w->dbvt.root),
              w->dbvt.live_nodes, 2 * total - 1);
-    check("DBVT：建树成功且节点数与活跃刚体匹配", pcore_world_dbvt_usable(w) && w->dbvt.live_nodes == 2 * total - 1,
+    check("DBVT: tree builds and the node count matches the active bodies", pcore_world_dbvt_usable(w) && w->dbvt.live_nodes == 2 * total - 1,
           buf);
 
     /* The tree must not degenerate into a list: 60 coaxially stacked + 40 scattered bodies, depth must be O(log N) */
-    snprintf(buf, sizeof(buf), "树深 %d（完全二叉树理论 %.1f，允许 2 倍）", dbvt_depth(w, w->dbvt.root),
+    snprintf(buf, sizeof(buf), "tree depth %d (perfect binary tree theory %.1f, 2x allowed)", dbvt_depth(w, w->dbvt.root),
              1.0 + log2((double)total));
-    check("DBVT：一列垂直堆叠也不会退化成链表（AVL 平衡生效）",
+    check("DBVT: even a vertical column does not degenerate into a list (AVL balancing works)",
           (double)dbvt_depth(w, w->dbvt.root) <= 2.0 * (1.0 + log2((double)total)), buf);
 
     /* ---- Raycast: DBVT vs brute force, ray by ray ---- */
@@ -1374,8 +1374,8 @@ static void test_dbvt_queries(void)
             if (got != brute)
                 mismatch++;
         }
-        snprintf(buf, sizeof(buf), "400 条随机射线，命中体不一致 %d 条", mismatch);
-        check("DBVT 射线：与线性扫描逐条命中一致", mismatch == 0, buf);
+        snprintf(buf, sizeof(buf), "400 random rays, %d disagreeing hits", mismatch);
+        check("DBVT raycast: hit-for-hit agreement with the linear scan", mismatch == 0, buf);
     }
 
     /* ---- Sphere overlap / AABB overlap: compare the sets item by item ---- */
@@ -1414,8 +1414,8 @@ static void test_dbvt_queries(void)
                     if (a[i] != b[i])
                         mismatch++;
         }
-        snprintf(buf, sizeof(buf), "200 组随机构型，球重叠/AABB 重叠集合不一致 %d 处", mismatch);
-        check("DBVT 重叠查询：与线性扫描集合逐项一致（含顺序）", mismatch == 0, buf);
+        snprintf(buf, sizeof(buf), "200 random configurations, %d mismatches in the sphere/AABB overlap sets", mismatch);
+        check("DBVT overlap query: item-by-item agreement with the linear scan (order included)", mismatch == 0, buf);
     }
 
     /* ---- Dynamic add/remove + incremental reinsert once the fat box is left ---- */
@@ -1432,22 +1432,22 @@ static void test_dbvt_queries(void)
         int buf1[4];
         int at_old = pcore_sdk_overlap_sphere(w, (PCoreVec3){0, 40, 0}, 1.0, 0xFFFFFFFFu, buf1, 4);
         int at_new = pcore_sdk_overlap_sphere(w, (PCoreVec3){20, 40, 20}, 1.0, 0xFFFFFFFFu, buf1, 4);
-        snprintf(buf, sizeof(buf), "加体后节点 %d->%d；挪到 (20,40,20) 后：原点命中 %d、新点命中 %d", before, after_add,
+        snprintf(buf, sizeof(buf), "nodes after add %d->%d; after moving to (20,40,20): origin hits %d, new spot hits %d", before, after_add,
                  at_old, at_new);
-        check("DBVT：动态新增入树、越出胖盒后增量重插", after_add == before + 2 && at_old == 0 && at_new >= 1, buf);
+        check("DBVT: dynamic insert, plus incremental reinsert once the fat box is left", after_add == before + 2 && at_old == 0 && at_new >= 1, buf);
 
         int removed_ok = pcore_sdk_remove_body(w, extra);
         pcore_sdk_step(w, 1.0 / 120.0, 1, 10);
-        snprintf(buf, sizeof(buf), "删体后节点 %d（应为 %d）", w->dbvt.live_nodes, 2 * total - 1 + 0);
-        check("DBVT：删刚体后叶节点与内部节点一起回收", removed_ok && w->dbvt.live_nodes == 2 * total - 1, buf);
+        snprintf(buf, sizeof(buf), "nodes after removal %d (expected %d)", w->dbvt.live_nodes, 2 * total - 1 + 0);
+        check("DBVT: removing a body reclaims leaf and internal nodes together", removed_ok && w->dbvt.live_nodes == 2 * total - 1, buf);
     }
 
     /* ---- Never drop results when the pool is full: fall back to the linear scan ---- */
     {
         bool saved = w->dbvt.overflowed;
         w->dbvt.overflowed = true; /* fake "pool full" */
-        snprintf(buf, sizeof(buf), "overflowed=1 时 usable=%d", (int)pcore_world_dbvt_usable(w));
-        check("DBVT：池满标志置位后查询退回线性扫描（usable=false）", !pcore_world_dbvt_usable(w), buf);
+        snprintf(buf, sizeof(buf), "overflowed=1 -> usable=%d", (int)pcore_world_dbvt_usable(w));
+        check("DBVT: with the pool-full flag set, queries fall back to the linear scan (usable=false)", !pcore_world_dbvt_usable(w), buf);
         w->dbvt.overflowed = saved;
     }
 
@@ -1472,8 +1472,8 @@ static void regress_free_fall(void)
     PCoreQuat q;
     pcore_sdk_get_transform(w, b, &p, &q);
     char buf[256];
-    snprintf(buf, sizeof(buf), "实测 %.9f 解析 %.9f", p.y, expect);
-    check("[回归] 空阻自由落体对齐 expm1 解析解", fabs(p.y - expect) < 1e-9, buf);
+    snprintf(buf, sizeof(buf), "measured %.9f analytic %.9f", p.y, expect);
+    check("[regression] drag-free free fall matches the expm1 analytic solution", fabs(p.y - expect) < 1e-9, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -1494,8 +1494,8 @@ static void regress_stack_and_sleep(void)
     pcore_sdk_get_transform(w, b1, &p1, &q);
     pcore_sdk_get_transform(w, b2, &p2, &q);
     char buf[256];
-    snprintf(buf, sizeof(buf), "%.3f / %.3f / %.3f（期望 0.30 / 0.90 / 1.50）", p0.y, p1.y, p2.y);
-    check("[回归] 三盒堆叠静置", fabs(p0.y - 0.3) < 0.05 && fabs(p1.y - 0.9) < 0.08 && fabs(p2.y - 1.5) < 0.12,
+    snprintf(buf, sizeof(buf), "%.3f / %.3f / %.3f (expected 0.30 / 0.90 / 1.50)", p0.y, p1.y, p2.y);
+    check("[regression] three-box stack at rest", fabs(p0.y - 0.3) < 0.05 && fabs(p1.y - 0.9) < 0.08 && fabs(p2.y - 1.5) < 0.12,
           buf);
 
     /* Sleeping: verify with "a single box on the ground" instead; a three-box stack keeps
@@ -1514,8 +1514,8 @@ static void regress_stack_and_sleep(void)
         pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
     PCoreVec3 after;
     pcore_sdk_get_transform(w, solo, &after, &q);
-    snprintf(buf, sizeof(buf), "2.5 秒后位移 %.2e（y=%.4f）", fabs(after.y - before.y), after.y);
-    check("[回归] 静置后进入睡眠（位置冻结）", fabs(after.y - before.y) < 1e-12, buf);
+    snprintf(buf, sizeof(buf), "displacement after 2.5 s %.2e (y=%.4f)", fabs(after.y - before.y), after.y);
+    check("[regression] falls asleep at rest (position frozen)", fabs(after.y - before.y) < 1e-12, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -1534,8 +1534,8 @@ static void regress_joints(void)
     PCoreQuat q;
     pcore_sdk_get_transform(w, crate, &p, &q);
     char buf[256];
-    snprintf(buf, sizeof(buf), "锚点误差 %.4f（球铰应该把它吊在 6.0 附近）", fabs(p.y - 6.0));
-    check("[回归] 球铰约束求解", okj && fabs(p.y - 6.0) < 0.35, buf);
+    snprintf(buf, sizeof(buf), "anchor error %.4f (the ball joint should hold it near 6.0)", fabs(p.y - 6.0));
+    check("[regression] ball joint constraint solve", okj && fabs(p.y - 6.0) < 0.35, buf);
 
     /* slider */
     int s = pcore_sdk_add_slider_joint(w, crate, -1, v3(0, 0, 0), v3(0, 6, 0), v3(0, 1, 0), v3(0, 1, 0), 0.0);
@@ -1544,8 +1544,8 @@ static void regress_joints(void)
     for (int i = 0; i < 240; ++i)
         pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
     pcore_sdk_get_transform(w, crate, &p, &q);
-    snprintf(buf, sizeof(buf), "沿轴偏移 %.4f（限位 ±0.5）", p.y - 6.0);
-    check("[回归] 滑块关节与限位", s >= 0 && fabs(p.y - 6.0) < 0.6, buf);
+    snprintf(buf, sizeof(buf), "offset along the axis %.4f (limit +/-0.5)", p.y - 6.0);
+    check("[regression] slider joint and its limit", s >= 0 && fabs(p.y - 6.0) < 0.6, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -1564,8 +1564,8 @@ static void regress_ccd(void)
     PCoreQuat q;
     pcore_sdk_get_transform(w, bullet, &p, &q);
     char buf[256];
-    snprintf(buf, sizeof(buf), "子弹停在 x=%.3f（墙在 x=±0.1，未开 CCD 会穿到几十米外）", p.x);
-    check("[回归] CCD 阻止高速穿透", p.x < 0.1, buf);
+    snprintf(buf, sizeof(buf), "bullet stops at x=%.3f (wall at x=+/-0.1; without CCD it would tunnel tens of metres)", p.x);
+    check("[regression] CCD stops high-speed tunnelling", p.x < 0.1, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -1608,9 +1608,9 @@ static void regress_joint_chain(void)
         }
     }
     char buf[256];
-    snprintf(buf, sizeof(buf), "最大段长 %.4f（理想 0.4000，拉长 %.1f%%），最大 |x|=%.4f", max_seg,
+    snprintf(buf, sizeof(buf), "worst segment length %.4f (ideal 0.4000, stretched %.1f%%), max |x|=%.4f", max_seg,
              100.0 * (max_seg - 2.0 * hy) / (2.0 * hy), max_x);
-    check("[回归] 8 节关节链条：热启动把拉伸压在 8% 内", max_seg < 2.0 * hy * 1.08 && max_x < 0.05, buf);
+    check("[regression] 8-link joint chain: warm start keeps the stretch under 8%", max_seg < 2.0 * hy * 1.08 && max_x < 0.05, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -1670,9 +1670,9 @@ static void regress_ragdoll(void)
             max_gap = d;
     }
     char buf[256];
-    snprintf(buf, sizeof(buf), "y∈[%.3f, %.3f]，最大肘/膝间距 %.4f，NaN=%d", lo, hi, max_gap, nan);
+    snprintf(buf, sizeof(buf), "y in [%.3f, %.3f], worst elbow/knee gap %.4f, NaN=%d", lo, hi, max_gap, nan);
     /* Lands on the ground (y never exceeds 1), joints stay intact (elbow/knee gap < 0.55), no NaN */
-    check("[回归] 布娃娃：600 步后落地不飞、关节不被扯开", nan == 0 && lo > -0.2 && hi < 1.0 && max_gap < 0.55,
+    check("[regression] ragdoll: lands after 600 steps, does not fly off, joints are not torn apart", nan == 0 && lo > -0.2 && hi < 1.0 && max_gap < 0.55,
           buf);
     pcore_sdk_destroy_world(w);
 }
@@ -1702,10 +1702,10 @@ static void regress_zero_g_contact(void)
         }
     }
     char buf[256];
-    snprintf(buf, sizeof(buf), "100 步后残余 |vy| 峰值 %.3e m/s（阈值 1e-3；无下限时是 5.8e-3）", max_v);
+    snprintf(buf, sizeof(buf), "peak residual |vy| after 100 steps %.3e m/s (threshold 1e-3; 5.8e-3 without the floor)", max_v);
     /* With the slop floor (0.05 m/s) in force, a 2 cm/s approach velocity is not a
        "collision" at all, restitution never fires, and the residual velocity drops to ≈1e-4. */
-    check("[回归] 零重力接触不再无限微弹", max_v < 1e-3, buf);
+    check("[regression] zero-gravity contact no longer micro-bounces forever", max_v < 1e-3, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -1737,8 +1737,8 @@ static void regress_shape_lifecycle(void)
         }
     }
     char buf[256];
-    snprintf(buf, sizeof(buf), "300 轮 创建/销毁 后仍可分配（形状 128 槽位未泄漏）");
-    check("[回归] destroy_shape / world_init 反复循环", ok, buf);
+    snprintf(buf, sizeof(buf), "still allocatable after 300 create/destroy rounds (the 128 shape slots do not leak)");
+    check("[regression] repeated destroy_shape / world_init cycles", ok, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -1898,11 +1898,11 @@ static void test_mesh_bvh(void)
     }
 
     char buf[256];
-    snprintf(buf, sizeof(buf), "%d 三角形 / %d 条射线：BVH %.1f ms，暴力 %.1f ms，加速 %.1fx，不匹配 %d，最大距离差 %.1e",
+    snprintf(buf, sizeof(buf), "%d triangles / %d rays: BVH %.1f ms, brute force %.1f ms, speedup %.1fx, mismatches %d, worst dt %.1e",
              tri_count, RAYS, ms_bvh, ms_brute, (ms_bvh > 0.01) ? (ms_brute / ms_bvh) : 0.0, mismatches, worst_t);
-    check("网格 BVH：结果与暴力遍历完全一致", mismatches == 0 && worst_t < 1e-12, buf);
-    snprintf(buf, sizeof(buf), "加速比 %.1fx（规格预期 20x~100x）", (ms_bvh > 0.01) ? (ms_brute / ms_bvh) : 0.0);
-    check("网格 BVH：射线检测显著加速", ms_brute > 5.0 * ms_bvh, buf);
+    check("mesh BVH: results identical to the brute-force sweep", mismatches == 0 && worst_t < 1e-12, buf);
+    snprintf(buf, sizeof(buf), "speedup %.1fx (spec expects 20x-100x)", (ms_bvh > 0.01) ? (ms_brute / ms_bvh) : 0.0);
+    check("mesh BVH: raycast is markedly faster", ms_brute > 5.0 * ms_bvh, buf);
 
     pcore_sdk_destroy_world(w);
 }
@@ -1964,10 +1964,10 @@ static void test_split_impulse_stack(void)
     double x3, z3, dy3, x5, z5, dy5;
     run_stack(3, 300, 8, &x3, &z3, &dy3);
     run_stack(5, 300, 8, &x5, &z5, &dy5);
-    snprintf(buf, sizeof(buf), "3 层：|x|=%.4f |z|=%.4f |dy|=%.4f", x3, z3, dy3);
-    check("Split Impulse：3 层堆叠 300 步侧向稳定", x3 < 0.05 && z3 < 0.05 && dy3 < 0.05, buf);
-    snprintf(buf, sizeof(buf), "5 层：|x|=%.4f |z|=%.4f |dy|=%.4f", x5, z5, dy5);
-    check("Split Impulse：5 层堆叠 300 步不塌", x5 < 0.30 && z5 < 0.30 && dy5 < 0.30, buf);
+    snprintf(buf, sizeof(buf), "3 layers: |x|=%.4f |z|=%.4f |dy|=%.4f", x3, z3, dy3);
+    check("Split Impulse: 3-layer stack stays laterally stable for 300 steps", x3 < 0.05 && z3 < 0.05 && dy3 < 0.05, buf);
+    snprintf(buf, sizeof(buf), "5 layers: |x|=%.4f |z|=%.4f |dy|=%.4f", x5, z5, dy5);
+    check("Split Impulse: 5-layer stack does not collapse in 300 steps", x5 < 0.30 && z5 < 0.30 && dy5 < 0.30, buf);
 }
 
 static void test_stack_sleeps(void)
@@ -1987,8 +1987,8 @@ static void test_stack_sleeps(void)
     PCoreVec3 after;
     pcore_sdk_get_transform(w, b, &after, &q);
     char buf[192];
-    snprintf(buf, sizeof(buf), "2.5 秒后位移 %.2e（y=%.4f）", fabs(after.y - before.y), after.y);
-    check("Split Impulse：静置后进入休眠", fabs(after.y - before.y) < 1e-12, buf);
+    snprintf(buf, sizeof(buf), "displacement after 2.5 s %.2e (y=%.4f)", fabs(after.y - before.y), after.y);
+    check("Split Impulse: falls asleep at rest", fabs(after.y - before.y) < 1e-12, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -2023,10 +2023,10 @@ static void test_eight_layer_tower(void)
             asleep++;
     }
     char buf[256];
-    snprintf(buf, sizeof(buf), "|x|=%.4f |z|=%.4f |dy|=%.4f（期望 0.3..4.5）", mx, mz, mdy);
-    check("8 层塔：1000 步后几何稳定不倒塌", mx < 0.10 && mz < 0.10 && mdy < 0.10, buf);
-    snprintf(buf, sizeof(buf), "入睡 %d/%d", asleep, layers);
-    check("8 层塔：进入休眠", asleep == layers, buf);
+    snprintf(buf, sizeof(buf), "|x|=%.4f |z|=%.4f |dy|=%.4f (expected 0.3..4.5)", mx, mz, mdy);
+    check("8-layer tower: geometrically stable after 1000 steps, no collapse", mx < 0.10 && mz < 0.10 && mdy < 0.10, buf);
+    snprintf(buf, sizeof(buf), "asleep %d/%d", asleep, layers);
+    check("8-layer tower: all bodies asleep", asleep == layers, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -2073,14 +2073,14 @@ static void test_twenty_layer_tower(void)
             asleep++;
     }
     char buf[256];
-    snprintf(buf, sizeof(buf), "|x|=%.4f |z|=%.4f |dy|=%.4f（岛 %d 体 / 顶层 %d / 冲击 %d 遍）", mx, mz, mdy,
+    snprintf(buf, sizeof(buf), "|x|=%.4f |z|=%.4f |dy|=%.4f (island %d bodies / top layer %d / %d shock sweeps)", mx, mz, mdy,
              island_size, island_layer, shocks);
     /* dy allows 5 cm: each layer's contact dead zone is 2 mm and 20 layers add up to this order -- that is sag, not collapse */
-    check("20 层塔：1000 步 / 14 次迭代后竖直不塌", mx < 0.05 && mz < 0.05 && mdy < 0.05, buf);
-    snprintf(buf, sizeof(buf), "入睡 %d/%d（整岛同步）", asleep, layers);
-    check("20 层塔：全面进入休眠", asleep == layers, buf);
-    snprintf(buf, sizeof(buf), "岛 %d 体，最大层 %d，冲击 %d 遍（期望 8）", island_size, island_layer, shocks);
-    check("20 层塔：岛参数分派正确", island_size == layers && island_layer == layers && shocks == 8, buf);
+    check("20-layer tower: upright after 1000 steps / 14 iterations", mx < 0.05 && mz < 0.05 && mdy < 0.05, buf);
+    snprintf(buf, sizeof(buf), "asleep %d/%d (whole island in sync)", asleep, layers);
+    check("20-layer tower: fully asleep", asleep == layers, buf);
+    snprintf(buf, sizeof(buf), "island %d bodies, max layer %d, %d shock sweeps (expected 8)", island_size, island_layer, shocks);
+    check("20-layer tower: island parameters dispatched correctly", island_size == layers && island_layer == layers && shocks == 8, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -2099,10 +2099,10 @@ static void test_island_adaptive(void)
     for (int s = 0; s < 60; ++s)
         pcore_sdk_step(w, 1.0 / 120.0, 1, 14);
     char buf[192];
-    snprintf(buf, sizeof(buf), "单体岛 %d 次（期望 %d），4 体岛 %d 次（期望 14）",
+    snprintf(buf, sizeof(buf), "solo island %d iterations (expected %d), 4-body island %d iterations (expected 14)",
              w->islands.iter_limit[w->islands.root[solo]], PCORE_ISLAND_SMALL_ITERS,
              w->islands.iter_limit[w->islands.root[stack[0]]]);
-    check("模拟岛：小岛降迭代、大岛保默认",
+    check("simulation islands: small islands cut iterations, large ones keep the default",
           w->islands.iter_limit[w->islands.root[solo]] == PCORE_ISLAND_SMALL_ITERS &&
               w->islands.iter_limit[w->islands.root[stack[0]]] == 14,
           buf);
@@ -2129,8 +2129,8 @@ static void test_island_adaptive(void)
         if (awake_now > woken)
             woken = awake_now;
     }
-    snprintf(buf, sizeof(buf), "撞击前入睡 %d/4，撞击后最多唤醒 %d/4", slept, woken);
-    check("模拟岛：受力整岛唤醒", sleeper && woken == 4, buf);
+    snprintf(buf, sizeof(buf), "asleep before the impact %d/4, at most %d/4 woken after it", slept, woken);
+    check("simulation islands: an impact wakes the whole island", sleeper && woken == 4, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -2193,10 +2193,10 @@ static void test_custom_allocator(void)
     PCoreWorld *w = pcore_sdk_create_world_ex(9.8, 0.0, &spec);
     if (!w)
     {
-        check("自定义分配器：世界创建成功", 0, "create_world_ex 返回 NULL");
+        check("custom allocator: world created", 0, "create_world_ex returned NULL");
         return;
     }
-    check("自定义分配器：世界创建成功", 1, NULL);
+    check("custom allocator: world created", 1, NULL);
     pcore_sdk_init_tables(w);
     pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
 
@@ -2204,7 +2204,7 @@ static void test_custom_allocator(void)
     icosahedron(ico);
     int hull = pcore_sdk_create_convex_shape(w, ico, 12);
     int body = pcore_sdk_add_body_with_shape(w, hull, v3(0, 2, 0), 1.0, 0);
-    check("自定义分配器：形状内存走钩子", hull >= 0 && g_hook_live > sizeof(PCoreWorld), NULL);
+    check("custom allocator: shape memory goes through the hook", hull >= 0 && g_hook_live > sizeof(PCoreWorld), NULL);
 
     /* Commit 3: render queries are **purely read-only** -- the core no longer allocates any
        memory for view data and no longer writes the world (so it can keep its const PCoreWorld*
@@ -2215,9 +2215,9 @@ static void test_custom_allocator(void)
     for (int k = 0; k < 100; ++k)
         np = pcore_sdk_get_body_render_parts(w, body, parts, 4);
     long after = g_hook_allocs;
-    snprintf(buf, sizeof(buf), "部件 %d，顶点 %d，edges=%p/%d，100 次查询分配 %ld 块", np, parts[0].point_count,
+    snprintf(buf, sizeof(buf), "parts %d, points %d, edges=%p/%d, %ld blocks allocated over 100 queries", np, parts[0].point_count,
              (const void *)parts[0].edges, parts[0].edge_count, after - before);
-    check("渲染查询纯只读：不分配、不附加视图数据", np == 1 && parts[0].point_count == 12 && parts[0].edges == NULL &&
+    check("render query is purely read-only: no allocation, no attached view data", np == 1 && parts[0].point_count == 12 && parts[0].edges == NULL &&
                                                         parts[0].edge_count == 0 && after == before,
           buf);
 
@@ -2225,9 +2225,9 @@ static void test_custom_allocator(void)
     long allocs_before_reset = g_hook_allocs;
     long frees_before_reset = g_hook_frees;
     pcore_sdk_world_init(w, 9.8, 0.0);
-    snprintf(buf, sizeof(buf), "重置后释放 %ld 块，活字节 %lu（世界自身 %lu）", g_hook_frees - frees_before_reset,
+    snprintf(buf, sizeof(buf), "blocks freed by the reset %ld, live bytes %lu (the world itself %lu)", g_hook_frees - frees_before_reset,
              (unsigned long)g_hook_live, (unsigned long)sizeof(PCoreWorld));
-    check("world_init 保留分配器：形状内存全回收",
+    check("world_init keeps the allocator: all shape memory reclaimed",
           g_hook_live == sizeof(PCoreWorld) && g_hook_frees > frees_before_reset &&
               g_hook_allocs == allocs_before_reset,
           buf);
@@ -2236,12 +2236,12 @@ static void test_custom_allocator(void)
        allocates the vertex and half-space plane blocks, which proves far better than a box
        (zero heap allocations) that the very same hook is still in use. */
     int hull2 = pcore_sdk_create_convex_shape(w, ico, 12);
-    check("world_init 后仍能用同一个分配器建形状", hull2 >= 0 && g_hook_live > sizeof(PCoreWorld), NULL);
+    check("the same allocator still builds shapes after world_init", hull2 >= 0 && g_hook_live > sizeof(PCoreWorld), NULL);
 
     pcore_sdk_destroy_world(w);
-    snprintf(buf, sizeof(buf), "alloc %ld / free %ld，活字节 %lu", g_hook_allocs, g_hook_frees,
+    snprintf(buf, sizeof(buf), "alloc %ld / free %ld, live bytes %lu", g_hook_allocs, g_hook_frees,
              (unsigned long)g_hook_live);
-    check("自定义分配器：计数成对、净字节归零",
+    check("custom allocator: counters come in pairs and net bytes are zero",
           g_hook_allocs > 0 && g_hook_allocs == g_hook_frees && g_hook_live == 0, buf);
 }
 
@@ -2268,8 +2268,8 @@ static void test_external_clock(void)
     long used = g_fake_calls - before_calls;
     double sum = st.t_gravity + st.t_integrate + st.t_broadphase + st.t_narrowphase + st.t_vel_solver +
                  st.t_pos_solver + st.t_sleep;
-    snprintf(buf, sizeof(buf), "钩子被调 %ld 次，七段合计 %.0f µs（期望 7000）", used, sum);
-    check("外部时钟：剖析器真的调用了注入的钩子", used >= 8 && fabs(sum - 7000.0) < 1e-6, buf);
+    snprintf(buf, sizeof(buf), "hook called %ld times, seven phases total %.0f us (expected 7000)", used, sum);
+    check("external clock: the profiler really calls the injected hook", used >= 8 && fabs(sum - 7000.0) < 1e-6, buf);
 
     /* world_init must preserve the clock hook */
     pcore_sdk_world_init(w, 9.8, 0.0);
@@ -2278,15 +2278,15 @@ static void test_external_clock(void)
     pcore_sdk_set_step_profiling(w, 1);
     before_calls = g_fake_calls;
     pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
-    snprintf(buf, sizeof(buf), "重置后钩子再被调 %ld 次", g_fake_calls - before_calls);
-    check("world_init 保留时钟钩子", g_fake_calls > before_calls, buf);
+    snprintf(buf, sizeof(buf), "hook called %ld more times after the reset", g_fake_calls - before_calls);
+    check("world_init keeps the clock hook", g_fake_calls > before_calls, buf);
 
     /* Passing NULL returns to the platform default clock; the hook must not be called again */
     pcore_sdk_set_clock(w, NULL, NULL);
     before_calls = g_fake_calls;
     pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
-    snprintf(buf, sizeof(buf), "解绑后钩子调用 %ld 次", g_fake_calls - before_calls);
-    check("外部时钟：传 NULL 回到平台默认时钟", g_fake_calls == before_calls, buf);
+    snprintf(buf, sizeof(buf), "hook calls after unbinding %ld", g_fake_calls - before_calls);
+    check("external clock: NULL returns to the platform default clock", g_fake_calls == before_calls, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -2315,9 +2315,9 @@ static void test_state_lifecycle(void)
             pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
         pcore_sdk_set_momentum(w, b, v3(0.5, 0.0, 0.0));
         int woke_mom = !w->bodies[b].sleeping;
-        snprintf(buf, sizeof(buf), "睡→%d 改朝向醒→%d 再睡→%d 改质量醒→%d 给动量醒→%d", slept, woke_rot, slept2,
+        snprintf(buf, sizeof(buf), "asleep->%d wake on rotation->%d asleep again->%d wake on mass->%d wake on momentum->%d", slept, woke_rot, slept2,
                  woke_mass, woke_mom);
-        check("状态突变（朝向/质量/动量）必唤醒休眠体", slept && woke_rot && slept2 && woke_mass && woke_mom, buf);
+        check("state changes (rotation / mass / momentum) always wake a sleeping body", slept && woke_rot && slept2 && woke_mass && woke_mom, buf);
         pcore_sdk_destroy_world(w);
     }
 
@@ -2335,8 +2335,8 @@ static void test_state_lifecycle(void)
         /* After one rebuild frame there must still be contacts (none deleted by mistake) and the points must be rebuilt for the new orientation */
         for (int s = 0; s < 5; ++s)
             pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
-        snprintf(buf, sizeof(buf), "改朝向前流形 %d，立即 %d，5 帧后 %d", before, after, w->contacts.count);
-        check("改朝向后旧流形被摘掉且正常重建", before > 0 && after == 0 && w->contacts.count > 0, buf);
+        snprintf(buf, sizeof(buf), "manifolds before the rotation %d, right after %d, 5 frames later %d", before, after, w->contacts.count);
+        check("changing the rotation drops the old manifolds and rebuilds them normally", before > 0 && after == 0 && w->contacts.count > 0, buf);
         pcore_sdk_destroy_world(w);
     }
 
@@ -2361,9 +2361,9 @@ static void test_state_lifecycle(void)
         /* Policy back to uniform gravity: the body can sleep again (orbital mode sets allow_sleep = false) */
         for (int s = 0; s < 600; ++s)
             pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
-        snprintf(buf, sizeof(buf), "smooth→%d，删星后 uniform→%d，源全停→%d，贴地盒入睡→%d", smooth_before,
+        snprintf(buf, sizeof(buf), "smooth->%d, uniform after the star is removed->%d, all sources stopped->%d, grounded box asleep->%d", smooth_before,
                  uniform_after, src_dead, (int)w->bodies[grounded].sleeping);
-        check("删宿主刚体同时解绑引力源并恢复可休眠", smooth_before && uniform_after && src_dead &&
+        check("removing the host body unbinds the gravity source and restores sleepability", smooth_before && uniform_after && src_dead &&
                                                         w->bodies[grounded].sleeping,
               buf);
         pcore_sdk_destroy_world(w);
@@ -2379,8 +2379,8 @@ static void test_state_lifecycle(void)
         int self_j = pcore_sdk_add_ball_joint(w, a, a, v3(0, 0, 0), v3(0, 0, 0));
         int static_j = pcore_sdk_add_ball_joint(w, sa, sb, v3(0, 0, 0), v3(0, 0, 0));
         int good_j = pcore_sdk_add_ball_joint(w, sa, a, v3(0, -0.2, 0), v3(0, 0.2, 0));
-        snprintf(buf, sizeof(buf), "自连=%d 双静态=%d 正常=%d", self_j, static_j, good_j);
-        check("无效关节创建被拦（自连 / 双静态）", self_j < 0 && static_j < 0 && good_j >= 0, buf);
+        snprintf(buf, sizeof(buf), "self-joint=%d both-static=%d valid=%d", self_j, static_j, good_j);
+        check("invalid joint creation is rejected (self-connection / both static)", self_j < 0 && static_j < 0 && good_j >= 0, buf);
         pcore_sdk_destroy_world(w);
     }
 
@@ -2399,8 +2399,8 @@ static void test_state_lifecycle(void)
         int slept = w->bodies[plate].sleeping;
         pcore_sdk_set_joint_motor(w, 0, true, 1.0, 50.0);
         int woke = !w->bodies[plate].sleeping;
-        snprintf(buf, sizeof(buf), "睡→%d 开马达后醒→%d", slept, woke);
-        check("单端关节改属性叫醒动态侧", slept && woke, buf);
+        snprintf(buf, sizeof(buf), "asleep->%d awake after the motor starts->%d", slept, woke);
+        check("changing a single-ended joint's property wakes the dynamic side", slept && woke, buf);
         pcore_sdk_destroy_world(w);
     }
 
@@ -2429,9 +2429,9 @@ static void test_state_lifecycle(void)
         for (int i = 1; i < 4; ++i)
             awake += w->bodies[ids[i]].sleeping ? 0 : 1;
         double y_after = w->bodies[ids[1]].pos.y;
-        snprintf(buf, sizeof(buf), "删底球前入睡 %d/4；3 帧后醒 %d/3，y %.5f -> %.5f（应下降）", slept, awake, y_before,
+        snprintf(buf, sizeof(buf), "asleep before the bottom ball is removed %d/4; awake after 3 frames %d/3, y %.5f -> %.5f (should fall)", slept, awake, y_before,
                  y_after);
-        check("睡眠接地审计：删掉唯一支撑后悬空睡眠岛当帧唤醒", slept == 4 && awake == 3 && y_after < y_before - 1e-4,
+        check("sleep ground audit: removing the only support wakes the floating sleeping island on that frame", slept == 4 && awake == 3 && y_after < y_before - 1e-4,
               buf);
         pcore_sdk_destroy_world(w);
     }
@@ -2459,9 +2459,9 @@ static void test_state_lifecycle(void)
                 if (mf->points[p].penetration > pen_ball)
                     pen_ball = mf->points[p].penetration;
         }
-        snprintf(buf, sizeof(buf), "球-球静置穿透 %.3f mm（改前 2.7~2.9 mm；理论下限 = 死区 0.2 + ½g·dt² 0.34）",
+        snprintf(buf, sizeof(buf), "ball-ball rest penetration %.3f mm (2.7~2.9 mm before; floor = dead zone 0.2 + 0.5*g*dt^2 0.34)",
                  pen_ball * 1000.0);
-        check("单点曲率接触：球-球静置穿透压到 1 mm 以内", pen_ball > 0.0 && pen_ball < 0.001, buf);
+        check("single-point curved contact: ball-ball rest penetration squeezed under 1 mm", pen_ball > 0.0 && pen_ball < 0.001, buf);
         pcore_sdk_destroy_world(w);
 
         /* In the same code, face contact (the 20-layer tower) must still use the 2 mm dead zone, otherwise the tower's anti-jitter calibration was changed on the side */
@@ -2480,8 +2480,8 @@ static void test_state_lifecycle(void)
                 if (mf->points[p].penetration > pen_face)
                     pen_face = mf->points[p].penetration;
         }
-        snprintf(buf, sizeof(buf), "面接触静置穿透 %.3f mm（应当仍 > 1.5 mm：2 mm 死区未动）", pen_face * 1000.0);
-        check("面接触死区未被顺手改动（20 层塔防抖标定）", pen_face > 0.0015, buf);
+        snprintf(buf, sizeof(buf), "face contact rest penetration %.3f mm (should still be > 1.5 mm: the 2 mm dead zone is untouched)", pen_face * 1000.0);
+        check("face contact dead zone was not changed as a side effect (20-layer tower anti-jitter calibration)", pen_face > 0.0015, buf);
         pcore_sdk_destroy_world(w);
     }
 
@@ -2502,8 +2502,8 @@ static void test_state_lifecycle(void)
         for (int m = 0; m < w->contacts.count; ++m)
             if (w->contacts.manifolds[m].body_a == bob || w->contacts.manifolds[m].body_b == bob)
                 manifolds++;
-        snprintf(buf, sizeof(buf), "吊摆与外界 0 条接触流形，但关节连到静态锚点：rooted=%d", rooted);
-        check("关节拓扑算接地根（吊挂结构不被判成悬空）", rooted == 1 && manifolds == 0, buf);
+        snprintf(buf, sizeof(buf), "the bob has 0 contact manifolds with the world, but its joint reaches a static anchor: rooted=%d", rooted);
+        check("joint topology counts as a ground root (a suspended structure is not judged floating)", rooted == 1 && manifolds == 0, buf);
         pcore_sdk_destroy_world(w);
     }
 }
@@ -2520,19 +2520,19 @@ static void test_shape_ops_table(void)
             !ops->overlap_sphere)
         {
             all_ok = 0;
-            snprintf(buf, sizeof(buf), "shape=%d 有空槽", t);
-            check("策略表：六种形状都有完整实现", 0, buf);
+            snprintf(buf, sizeof(buf), "shape=%d has an empty slot", t);
+            check("strategy table: all six shapes are fully implemented", 0, buf);
             break;
         }
     }
     if (all_ok)
-        check("策略表：六种形状都有完整实现", 1, "sphere/box/capsule/mesh/convex/compound 五个指针齐备");
+        check("strategy table: all six shapes are fully implemented", 1, "sphere/box/capsule/mesh/convex/compound: all five pointers present");
 
     /* An invalid enum must land on the safe empty table, and the dispatch entry must not crash */
     const PCoreShapeOps *bad = pcore_shape_get_ops((PCoreShape)99);
     int safe = (bad != NULL && bad->compute_aabb == NULL && bad->raycast == NULL && bad->overlap_sphere == NULL);
-    snprintf(buf, sizeof(buf), "非法枚举返回空表：%s", safe ? "是" : "否");
-    check("策略表：非法形状枚举返回安全空表", safe, buf);
+    snprintf(buf, sizeof(buf), "invalid enum returns the empty table: %s", safe ? "yes" : "no");
+    check("strategy table: an invalid shape enum returns the safe empty table", safe, buf);
 
     /* Run a body with an invalid shape through the dispatch entries, confirming no out-of-range access and no crash */
     PCoreBody probe;
@@ -2547,7 +2547,7 @@ static void test_shape_ops_table(void)
     int hit = pcore_shape_raycast(&probe, (Vec3){0, 0, 0}, (Vec3){0, 1, 0}, 1.0, &tt, &nn);
     int ov = pcore_shape_overlap_sphere(&probe, (Vec3){0, 0, 0}, 1.0);
     snprintf(buf, sizeof(buf), "area=%.3f hit=%d overlap=%d", area, hit, ov);
-    check("策略表：非法形状走分派入口安全返回", area == 0.0 && hit == 0 && ov == 0, buf);
+    check("strategy table: an invalid shape through the dispatch entry returns safely", area == 0.0 && hit == 0 && ov == 0, buf);
 
     /* Exercise real dispatch at least once per shape, confirming the behaviour matches a direct call */
     PCoreWorld *w = mk_world(0.0, 0.0);
@@ -2570,7 +2570,7 @@ static void test_shape_ops_table(void)
     int r3 = pcore_sdk_raycast(w, v3(12, 5, 0), v3(0, -1, 0), 20.0, 0xFFFFFFFFu, &h3); /* capsule */
     snprintf(buf, sizeof(buf), "mesh=%.2f sphere=%.2f box=%.2f capsule=%.2f", h0.distance, h1.distance, h2.distance,
              h3.distance);
-    check("策略表：四种形状的射线分派都正确",
+    check("strategy table: raycast dispatch is correct for all four shapes",
           r0 && r1 && r2 && r3 && fabs(h0.distance - 2.0) < 1e-9 && fabs(h1.distance - 4.5) < 1e-9 &&
               fabs(h2.distance - 4.5) < 1e-9 && fabs(h3.distance - 4.2) < 1e-9,
           buf);
@@ -2583,14 +2583,14 @@ static void test_shape_ops_table(void)
 static void section_leak_check(const char *name, size_t base_blocks, size_t base_bytes)
 {
     char buf[192];
-    snprintf(buf, sizeof(buf), "活块 %lu（基线 %lu），活字节 %ld（基线 %ld）", (unsigned long)g_live_blocks,
+    snprintf(buf, sizeof(buf), "live blocks %lu (baseline %lu), live bytes %ld (baseline %ld)", (unsigned long)g_live_blocks,
              (unsigned long)base_blocks, (long)g_live_bytes, (long)base_bytes);
     check(name, g_live_blocks == base_blocks && g_live_bytes == base_bytes, buf);
 }
 
 int main(void)
 {
-    printf("======== 1. 性能基准 ========\n");
+    printf("======== 1. Performance benchmark ========\n");
     fflush(stdout); /* Let stdio's one-off allocations land first, otherwise the baseline is not stable */
     const size_t base_blocks = g_live_blocks;
     const size_t base_bytes = g_live_bytes;
@@ -2599,24 +2599,24 @@ int main(void)
 
     bench_raycast();
     bench_rotation();
-    section_leak_check("[泄漏] 性能基准段落", base_blocks, base_bytes);
+    section_leak_check("[leak] performance benchmark section", base_blocks, base_bytes);
 
-    printf("\n======== 2. 准确度量化 ========\n");
+    printf("\n======== 2. Accuracy quantification ========\n");
     test_angular_analytic();
     test_octahedron_raycast();
     test_mixed_gravity_fall();
-    section_leak_check("[泄漏] 准确度段落", base_blocks, base_bytes);
+    section_leak_check("[leak] accuracy section", base_blocks, base_bytes);
 
-    printf("\n======== 3. 边界与正确性 ========\n");
+    printf("\n======== 3. Edges and correctness ========\n");
     test_rotation_edge_cases();
     test_raycast_edge_cases();
     test_raycast_dir_normalisation();
     test_raycast_branch_parity();
     test_micro_hull_epa();
     test_flat_hull_fallback_normal();
-    section_leak_check("[泄漏] 边界段落", base_blocks, base_bytes);
+    section_leak_check("[leak] edges section", base_blocks, base_bytes);
 
-    printf("\n======== 4. 回归 ========\n");
+    printf("\n======== 4. Regression ========\n");
     regress_free_fall();
     regress_stack_and_sleep();
     regress_joints();
@@ -2625,39 +2625,39 @@ int main(void)
     regress_zero_g_contact();
     regress_ccd();
     regress_shape_lifecycle();
-    section_leak_check("[泄漏] 回归段落", base_blocks, base_bytes);
+    section_leak_check("[leak] regression section", base_blocks, base_bytes);
 
-    printf("\n======== 5. 架构与性能专项 ========\n");
+    printf("\n======== 5. Architecture and performance deep dives ========\n");
     test_mesh_bvh();
     test_split_impulse_stack();
     test_eight_layer_tower();
     test_twenty_layer_tower();
     test_island_adaptive();
-    printf("\n======== 6. 平台钩子与 SDK 边界 ========\n");
+    printf("\n======== 6. Platform hooks and SDK boundary ========\n");
     test_custom_allocator();
     test_external_clock();
-    section_leak_check("[泄漏] 平台钩子段落", base_blocks, base_bytes);
+    section_leak_check("[leak] platform hooks section", base_blocks, base_bytes);
     test_stack_sleeps();
     test_shape_ops_table();
-    section_leak_check("[泄漏] 专项段落", base_blocks, base_bytes);
+    section_leak_check("[leak] deep-dive section", base_blocks, base_bytes);
 
-    printf("\n======== 7. 状态变更与生命周期 ========\n");
+    printf("\n======== 7. State changes and lifecycle ========\n");
     test_state_lifecycle();
-    printf("\n======== 8. 提交 4 专项（关节/复合体/限位）========\n");
+    printf("\n======== 8. Commit 4 deep dive (joints / compound / limits) ========\n");
     test_commit4_fixes();
-    printf("\n======== 9. 提交 A 专项（闭式解析快路径）========\n");
+    printf("\n======== 9. Commit A deep dive (closed-form analytic fast path) ========\n");
     test_capsule_box_closed_form();
     test_quadratic_drag_closed_form();
-    printf("\n======== 10. 提交 B 专项（2×2 块求解）========\n");
+    printf("\n======== 10. Commit B deep dive (2x2 block solve) ========\n");
     test_normal_block2();
-    printf("\n======== 11. 提交 C 专项（DBVT 查询树）========\n");
+    printf("\n======== 11. Commit C deep dive (DBVT query tree) ========\n");
     test_dbvt_queries();
-    section_leak_check("[泄漏] 状态变更段落", base_blocks, base_bytes);
+    section_leak_check("[leak] state changes section", base_blocks, base_bytes);
 
     /* ---- 5. Walk the clear_shapes ledger explicitly ----
        A convex hull allocates three extra blocks: convex_verts / convex_edges /
        convex_planes; clear_shapes must return all of them. */
-    printf("\n======== 5. 内存账本 ========\n");
+    printf("\n======== 5. Memory ledger ========\n");
     {
         PCoreWorld *w = pcore_sdk_create_world(9.8, 0.0);
         pcore_sdk_init_tables(w);
@@ -2676,9 +2676,9 @@ int main(void)
         size_t before_clear = g_live_blocks;
         pcore_world_clear_shapes(w);
         char lbuf[192];
-        snprintf(lbuf, sizeof(lbuf), "clear_shapes 回收 %lu 块（顶点/棱/平面/复合体）",
+        snprintf(lbuf, sizeof(lbuf), "clear_shapes reclaimed %lu blocks (vertices / edges / planes / compound)",
                  (unsigned long)(before_clear - g_live_blocks));
-        check("pcore_world_clear_shapes 释放全部形状内存", g_live_blocks < before_clear, lbuf);
+        check("pcore_world_clear_shapes frees all shape memory", g_live_blocks < before_clear, lbuf);
 
         pcore_sdk_destroy_world(w);
     }
@@ -2688,16 +2688,16 @@ int main(void)
         long net_bytes = (long)g_live_bytes - (long)base_bytes;
         long net_calls = ((long)g_alloc_calls - (long)base_allocs) - ((long)g_free_calls - (long)base_frees);
         char buf[256];
-        snprintf(buf, sizeof(buf), "alloc %lu 次 / free %lu 次 / 净字节 %ld / 未知释放 %lu",
+        snprintf(buf, sizeof(buf), "alloc %lu / free %lu calls / net bytes %ld / unknown frees %lu",
                  (unsigned long)(g_alloc_calls - base_allocs), (unsigned long)(g_free_calls - base_frees),
                  net_bytes, (unsigned long)g_unknown_frees);
-        check("[账本] 分配次数 == 释放次数 且净字节为 0", net_calls == 0 && net_bytes == 0 && net_blocks == 0,
+        check("[ledger] alloc count == free count and net bytes are 0", net_calls == 0 && net_bytes == 0 && net_blocks == 0,
               buf);
-        printf("    累计分配字节 %.2f MB，登记表活块 %lu，未知释放 %lu\n",
+        printf("    cumulative allocated %.2f MB, registry live blocks %lu, unknown frees %lu\n",
                (double)(g_alloc_bytes_total - 0) / (1024.0 * 1024.0), (unsigned long)g_live_blocks,
                (unsigned long)g_unknown_frees);
     }
 
-    printf("\n通过 %d 项，失败 %d 项\n", g_pass, g_fail);
+    printf("\npassed %d, failed %d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

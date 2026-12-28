@@ -59,38 +59,38 @@ static void test_convex_on_plane(void)
 {
     PCoreWorld *w = new_world();
     int s = pcore_sdk_create_convex_shape(w, wedge_verts, 6);
-    check("创建凸包形状", s >= 0, NULL);
+    check("convex hull shape created", s >= 0, NULL);
     int b = pcore_sdk_add_body_with_shape(w, s, (PCoreVec3){0, 2.0, 0}, 1.0, 0);
-    check("凸包体挂载", b >= 0, NULL);
+    check("hull body attached", b >= 0, NULL);
     spin(w, 600);
 
     PCoreVec3 pos;
     PCoreQuat rot;
     pcore_sdk_get_transform(w, b, &pos, &rot);
     char buf[192];
-    snprintf(buf, sizeof(buf), "y=%.4f (期望≈0.40)", pos.y);
-    check("楔块停在平面上方", pos.y > 0.36 && pos.y < 0.45, buf);
-    check("姿态有限", finite3(pos) && isfinite(rot.w) && isfinite(rot.x) && isfinite(rot.y) && isfinite(rot.z), NULL);
+    snprintf(buf, sizeof(buf), "y=%.4f (expect ~0.40)", pos.y);
+    check("wedge rests above the plane", pos.y > 0.36 && pos.y < 0.45, buf);
+    check("orientation finite", finite3(pos) && isfinite(rot.w) && isfinite(rot.x) && isfinite(rot.y) && isfinite(rot.z), NULL);
 
     PCoreRayHitInfo hit;
     int h = pcore_sdk_raycast(w, (PCoreVec3){0, 5, 0}, (PCoreVec3){0, -1, 0}, 10.0, 0xFFFFFFFFu, &hit);
     snprintf(buf, sizeof(buf), "t=%.3f hit_y=%.3f body=%d", hit.distance, hit.point.y, hit.body_id);
     /* The wedge apex edge sits above the centre of mass, so the hit must land inside
        (centre, AABB top], not on the AABB top itself */
-    check("射线命中凸包实体且落在真实表面", h && hit.body_id == b && hit.point.y > pos.y + 0.30 &&
+    check("ray hits the hull solid at its real surface", h && hit.body_id == b && hit.point.y > pos.y + 0.30 &&
                                                   hit.point.y < pos.y + 0.60 /* AABB top = +0.6 */
                                                   - 1e-4,
           buf);
-    check("命中法线朝上", h && hit.normal.y > 0.3, NULL);
+    check("hit normal points up", h && hit.normal.y > 0.3, NULL);
 
     int ids[8];
     int n = pcore_sdk_overlap_sphere(w, pos, 0.55, 0xFFFFFFFFu, ids, 8);
     snprintf(buf, sizeof(buf), "hits=%d", n);
-    check("球体重叠查到该凸包", n == 1 && ids[0] == b, buf);
+    check("sphere overlap finds the hull", n == 1 && ids[0] == b, buf);
 
     n = pcore_sdk_overlap_sphere(w, (PCoreVec3){20, 20, 20}, 0.55, 0xFFFFFFFFu, ids, 8);
     snprintf(buf, sizeof(buf), "hits=%d", n);
-    check("远处球体查不到（反向验证）", n == 0, buf);
+    check("far sphere finds nothing (negative check)", n == 0, buf);
 
     pcore_sdk_destroy_world(w);
 }
@@ -103,8 +103,8 @@ static void test_convex_stack_with_box(void)
     int bx = pcore_sdk_add_box(w, (PCoreVec3){0, 1.8, 0}, (PCoreVec3){0.3, 0.3, 0.3}, 1.0, 0);
     spin(w, 700);
     char buf[192];
-    snprintf(buf, sizeof(buf), "hull=%.3f box=%.3f (期望 0.40 / 1.10)", body_y(w, hull), body_y(w, bx));
-    check("凸包上再摞一个盒子", fabs(body_y(w, hull) - 0.40) < 0.06 && fabs(body_y(w, bx) - 1.10) < 0.10, buf);
+    snprintf(buf, sizeof(buf), "hull=%.3f box=%.3f (expect 0.40 / 1.10)", body_y(w, hull), body_y(w, bx));
+    check("box stacked on top of the hull", fabs(body_y(w, hull) - 0.40) < 0.06 && fabs(body_y(w, bx) - 1.10) < 0.10, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -117,8 +117,8 @@ static void test_sphere_on_box_and_hull(void)
     int bx = pcore_sdk_add_box(w, (PCoreVec3){0, 0.5, 0}, (PCoreVec3){0.5, 0.5, 0.5}, 8.0, 0);
     int sp = pcore_sdk_add_sphere(w, (PCoreVec3){0, 1.3, 0}, 0.2, 1.0, 0);
     spin(w, 400);
-    snprintf(buf, sizeof(buf), "box=%.3f sph=%.3f (期望 0.50 / 1.20)", body_y(w, bx), body_y(w, sp));
-    check("球停在盒子上", fabs(body_y(w, bx) - 0.5) < 0.03 && fabs(body_y(w, sp) - 1.2) < 0.06, buf);
+    snprintf(buf, sizeof(buf), "box=%.3f sph=%.3f (expect 0.50 / 1.20)", body_y(w, bx), body_y(w, sp));
+    check("sphere rests on the box", fabs(body_y(w, bx) - 0.5) < 0.03 && fabs(body_y(w, sp) - 1.2) < 0.06, buf);
     pcore_sdk_destroy_world(w);
 
     /* sphere dropped on a hull (exercises the GJK/EPA sphere-hull branch) */
@@ -127,8 +127,8 @@ static void test_sphere_on_box_and_hull(void)
     int hull = pcore_sdk_add_body_with_shape(w, s, (PCoreVec3){0, 0.4, 0}, 8.0, 0);
     sp = pcore_sdk_add_sphere(w, (PCoreVec3){0, 1.3, 0}, 0.2, 1.0, 0);
     spin(w, 400);
-    snprintf(buf, sizeof(buf), "hull=%.3f sph=%.3f (期望 0.40 / 1.00)", body_y(w, hull), body_y(w, sp));
-    check("球停在凸包上", fabs(body_y(w, hull) - 0.4) < 0.03 && fabs(body_y(w, sp) - 1.0) < 0.06, buf);
+    snprintf(buf, sizeof(buf), "hull=%.3f sph=%.3f (expect 0.40 / 1.00)", body_y(w, hull), body_y(w, sp));
+    check("sphere rests on the hull", fabs(body_y(w, hull) - 0.4) < 0.03 && fabs(body_y(w, sp) - 1.0) < 0.06, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -141,7 +141,7 @@ static void test_convex_vs_convex(void)
     spin(w, 900);
     char buf[192];
     snprintf(buf, sizeof(buf), "lo=%.3f hi=%.3f", body_y(w, lo), body_y(w, hi));
-    check("凸包对凸包堆叠（GJK/EPA）", fabs(body_y(w, lo) - 0.40) < 0.06 && fabs(body_y(w, hi) - 1.20) < 0.10, buf);
+    check("hull-on-hull stack (GJK/EPA)", fabs(body_y(w, lo) - 0.40) < 0.06 && fabs(body_y(w, hi) - 1.20) < 0.10, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -155,20 +155,20 @@ static void test_raycast_exact(void)
     /* vertical ray through the top face of the convex cube: the hit must be exactly y = 1.0 + 0.4 */
     PCoreRayHitInfo hit;
     int h = pcore_sdk_raycast(w, (PCoreVec3){0.6, 5.0, -0.4}, (PCoreVec3){0, -1, 0}, 10.0, 0xFFFFFFFFu, &hit);
-    snprintf(buf, sizeof(buf), "hit_y=%.5f (期望 1.40000)", hit.point.y);
-    check("凸包竖直射线命中面高度精确", h && hit.body_id == b && fabs(hit.point.y - 1.4) < 2e-3, buf);
+    snprintf(buf, sizeof(buf), "hit_y=%.5f (expect 1.40000)", hit.point.y);
+    check("vertical ray hits top face at exact height", h && hit.body_id == b && fabs(hit.point.y - 1.4) < 2e-3, buf);
     snprintf(buf, sizeof(buf), "n=(%.3f %.3f %.3f)", hit.normal.x, hit.normal.y, hit.normal.z);
-    check("凸包命中法线朝上", h && hit.normal.y > 0.99, buf);
+    check("hull hit normal points up", h && hit.normal.y > 0.99, buf);
 
     /* Oblique shot: fired from upper left toward lower right, the x component hits the side face */
     h = pcore_sdk_raycast(w, (PCoreVec3){-3.0, 1.0, -0.5}, (PCoreVec3){1, 0, 0}, 10.0, 0xFFFFFFFFu, &hit);
-    snprintf(buf, sizeof(buf), "hit_x=%.5f (期望 0.10000)", hit.point.x);
-    check("凸包水平射线命中侧面精确", h && fabs(hit.point.x - 0.1) < 2e-3, buf);
+    snprintf(buf, sizeof(buf), "hit_x=%.5f (expect 0.10000)", hit.point.x);
+    check("horizontal ray hits hull side exactly", h && fabs(hit.point.x - 0.1) < 2e-3, buf);
 
     /* clear miss */
     h = pcore_sdk_raycast(w, (PCoreVec3){-3.0, 5.0, -0.5}, (PCoreVec3){1, 0, 0}, 10.0, 0xFFFFFFFFu, &hit);
     snprintf(buf, sizeof(buf), "hit_y=%.3f", hit.point.y);
-    check("高处水平射线打空（反向验证）", h == 0 || hit.body_id != b, buf);
+    check("high horizontal ray misses (negative check)", h == 0 || hit.body_id != b, buf);
 
     pcore_sdk_destroy_world(w);
 }
@@ -186,21 +186,21 @@ static void test_convex_overlap_precision(void)
     int ids[8];
     int n = pcore_sdk_overlap_sphere(w, (PCoreVec3){0.48, 0.4 + 0.58, 0.28}, 0.03, 0xFFFFFFFFu, ids, 8);
     snprintf(buf, sizeof(buf), "hits=%d", n);
-    check("AABB 角上的球不算重叠（凸包精确）", n == 0, buf);
+    check("sphere at AABB corner not overlapping (hull)", n == 0, buf);
 
     /* put a sphere on the actual apex edge */
     n = pcore_sdk_overlap_sphere(w, (PCoreVec3){0.10, 0.4 + 0.60, 0.0}, 0.03, 0xFFFFFFFFu, ids, 8);
     snprintf(buf, sizeof(buf), "hits=%d", n);
-    check("顶点上的球算重叠", n == 1 && ids[0] == b, buf);
+    check("sphere on the apex edge overlaps", n == 1 && ids[0] == b, buf);
 
     /* slightly below the bottom-face centre: touching but not yet separated */
     n = pcore_sdk_overlap_sphere(w, (PCoreVec3){0, 0.4 - 0.4 - 0.02, 0}, 0.05, 0xFFFFFFFFu, ids, 8);
     snprintf(buf, sizeof(buf), "hits=%d", n);
-    check("底面外侧 0.02 + 半径 0.05 算重叠", n == 1, buf);
+    check("bottom face -0.02 + radius 0.05 overlaps", n == 1, buf);
 
     n = pcore_sdk_overlap_sphere(w, (PCoreVec3){0, 0.4 - 0.4 - 0.10, 0}, 0.05, 0xFFFFFFFFu, ids, 8);
     snprintf(buf, sizeof(buf), "hits=%d", n);
-    check("底面外侧 0.10 + 半径 0.05 不算重叠", n == 0, buf);
+    check("bottom face -0.10 + radius 0.05 no overlap", n == 0, buf);
 
     pcore_sdk_destroy_world(w);
 }
@@ -214,9 +214,9 @@ static void test_box_stack_regression(void)
     int b2 = pcore_sdk_add_box(w, (PCoreVec3){0, 2.7, 0}, (PCoreVec3){0.3, 0.3, 0.3}, 1.0, 0);
     spin(w, 900);
     char buf[192];
-    snprintf(buf, sizeof(buf), "%.3f / %.3f / %.3f (期望 0.30 / 0.90 / 1.50)", body_y(w, b0), body_y(w, b1),
+    snprintf(buf, sizeof(buf), "%.3f / %.3f / %.3f (expect 0.30 / 0.90 / 1.50)", body_y(w, b0), body_y(w, b1),
              body_y(w, b2));
-    check("三个盒子稳定堆叠", fabs(body_y(w, b0) - 0.3) < 0.05 && fabs(body_y(w, b1) - 0.9) < 0.08 &&
+    check("three boxes stack stably", fabs(body_y(w, b0) - 0.3) < 0.05 && fabs(body_y(w, b1) - 0.9) < 0.08 &&
                                      fabs(body_y(w, b2) - 1.5) < 0.12,
           buf);
     pcore_sdk_destroy_world(w);
@@ -226,8 +226,8 @@ static void test_box_stack_regression(void)
     int bx = pcore_sdk_add_box(w, (PCoreVec3){0, 1.2, 0}, (PCoreVec3){0.5, 0.2, 0.3}, 1.0, 0);
     pcore_sdk_set_momentum(w, bx, (PCoreVec3){0.4, 0, 0.2});
     spin(w, 900);
-    snprintf(buf, sizeof(buf), "y=%.3f (期望≈0.20)", body_y(w, bx));
-    check("斜丢的盒子躺平", fabs(body_y(w, bx) - 0.2) < 0.05, buf);
+    snprintf(buf, sizeof(buf), "y=%.3f (expect ~0.20)", body_y(w, bx));
+    check("box dropped at an angle lies flat", fabs(body_y(w, bx) - 0.2) < 0.05, buf);
     pcore_sdk_destroy_world(w);
 }
 
@@ -239,42 +239,42 @@ static void test_compound(void)
     PCoreVec3 local[2] = {{-0.45, 0, 0}, {0.45, 0, 0}};
     double weights[2] = {1.0, 1.0};
     int comp = pcore_sdk_create_compound_shape(w, kids, local, weights, 2);
-    check("创建复合形状", comp >= 0, NULL);
+    check("compound shape created", comp >= 0, NULL);
 
     int b = pcore_sdk_add_body_with_shape(w, comp, (PCoreVec3){0, 2.0, 0}, 2.0, 0);
-    check("复合体挂载", b >= 0, NULL);
+    check("compound body attached", b >= 0, NULL);
 
     /* Parallel axis theorem: two m=1 blocks with half-side 0.15, centres 0.45 apart
        I_yy = 2*[ m*(hx^2+hz^2)/3 + m*d^2 ] = 2*[0.015 + 0.2025] = 0.435 -> 1/I = 2.2989 */
     const PCoreBody *body = &w->bodies[b];
     double inv_iy = body->inv_inertia_b.y;
     char buf[192];
-    snprintf(buf, sizeof(buf), "invI_y=%.4f (解析值 2.2989)", inv_iy);
-    check("复合惯量按平行轴定理合成", fabs(inv_iy - 2.2989) < 0.02, buf);
+    snprintf(buf, sizeof(buf), "invI_y=%.4f (analytic 2.2989)", inv_iy);
+    check("compound inertia matches parallel-axis rule", fabs(inv_iy - 2.2989) < 0.02, buf);
     snprintf(buf, sizeof(buf), "invI_x=%.4f invI_z=%.4f", body->inv_inertia_b.x, body->inv_inertia_b.z);
-    check("复合惯量三轴均为正", body->inv_inertia_b.x > 0 && body->inv_inertia_b.z > 0, buf);
+    check("compound inertia positive on all three axes", body->inv_inertia_b.x > 0 && body->inv_inertia_b.z > 0, buf);
 
     spin(w, 600);
-    snprintf(buf, sizeof(buf), "y=%.4f (期望≈0.15)", body_y(w, b));
-    check("哑铃停在平面上", body_y(w, b) > 0.13 && body_y(w, b) < 0.20, buf);
+    snprintf(buf, sizeof(buf), "y=%.4f (expect ~0.15)", body_y(w, b));
+    check("dumbbell rests on the plane", body_y(w, b) > 0.13 && body_y(w, b) < 0.20, buf);
 
     int ids[8];
     int n = pcore_sdk_overlap_sphere(w, (PCoreVec3){body_y(w, b) * 0 + 0.45, 0.15, 0}, 0.2, 0xFFFFFFFFu, ids, 8);
     snprintf(buf, sizeof(buf), "hits=%d", n);
-    check("球体重叠命中复合形状", n == 1 && ids[0] == b, buf);
+    check("sphere overlap hits the compound", n == 1 && ids[0] == b, buf);
 
     PCoreRayHitInfo hit;
     int h = pcore_sdk_raycast(w, (PCoreVec3){-0.45, 5, 0}, (PCoreVec3){0, -1, 0}, 10.0, 0xFFFFFFFFu, &hit);
     snprintf(buf, sizeof(buf), "t=%.3f body=%d", hit.distance, hit.body_id);
-    check("射线命中复合形状", h && hit.body_id == b, buf);
+    check("ray hits the compound", h && hit.body_id == b, buf);
 
     /* Lifetime: cannot destroy while a body still references the compound; remove the body first,
        then destroy in order */
-    check("复合被身体引用时不可销毁", pcore_sdk_destroy_shape(w, comp) == false, NULL);
-    check("子形状被复合引用时不可销毁", pcore_sdk_destroy_shape(w, box) == false, NULL);
-    check("移除复合体", pcore_sdk_remove_body(w, b) == true, NULL);
-    check("移除后可销毁复合", pcore_sdk_destroy_shape(w, comp) == true, NULL);
-    check("引用计数归零后子形状可销毁", pcore_sdk_destroy_shape(w, box) == true, NULL);
+    check("destroy blocked while a body holds it", pcore_sdk_destroy_shape(w, comp) == false, NULL);
+    check("destroy blocked while a compound holds it", pcore_sdk_destroy_shape(w, box) == false, NULL);
+    check("remove the compound body", pcore_sdk_remove_body(w, b) == true, NULL);
+    check("compound destroyable after removal", pcore_sdk_destroy_shape(w, comp) == true, NULL);
+    check("child destroyable once refcount hits zero", pcore_sdk_destroy_shape(w, box) == true, NULL);
 
     pcore_sdk_destroy_world(w);
 }
@@ -296,13 +296,13 @@ static void test_compound_spin_energy(void)
     pcore_sdk_get_transform(w, b, &p, &q);
     char buf[160];
     snprintf(buf, sizeof(buf), "y=%.3f q=(%.2f %.2f %.2f %.2f)", p.y, q.w, q.x, q.y, q.z);
-    check("复合体静置 2 秒不抖不漂", fabs(p.y - 0.15) < 0.03 && fabs(q.x) + fabs(q.y) + fabs(q.z) < 0.3, buf);
+    check("compound sits still 2 s, no jitter or drift", fabs(p.y - 0.15) < 0.03 && fabs(q.x) + fabs(q.y) + fabs(q.z) < 0.3, buf);
     pcore_sdk_destroy_world(w);
 }
 
 int main(void)
 {
-    printf("== convex / compound 端到端验证 ==\n");
+    printf("== convex / compound end-to-end check ==\n");
     test_convex_on_plane();
     test_convex_stack_with_box();
     test_sphere_on_box_and_hull();
@@ -312,6 +312,6 @@ int main(void)
     test_convex_overlap_precision();
     test_compound();
     test_compound_spin_energy();
-    printf("\n失败项: %d\n", g_fail);
+    printf("\nfailures: %d\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

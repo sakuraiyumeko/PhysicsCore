@@ -282,7 +282,7 @@ int main(int argc, char **argv)
         }
         else
         {
-            printf("用法：%s [--n 1000 1500 ...] [--frames 120]\n", argv[0]);
+            printf("usage: %s [--n 1000 1500 ...] [--frames 120]\n", argv[0]);
             return 1;
         }
     }
@@ -294,9 +294,9 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    printf("==== pcore 极限吞吐量剖面（-O2, %d 帧/规模, 2048 三角形 BVH 地形 + 混装堆叠）====\n\n", FRAMES);
-    printf("%6s %10s %9s %8s %12s %8s %7s %7s %8s\n", "N", "ms/frame", "FPS", "接触体", "活跃占比",
-           "流形", "岛", "求解数", "早退%");
+    printf("==== pcore peak throughput profile (-O2, %d frames/scale, 2048-tri BVH terrain + mixed pile) ====\n\n", FRAMES);
+    printf("%6s %10s %9s %8s %12s %8s %7s %7s %8s\n", "N", "ms/frame", "FPS", "contact", "active %",
+           "manifold", "islands", "solves", "skip %");
     Row rows[16];
     for (int i = 0; i < n_scales; ++i)
     {
@@ -307,7 +307,7 @@ int main(int argc, char **argv)
                (rows[i].solve_count > 0) ? (100.0 * (double)rows[i].skips / (double)rows[i].solve_count) : 0.0);
     }
 
-    printf("\n==== 7 个子阶段耗时分解（µs/帧）====\n\n");
+    printf("\n==== 7-substage cost breakdown (µs/frame) ====\n\n");
     printf("%6s %9s %9s %10s %11s %10s %10s %8s\n", "N", "gravity", "integrate", "broadphase", "narrowphase",
            "vel_solver", "pos_solver", "sleep");
     for (int i = 0; i < n_scales; ++i)
@@ -327,14 +327,14 @@ int main(int argc, char **argv)
         double tot = 0.0;
         for (int k = 0; k < 7; ++k)
             tot += vals[k];
-        printf("\n==== 子阶段占比 N=%d（%d 条流形，%%）====\n", r->n, r->manifolds);
+        printf("\n==== substage share N=%d (%d manifolds, %%) ====\n", r->n, r->manifolds);
         for (int k = 0; k < 7; ++k)
             printf("  %-12s %9.1f µs  %5.1f%%\n", stage_names[k], vals[k], (tot > 0.0) ? (100.0 * vals[k] / tot) : 0.0);
-        printf("  %-12s %9.1f µs\n", "合计(剖析)", tot);
-        printf("  %-12s %9.1f µs（含检测/缓存等开销）\n", "整帧实测", r->avg_ms * 1000.0);
+        printf("  %-12s %9.1f µs\n", "total (prof)", tot);
+        printf("  %-12s %9.1f µs (incl. detect/cache overhead)\n", "frame total", r->avg_ms * 1000.0);
     }
 
-    printf("\n==== FPS 临界点 ====\n");
+    printf("\n==== FPS breakpoint ====\n");
     const double limits[3] = {16.67, 33.33, 66.67};
     const char *labels[3] = {"60 FPS", "30 FPS", "15 FPS"};
     for (int k = 0; k < 3; ++k)
@@ -344,12 +344,12 @@ int main(int argc, char **argv)
             if (rows[i].avg_ms <= limits[k])
                 best = rows[i].n;
         if (best == 0)
-            printf("  %-7s ≤ %6.2f ms/帧：连 N=100 都超出（实测 %.2f ms）\n", labels[k], limits[k], rows[0].avg_ms);
+            printf("  %-7s <= %6.2f ms/frame: even N=100 exceeds it (measured %.2f ms)\n", labels[k], limits[k], rows[0].avg_ms);
         else if (best == n_scales - 1 && rows[n_scales - 1].avg_ms <= limits[k])
-            printf("  %-7s ≤ %6.2f ms/帧：≥ N=%d（实测最大规模 %.2f ms，未触顶）\n", labels[k], limits[k], best,
+            printf("  %-7s <= %6.2f ms/frame: >= N=%d (largest measured scale %.2f ms, not saturated)\n", labels[k], limits[k], best,
                    rows[n_scales - 1].avg_ms);
         else
-            printf("  %-7s ≤ %6.2f ms/帧：最大承载 N≈%d\n", labels[k], limits[k], best);
+            printf("  %-7s <= %6.2f ms/frame: max sustainable N~%d\n", labels[k], limits[k], best);
     }
     return 0;
 }
