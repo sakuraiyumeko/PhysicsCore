@@ -12,8 +12,9 @@
 #include "pcore_shape.h"
 
 
-/* 时钟一律走平台层（pcore_platform.h）：默认 QPC / CLOCK_MONOTONIC / timespec_get，
-   也可以由 pcore_sdk_set_clock 注入。这里只保留一个转发，方便世界内统一调用。 */
+/* The clock always goes through the platform layer (pcore_platform.h): QPC / CLOCK_MONOTONIC /
+   timespec_get by default, and pcore_sdk_set_clock can inject one. Only this forwarder is kept
+   here, so everything inside the world calls it uniformly. */
 static void build_contact_cache(PCoreWorld *w);
 
 static inline double world_now_us(const PCoreWorld *w)
@@ -21,7 +22,7 @@ static inline double world_now_us(const PCoreWorld *w)
     return pcore_platform_clock_us(w->clock_hook, w->clock_ctx);
 }
 
-/* ---------- 持久化流形的哈希映射（开放寻址） ---------- */
+/* ---------- Hash map of persistent manifolds (open addressing) ---------- */
 
 static inline unsigned int manifold_hash_of(int body_a, int body_b, int plane)
 {
@@ -70,7 +71,7 @@ static void manifold_rebuild_hash(PCoreWorld *w)
         manifold_hash_insert(w, i);
 }
 
-/* ---------- 接触点的局部锚点 ---------- */
+/* ---------- Local anchors of contact points ---------- */
 
 static void point_capture_anchors(PCoreWorld *w, PCoreManifold *m, PCoreContactPoint *cp, PCoreContactPointMeta *mt)
 {
@@ -87,15 +88,15 @@ static void point_capture_anchors(PCoreWorld *w, PCoreManifold *m, PCoreContactP
     }
     else
     {
-        /* 无限平面：存世界坐标，下一帧用来算切向滑移 */
+        /* infinite plane: store world coordinates, used next frame to compute tangential slip */
         mt->local_pt_b = cp->world_pt;
     }
     mt->feature_id = PCORE_INVALID_INDEX;
     mt->life_frames = 0;
 }
 
-/* 用锚点重建世界位置，并判断这个接触点是否还成立。
-   成立返回 1 并刷新 world_pt / penetration；失效返回 0。 */
+/* Rebuild the world position from the anchors and decide whether this contact point still
+   holds. Returns 1 and refreshes world_pt / penetration when it holds; returns 0 when it broke. */
 static int point_refresh(PCoreWorld *w, PCoreManifold *m, PCoreContactPoint *cp, PCoreContactPointMeta *mt)
 {
     PCoreBody *a = &w->bodies[m->body_a];
@@ -113,7 +114,7 @@ static int point_refresh(PCoreWorld *w, PCoreManifold *m, PCoreContactPoint *cp,
     }
     else
     {
-        /* 平面：把当前锚点投影到平面上，得到"平面一侧"的位置 */
+        /* plane: project the current anchor onto the plane to get the "plane side" position */
         const PCorePlane *pl = &w->planes[m->plane_idx];
         double d = v3_dot(v3_sub(p_a, pl->point), pl->normal);
         p_b = v3_sub(p_a, v3_scale(pl->normal, d));
@@ -134,7 +135,7 @@ static int point_refresh(PCoreWorld *w, PCoreManifold *m, PCoreContactPoint *cp,
     return 1;
 }
 
-/* 把一次窄相检测结果并进持久池：命中就刷新+合并，没命中就新建 */
+/* Merge one narrowphase result into the persistent pool: refresh+merge on a hit, create on a miss */
 static void manifold_merge(PCoreWorld *w, const PCoreManifold *fresh)
 {
     int slot = manifold_lookup(w, fresh->body_a, fresh->body_b, fresh->plane_idx);
@@ -142,7 +143,7 @@ static void manifold_merge(PCoreWorld *w, const PCoreManifold *fresh)
     {
         if (w->contacts.count >= PCORE_MANIFOLD_POOL_CAP)
         {
-            w->contacts.overflow_count++; /* 池满：这条碰撞被丢弃，必须可观测 */
+            w->contacts.overflow_count++; /* pool full: this collision is dropped and must stay observable */
             return;
         }
         slot = w->contacts.count++;
@@ -164,20 +165,21 @@ static void manifold_merge(PCoreWorld *w, const PCoreManifold *fresh)
 
     PCoreManifold *m = &w->contacts.pool[slot];
     w->contacts.seen[slot] = 1;
-    /* 法线/切向/材质以本帧窄相为准 */
+    /* normal/tangents/material come from this frame's narrowphase */
     m->normal = fresh->normal;
     m->tangent1 = fresh->tangent1;
     m->tangent2 = fresh->tangent2;
     m->prop = fresh->prop;
 
-    /* 候选集最多 2×4 个：旧点先重建，新点再并进来，最后统一剪枝到 4 个。
-       热数据与冷数据（锚点）各一份候选，剪枝时按同一份下标同步搬移。 */
+    /* Candidate set is at most 2x4: rebuild old points first, merge new ones in, then prune to 4.
+       Hot data and cold data (anchors) get one candidate array each; pruning moves both along the
+       same index list so the anchors never desync. */
     PCoreContactPoint cand[PCORE_MAX_MANIFOLD_POINTS * 2];
     PCoreContactPointMeta cand_meta[PCORE_MAX_MANIFOLD_POINTS * 2];
     int cand_n = 0;
     PCoreManifoldMeta *meta = &w->contacts.meta[slot];
 
-    /* 1) 旧点：用锚点重建，失效的剔除 */
+    /* 1) old points: rebuild from the anchors, drop the broken ones */
     for (int i = 0; i < m->point_count && cand_n < (int)(sizeof(cand) / sizeof(cand[0])); ++i)
     {
         PCoreContactPoint cp = m->points[i];
@@ -190,7 +192,7 @@ static void manifold_merge(PCoreWorld *w, const PCoreManifold *fresh)
         }
     }
 
-    /* 2) 新点：匹配上就保留旧冲量只换几何，否则作为新候选 */
+    /* 2) new points: on a match keep the old impulse and swap only the geometry, else add as a candidate */
     const double match2 = PCORE_PERSIST_MATCH_DIST * PCORE_PERSIST_MATCH_DIST;
     for (int i = 0; i < fresh->point_count; ++i)
     {
@@ -225,7 +227,7 @@ static void manifold_merge(PCoreWorld *w, const PCoreManifold *fresh)
         }
     }
 
-    /* 剪枝：只算一次下标，热/冷两份按同一下标压缩，锚点不会错位 */
+    /* prune: compute the index list once, compact hot/cold pairs by the same indices, anchors cannot desync */
     {
         int keep[PCORE_MAX_MANIFOLD_POINTS * 2];
         int keep_n = pcore_pair_select_points(cand, cand_n, keep);
@@ -238,7 +240,7 @@ static void manifold_merge(PCoreWorld *w, const PCoreManifold *fresh)
     }
 }
 
-/* 帧末压实：只留下这一帧被命中的流形，重建哈希，清 seen */
+/* End-of-frame compaction: keep only manifolds hit this frame, rebuild the hash, clear seen */
 static void manifold_compact(PCoreWorld *w)
 {
     const int before = w->contacts.count;
@@ -248,21 +250,21 @@ static void manifold_compact(PCoreWorld *w)
         if (w->contacts.seen[i] && w->contacts.pool[i].point_count > 0)
         {
             w->contacts.pool[n] = w->contacts.pool[i];
-            w->contacts.meta[n] = w->contacts.meta[i]; /* 锚点必须跟着槽位一起走 */
+            w->contacts.meta[n] = w->contacts.meta[i]; /* anchors must travel with the slot */
             n++;
         }
     }
     w->contacts.count = n;
     memset(w->contacts.seen, 0, sizeof(w->contacts.seen));
-    /* 没有流形被丢弃 => 没有任何槽位前移 => manifold_hash 里的下标仍然全部有效，
-       重建纯属白烧（N=4000 时 rebuild_hash 单帧约 12 万 cycles）。
-       只清 seen，逐位一致。 */
+    /* No manifold dropped => no slot moved => every index in manifold_hash is still valid and
+       rebuilding is pure waste (at N=4000 rebuild_hash costs ~120k cycles per frame).
+       Clear seen only, bitwise identical. */
     if (n == before)
         return;
     manifold_rebuild_hash(w);
 }
 
-/* 刚体被移除时把所有涉及它的流形摘掉（否则槽位复用会串号） */
+/* When a body is removed, drop every manifold touching it (otherwise slot reuse mixes identities) */
 static void manifold_remove_body(PCoreWorld *w, int body_idx)
 {
     int n = 0;
@@ -280,8 +282,9 @@ static void manifold_remove_body(PCoreWorld *w, int body_idx)
     manifold_rebuild_hash(w);
 }
 
-/* 把已存在的流形标记为"本帧见过"。整岛休眠时窄相不再重算，
-   但流形必须留在池里（否则醒来时热启动冲量与接触锚点全丢）。 */
+/* Mark an existing manifold as "seen this frame". A sleeping island skips narrowphase recompute,
+   but the manifold must stay in the pool (otherwise the warm-start impulses and contact anchors
+   are all lost on wake). */
 static void manifold_mark_seen(PCoreWorld *w, int body_a, int body_b, int plane)
 {
     int slot = manifold_lookup(w, body_a, body_b, plane);
@@ -289,10 +292,11 @@ static void manifold_mark_seen(PCoreWorld *w, int body_a, int body_b, int plane)
         w->contacts.seen[slot] = 1;
 }
 
-/* ---------- 窄相分离轴缓存（独立开放寻址表） ----------
-   只缓存 BOX/BOX 与含 CONVEX 的刚体对：上一帧算出的最小穿透轴（流形法线，方向 A->B）。
-   本帧先把两个刚体沿这根轴投影一次：区间不相交就直接判"无接触"，
-   跳过完整的 15 轴 SAT 或 GJK/EPA。判定是精确的分离谓词，缓存过期只会多算一次。 */
+/* ---------- Narrowphase separation-axis cache (separate open-addressed table) ----------
+   Caches only BOX/BOX and CONVEX-containing body pairs: the minimum-penetration axis computed
+   last frame (the manifold normal, direction A->B). Each frame both bodies are projected onto
+   that axis once: disjoint intervals mean "no contact" outright, skipping the full 15-axis SAT
+   or GJK/EPA. The test is an exact separation predicate, so a stale entry only costs one more pass. */
 
 static inline unsigned int sep_cache_hash(int a, int b)
 {
@@ -309,9 +313,9 @@ static PCoreSepAxisEntry *sep_cache_lookup(PCoreWorld *w, int a, int b)
     {
         PCoreSepAxisEntry *e = &w->contacts.sep[(h + i) & mask];
         if (e->body_a == -1)
-            return NULL; /* 真空槽：这条探测链后面不可能再有同键 */
+            return NULL; /* truly empty slot: no matching key can exist further along this probe chain */
         if (e->body_a == PCORE_SEP_CACHE_TOMBSTONE)
-            continue; /* 墓碑：继续往后探，不能提前断链 */
+            continue; /* tombstone: keep probing, the chain must not be cut short */
         if (e->body_a == a && e->body_b == b)
             return e;
     }
@@ -333,11 +337,11 @@ static void sep_cache_store(PCoreWorld *w, int a, int b, Vec3 axis)
         }
         if (e->body_a == -1 || e->body_a == PCORE_SEP_CACHE_TOMBSTONE)
         {
-            victim = e; /* 空槽或墓碑都优先复用 */
+            victim = e; /* reuse an empty slot or a tombstone first */
             break;
         }
         if (e->stamp < victim->stamp)
-            victim = e; /* 探测窗口满了就抢最老的那一个 */
+            victim = e; /* probe window full: steal the oldest entry */
     }
     victim->body_a = a;
     victim->body_b = b;
@@ -347,7 +351,7 @@ static void sep_cache_store(PCoreWorld *w, int a, int b, Vec3 axis)
 
 static void sep_cache_clear_all(PCoreWorld *w)
 {
-    /* 全 0xFF：body_a 变成 -1 就是空槽，axis 的位模式不会被读到 */
+    /* all 0xFF: body_a turning into -1 means an empty slot, the axis bit pattern is never read */
     memset(w->contacts.sep, 0xFF, sizeof(w->contacts.sep));
     w->contacts.sep_stamp = 0;
 }
@@ -356,8 +360,9 @@ static void sep_cache_clear_body(PCoreWorld *w, int body_idx)
 {
     for (unsigned int i = 0; i < (unsigned int)PCORE_SEP_CACHE_BUCKETS; ++i)
     {
-        /* 写墓碑而不是 -1：直接置空会把这之后的所有探测链截断。
-           注意 body_b 也要清掉，避免墓碑槽的残留键被误判成"同类键"。 */
+        /* Write a tombstone instead of -1: clearing outright would truncate every probe chain
+           past this slot. Note body_b must be cleared as well, so a stale key left in a
+           tombstone slot cannot be mistaken for a "same-class key". */
         if (w->contacts.sep[i].body_a == body_idx || w->contacts.sep[i].body_b == body_idx)
         {
             w->contacts.sep[i].body_a = PCORE_SEP_CACHE_TOMBSTONE;
@@ -366,7 +371,7 @@ static void sep_cache_clear_body(PCoreWorld *w, int body_idx)
     }
 }
 
-/* 只有这两种形状参与分离轴缓存（盒用解析投影，凸包扫顶点） */
+/* Only these two shapes join the separation-axis cache (box uses analytic projection, convex hull scans vertices) */
 static inline bool sep_cache_eligible(const PCoreBody *b)
 {
     if (b->shape == PCORE_SHAPE_BOX)
@@ -376,7 +381,7 @@ static inline bool sep_cache_eligible(const PCoreBody *b)
     return false;
 }
 
-/* 沿 axis 的半宽（相对刚体质心）。不支持的形状返回 -1 表示放弃本次测试。 */
+/* Half-width along axis (relative to the body centre of mass). Unsupported shapes return -1 = abandon this test. */
 static double sep_body_half_extent(const PCoreBody *b, Vec3 axis)
 {
     Vec3 ax[AX_DIM];
@@ -400,7 +405,7 @@ static double sep_body_half_extent(const PCoreBody *b, Vec3 axis)
     return best;
 }
 
-/* 沿 axis 投影后两段区间是否已经分离（精确谓词，不会误杀） */
+/* Are the two projected intervals already separated after projecting onto axis (exact predicate, never kills a real hit) */
 static bool sep_axis_proves_separated(const PCoreBody *a, const PCoreBody *b, Vec3 axis)
 {
     double ra = sep_body_half_extent(a, axis);
@@ -412,9 +417,10 @@ static bool sep_axis_proves_separated(const PCoreBody *a, const PCoreBody *b, Ve
 }
 
 
-/* 凸包棱表生成的上限：超过这个顶点数就只画点不画线（枚举中子集代价 O(n^4)） */
+/* Upper bound for the convex-hull edge-table build: above this vertex count draw points only, no edges
+   (enumerating vertex subsets costs O(n^4)) */
 
-/* 引力源用到的最小向量运算 */
+/* Minimal vector helpers used by the gravity sources */
 static inline int pair_idx(int a, int b)
 {
     if (a < b)
@@ -475,13 +481,15 @@ static PCorePairProp query_pair(const PCoreWorld *w, int id_a, int id_b)
     return res;
 }
 
-/* 用“三点定面 + 全点同侧”暴力枚举凸包面，再去重出棱表。
-   顶点数超过 PCORE_CONVEX_FACET_MAX_VERTS 时直接放弃（碰撞完全不受影响）。 */
-/* 用"三点定面 + 全点同侧"暴力枚举凸包面，一次算出棱表和半空间平面表。
-   顶点数超过 PCORE_CONVEX_FACET_MAX_VERTS 时直接放弃（碰撞不受影响，射线走 GJK 回退）。
-   平面约定：n_local 指向凸包外部，n_local·x_local <= offset。 */
-/* 自底向上分层：静态刚体与无限平面是第 0 层，沿接触做标准队列 BFS，
-   复杂度严格 O(V + E)。悬空（没连到任何静态支撑）的刚体统一记第 1 层。 */
+/* Brute-force enumerate hull faces by "three points define a plane + all points on the same side", then dedupe into an edge table.
+   Above PCORE_CONVEX_FACET_MAX_VERTS vertices give up outright (collision is completely unaffected). */
+/* Brute-force enumerate hull faces by "three points define a plane + all points on the same side"; this
+   yields both the edge table and the half-space plane table in one pass.
+   Above PCORE_CONVEX_FACET_MAX_VERTS vertices give up outright (collision unaffected, raycasts fall back to GJK).
+   Plane convention: n_local points outward from the hull, dot(n_local, x_local) <= offset. */
+/* Bottom-up layering: static bodies and infinite planes are layer 0; then a standard queue BFS
+   along contacts, complexity strictly O(V + E). Bodies with no connection to any static support
+   are all recorded as layer 1. */
 static void build_layers(PCoreWorld *w)
 {
     int head = 0;
@@ -500,22 +508,23 @@ static void build_layers(PCoreWorld *w)
         }
     }
 
-    /* 邻接用"流形两端"的线性扫描太慢，这里改成按体索引桶 + 两遍扫描：
-       先把每个刚体参与的第一个流形建成链表头，再顺着链表扩展。 */
+    /* A linear scan over "both manifold ends" for adjacency is too slow, so switch to buckets
+       keyed by body index + two passes: first link each body's first manifold into a list head,
+       then expand along the lists. */
     for (int i = 0; i <= w->body_count; ++i)
         w->islands.layer_head[i] = PCORE_INVALID_INDEX;
     for (int k = 0; k < w->contacts.count; ++k)
     {
         PCoreManifold *m = &w->contacts.pool[k];
         if (m->body_b < 0)
-            continue; /* 平面在下面单独处理 */
+            continue; /* plane manifolds are handled separately below */
         w->islands.layer_next[k * 2 + 0] = w->islands.layer_head[m->body_a];
         w->islands.layer_head[m->body_a] = k * 2 + 0;
         w->islands.layer_next[k * 2 + 1] = w->islands.layer_head[m->body_b];
         w->islands.layer_head[m->body_b] = k * 2 + 1;
     }
 
-    /* 平面流形：直接给第 1 层 */
+    /* plane manifolds: assign layer 1 directly */
     for (int k = 0; k < w->contacts.count; ++k)
     {
         PCoreManifold *m = &w->contacts.pool[k];
@@ -550,23 +559,27 @@ static void build_layers(PCoreWorld *w)
             w->islands.layer[i] = 1;
 }
 
-/* ---------- 睡眠接地审计：有根支撑可达性 ----------
+/* ---------- Sleep grounding audit: rooted-support reachability ----------
 
-   规则：只有沿当前活跃流形 / 有效关节能连到**接地点**的岛才允许入睡。
-   接地点 = 静态刚体（mass <= 0，含三角网格地形）、无限平面接触（body_b < 0 的流形）、
-   以及关节另一端是静态刚体的那类拓扑。走不到的动态刚体 sleep_rooted = 0。
+   Rule: only islands that can reach a **ground point** along currently active manifolds /
+   valid joints may fall asleep.
+   Ground point = static body (mass <= 0, including triangle-mesh terrain), infinite-plane
+   contact (manifolds with body_b < 0), plus the topology where a joint's other end is a
+   static body. A dynamic body that cannot reach one gets sleep_rooted = 0.
 
-   为什么必须沿关节也走：吊在静态锚点上的链/摆根本没有任何接触流形，
-   只看接触的话它们会被当成"悬空"，从此永远睡不着。
+   Why the walk must follow joints as well: a chain/pendulum hanging off a static anchor has no
+   contact manifold at all; looking at contacts only would classify it as "stranded" and it
+   would never sleep again.
 
-   复用 build_layers 已经建好的接触邻接表（layer_head / layer_next），所以本函数
-   **必须在 build_layers 之后调用**。复杂度 O(V + 流形 + 关节)，预分配队列，零动态分配。 */
+   Reuses the contact adjacency lists already built by build_layers (layer_head / layer_next),
+   so this function **must be called after build_layers**. Complexity O(V + manifolds + joints),
+   preallocated queue, zero dynamic allocation. */
 static void build_sleep_support(PCoreWorld *w)
 {
     unsigned char *rooted = w->islands.sleep_rooted;
     memset(rooted, 0, sizeof(w->islands.sleep_rooted));
 
-    /* 关节邻接（每根关节两端各一个节点，链表头按体索引） */
+    /* joint adjacency (one node per joint end, list head indexed by body) */
     for (int i = 0; i <= w->body_count; ++i)
         w->islands.joint_head[i] = PCORE_INVALID_INDEX;
     int je = 0;
@@ -587,7 +600,7 @@ static void build_sleep_support(PCoreWorld *w)
 
     int head = 0;
     int tail = 0;
-    /* 根 1：静态刚体 */
+    /* root 1: static bodies */
     for (int i = 0; i < w->body_count; ++i)
     {
         if (w->bodies[i].active && w->bodies[i].mass <= 0.0)
@@ -596,7 +609,7 @@ static void build_sleep_support(PCoreWorld *w)
             w->islands.sleep_queue[tail++] = i;
         }
     }
-    /* 根 2：无限平面接触（平面流形的 body_b == -1，不占邻接表槽位） */
+    /* root 2: infinite-plane contacts (plane manifolds have body_b == -1 and take no adjacency slot) */
     for (int k = 0; k < w->contacts.count; ++k)
     {
         const PCoreManifold *m = &w->contacts.pool[k];
@@ -635,8 +648,9 @@ static void build_sleep_support(PCoreWorld *w)
     }
 }
 
-/* 悬空睡眠岛：当帧全岛唤醒 + 清掉悬空期间冻住的热启动冲量。
-   不先清冲量就直接醒，醒来第一帧会吃到悬空时那份假载荷，整串球会向上弹一下。 */
+/* Stranded sleeping island: wake the whole island this frame + clear the warm-start impulses
+   frozen in while it was stranded. Waking without clearing them first makes the first awake
+   frame eat that fake load from the stranded period, and the whole ball chain pops upward. */
 static void sleep_support_wake(PCoreWorld *w)
 {
     bool any_stranded = false;
@@ -652,7 +666,8 @@ static void sleep_support_wake(PCoreWorld *w)
     if (!any_stranded)
         return;
 
-    /* 先清冲量：命中的是"两侧都在悬空分量里"的流形（含刚被摘掉支撑的接触） */
+    /* clear impulses first: this hits manifolds whose BOTH sides are in the stranded component
+       (including contacts that just lost their support) */
     for (int k = 0; k < w->contacts.count; ++k)
     {
         PCoreManifold *m = &w->contacts.pool[k];
@@ -677,15 +692,17 @@ static void sleep_support_wake(PCoreWorld *w)
     }
 }
 
-/* 按"接触双方的较低层级"给流形排序（低层先解，支撑才能自下而上传递）。
-   同时只保留"至少一侧清醒"的流形，并按所属岛填好迭代上限与冲击遍数。 */
+/* Sort manifolds by "the lower layer of the two contact sides" (lower layers solve first, so
+   support can propagate bottom-up). At the same time keep only manifolds with "at least one
+   awake side" and fill in the iteration limit and shock passes from the owning island. */
 static void sort_manifolds_by_layer(PCoreWorld *w)
 {
     int n = 0;
     for (int k = 0; k < w->contacts.count; ++k)
     {
         const PCoreManifold *m = &w->contacts.pool[k];
-        /* 整岛同睡：一对流形要么两侧都醒、要么两侧都睡（唤醒在求解器前做过了） */
+        /* whole island sleeps together: a manifold pair is either awake on both sides or asleep
+           on both (waking already ran before the solver) */
         if (w->bodies[m->body_a].sleeping)
             continue;
         w->islands.solve_order[n++] = k;
@@ -711,7 +728,8 @@ static void sort_manifolds_by_layer(PCoreWorld *w)
         }
         w->islands.solve_order[j + 1] = k;
     }
-    /* 迭代轮数、冲击遍数与所属岛根按"该流形所属动态刚体的岛"取，静态一侧不参与决定 */
+    /* iteration rounds, shock passes and island root come from "the island of this manifold's
+       dynamic body"; the static side has no say */
     for (int i = 0; i < n; ++i)
     {
         const PCoreManifold *m = &w->contacts.pool[w->islands.solve_order[i]];
@@ -723,13 +741,13 @@ static void sort_manifolds_by_layer(PCoreWorld *w)
     }
 }
 
-/* ---------- 并查集模拟岛 ---------- */
+/* ---------- Union-find simulation islands ---------- */
 
 static int uf_find(int *parent, int x)
 {
     while (parent[x] != x)
     {
-        parent[x] = parent[parent[x]]; /* 路径减半，树高对数级 */
+        parent[x] = parent[parent[x]]; /* path halving keeps tree height logarithmic */
         x = parent[x];
     }
     return x;
@@ -752,10 +770,12 @@ static void uf_union(int *parent, int *rank, int a, int b)
         rank[ra]++;
 }
 
-/* 建岛：接触流形与关节都算连接。静态刚体不当桥——
-   两个各自压在同一块地面上的动态刚体属于不同的岛，否则整个世界会并成一个岛。
-   全预分配数组，热路径零 malloc。
-   优先级：1~3 刚体的小岛降迭代省算力；高层堆叠岛提升冲击传播遍数。 */
+/* Build islands: contact manifolds and joints both count as connections. Static bodies are not
+   bridges: two dynamic bodies each resting on the same ground belong to different islands,
+   otherwise the whole world merges into one island.
+   All arrays preallocated, zero malloc on the hot path.
+   Policy: 1~3 body islands get fewer iterations to save work; deep stack islands get more shock
+   propagation passes. */
 static void build_islands(PCoreWorld *w, int solver_iterations)
 {
     for (int i = 0; i < w->body_count; ++i)
@@ -806,7 +826,7 @@ static void build_islands(PCoreWorld *w, int solver_iterations)
         if (w->islands.size[r] == 0)
         {
             w->islands.island_count++;
-            /* 紧凑根列表：清残差 / 判收敛只遍历这些根 */
+            /* compact root list: clearing residuals / testing convergence walks only these roots */
             if (w->islands.root_count < PCORE_MAX_BODIES)
                 w->islands.roots[w->islands.root_count++] = r;
         }
@@ -814,11 +834,11 @@ static void build_islands(PCoreWorld *w, int solver_iterations)
         if (w->islands.layer[i] > w->islands.max_layer[r])
             w->islands.max_layer[r] = w->islands.layer[i];
     }
-    /* ---- 关节 -> 岛归属 ----
-       动态↔动态：已在上面 union 过，归属就是 isl_root[body_a]。
-       动态↔静态锚点（单端）：**绝不 union 静态体**（一块共享地面会把整世界粘成一个岛），
-       只把归属记到动态那一端。
-       双静态：PCORE_INVALID_INDEX，求解时直接跳过。 */
+    /* ---- joint -> island ownership ----
+       dynamic<->dynamic: already unioned above, ownership is isl_root[body_a].
+       dynamic<->static anchor (single-ended): **never union the static body** (one shared ground
+       would glue the whole world into a single island); record ownership on the dynamic end only.
+       static<->static: PCORE_INVALID_INDEX, the solver skips it outright. */
     for (int j = 0; j < w->joint_count; ++j)
     {
         const PCoreJoint *jt = &w->joints[j];
@@ -830,11 +850,11 @@ static void build_islands(PCoreWorld *w, int solver_iterations)
                       w->bodies[jt->body_b].mass > 0.0);
         int owner = a_dyn ? jt->body_a : (b_dyn ? jt->body_b : PCORE_INVALID_INDEX);
         if (owner < 0)
-            continue; /* 双静态：不归属任何岛 */
+            continue; /* static<->static: belongs to no island */
         int root = w->islands.root[owner];
         w->islands.joint_root[j] = root;
         w->islands.has_joint[root] = 1;
-        /* 软弹簧或活跃电机：残差衰减更慢，早退要用更严的阈值 */
+        /* soft spring or active motor: the residual decays more slowly, early exit needs a stricter threshold */
         if (jt->frequency_hz > 0.0 || (jt->enable_motor && jt->max_motor_force > 0.0))
             w->islands.has_drive[root] = 1;
     }
@@ -844,7 +864,7 @@ static void build_islands(PCoreWorld *w, int solver_iterations)
         if (!w->bodies[i].active || w->bodies[i].mass <= 0.0)
             continue;
         if (w->islands.root[i] != i)
-            continue; /* 只处理岛的根 */
+            continue; /* only handle island roots */
         if (w->islands.size[i] <= 0)
             continue;
         int iters = (w->islands.size[i] <= PCORE_ISLAND_SMALL_BODIES) ? PCORE_ISLAND_SMALL_ITERS : solver_iterations;
@@ -864,9 +884,10 @@ static void build_islands(PCoreWorld *w, int solver_iterations)
     }
 }
 
-/* 构建 vel_solver 用的世界逆惯量缓存（1:1 对应 PCoreBody 下标）。
-   I_world^-1 = Σ_k ax_k ax_kᵀ * inv_I_k，只需要 6 个独立分量。
-   静态刚体与休眠刚体整格清零（inv_mass = 0），求解器据此天然当成静态支撑。 */
+/* Build the world inverse-inertia cache used by vel_solver (1:1 with PCoreBody indices).
+   I_world^-1 = sum_k ax_k ax_k^T * inv_I_k; only 6 independent components are needed.
+   Static bodies and sleeping bodies are zeroed entirely (inv_mass = 0), so the solver naturally
+   treats them as static support. */
 static void build_solver_inertia(PCoreWorld *w)
 {
     for (int i = 0; i < w->body_count; ++i)
@@ -892,14 +913,17 @@ static void build_solver_inertia(PCoreWorld *w)
     }
 }
 
-/* 预计算每个活跃接触点的力臂与动量空间有效质量分母。
-   速度迭代期间刚体位置不变（位置更新发生在 pos_solver），所以这两个量整帧有效。
+/* Precompute the lever arm and the momentum-space effective-mass denominator of every active
+   contact point. Body positions do not change during the velocity iterations (position updates
+   happen in pos_solver), so both quantities stay valid for the whole frame.
 
-   分母口径严格照抄 4d1a1d6 的 eval_dir_terms：
-     双体：(ma + mb) + ma*mb*(rot_a + rot_b)
-     单体：1 + m*rot
-   rot = (r×dir)·I_world^-1·(r×dir)，锁定侧力臂为 0 → rot 项整个消失。
-   锁定方向按拓扑层固定：la < lb 锁 A、lb < la 锁 B（与主循环分派一致）。 */
+   Denominator formula copied verbatim from eval_dir_terms in 4d1a1d6:
+     two bodies: (ma + mb) + ma*mb*(rot_a + rot_b)
+     one body:   1 + m*rot
+   rot = dot(cross(r, dir), I_world^-1 * cross(r, dir)); the locked side has lever arm 0, so its
+   rot term disappears entirely.
+   The locked direction is fixed by topological layer: la < lb locks A, lb < la locks B (same
+   dispatch as the main loop). */
 static void build_contact_cache(PCoreWorld *w)
 {
     for (int si = 0; si < w->islands.solve_count; ++si)
@@ -931,7 +955,7 @@ static void build_contact_cache(PCoreWorld *w)
                 if (a_dyn && b_dyn)
                 {
                     *free_out[d] = (a->mass + b->mass) + (a->mass * b->mass) * (ra + rb);
-                    /* 锁定侧力臂为 0 → 它的 rot 项消失 */
+                    /* the locked side has lever arm 0 -> its rot term disappears */
                     *lock_out[d] = (a->mass + b->mass) + (a->mass * b->mass) * ((lock_a ? 0.0 : ra) + (lock_b ? 0.0 : rb));
                 }
                 else if (a_dyn)
@@ -949,9 +973,10 @@ static void build_contact_cache(PCoreWorld *w)
     }
 }
 
-/* 整岛同步唤醒（必须在求解器之前跑）：
-   岛内只要有一个清醒成员，睡着的成员全部叫醒并把计时器清零。
-   只在"一个醒着的刚体刚碰到休眠岛"的帧上生效，不会每帧清计时器。 */
+/* Whole-island synchronised wake (must run before the solver):
+   as soon as one member of the island is awake, every sleeping member is woken and its timer
+   cleared. Only fires on the frame where "an awake body just touched a sleeping island", so the
+   timers are not cleared every frame. */
 static void island_wake_pass(PCoreWorld *w)
 {
     bool any_sleeping = false;
@@ -979,17 +1004,17 @@ static void island_wake_pass(PCoreWorld *w)
         if (!b->active || b->mass <= 0.0 || !b->sleeping)
             continue;
         if ((state[w->islands.root[i]] & 1u) == 0)
-            continue; /* 整岛都睡着，继续保持 */
+            continue; /* the whole island is asleep, keep it that way */
         b->sleeping = false;
         b->sleep_timer = 0.0;
     }
 }
 
-/* ---------- 积分器策略表 ---------- */
+/* ---------- Integrator policy table ---------- */
 
 static void integrator_uniform_field_step(PCoreWorld *w, double dt)
 {
-    /* 匀强重力在单刚体闭式解里处理，阶段 A 什么都不做 */
+    /* uniform gravity is handled inside the single-body closed-form solve, stage A does nothing */
     (void)w;
     (void)dt;
 }
@@ -1007,14 +1032,15 @@ static bool integrator_uniform_advance(const PCoreWorld *w)
 
 static double integrator_smooth_g(const PCoreWorld *w)
 {
-    /* 匀强重力已经被阶段 A 的四阶辛格式算进去了，这里必须归零，否则算两遍 */
+    /* uniform gravity is already accounted for by stage A's 4th-order symplectic scheme; returning 0
+       here is mandatory or it gets applied twice */
     (void)w;
     return 0.0;
 }
 
 static bool integrator_smooth_advance(const PCoreWorld *w)
 {
-    /* 位置由辛格式的 drift 负责，闭式解只更新动量 */
+    /* position is handled by the symplectic drift, the closed-form solve updates momentum only */
     (void)w;
     return false;
 }
@@ -1032,15 +1058,16 @@ const PCoreIntegratorOps pcore_integrator_smooth_ops = {
     pcore_gravity_yoshida_step,
     integrator_smooth_g,
     integrator_smooth_advance,
-    false, /* 轨道运动禁止睡眠 */
+    false, /* orbital motion must not sleep */
 };
 
 void pcore_integrator_select(PCoreWorld *w)
 {
     if (!w)
         return;
-    /* 只认"活跃且 mu != 0"的源：remove_body 把跟随源停用之后，
-       这里必须切回均匀重力，刚体才能恢复休眠能力（幽灵引力也算这一条）。 */
+    /* Only sources that are "active and mu != 0" count: after remove_body disables a following
+       source this must switch back to uniform gravity so bodies regain their ability to sleep
+       (ghost gravity counts here too). */
     bool any = false;
     for (int s = 0; s < w->gravity_source_count; ++s)
     {
@@ -1084,7 +1111,7 @@ void pcore_world_init(PCoreWorld *w, double gravity, double medium_density)
     w->gravity = gravity;
     w->medium_density = medium_density;
     pcore_gravity_reset(w);
-    /* 持久流形池与持久 SAP 的初始状态 */
+    /* initial state of the persistent manifold pool and the persistent SAP */
     w->contacts.manifolds = w->contacts.pool;
     w->contacts.count = 0;
     memset(w->contacts.seen, 0, sizeof(w->contacts.seen));
@@ -1093,9 +1120,9 @@ void pcore_world_init(PCoreWorld *w, double gravity, double medium_density)
     memset(&w->stats, 0, sizeof(w->stats));
     memset(w->sap.member, 0, sizeof(w->sap.member));
     w->sap.count = 0;
-    /* 分离轴缓存与模拟岛全部失效（槽位会被重新分配） */
+    /* separation-axis cache and simulation islands all invalidated (slots get reallocated) */
     sep_cache_clear_all(w);
-    /* DBVT 整棵树清空（刚体槽位会被重新分配，叶下标全部作废） */
+    /* DBVT emptied entirely (body slots get reallocated, every leaf index is void) */
     pcore_world_dbvt_reset(w);
     memset(w->islands.parent, 0, sizeof(w->islands.parent));
     memset(w->islands.rank, 0, sizeof(w->islands.rank));
@@ -1107,16 +1134,17 @@ void pcore_world_init(PCoreWorld *w, double gravity, double medium_density)
     memset(w->islands.sleep_ok, 0, sizeof(w->islands.sleep_ok));
     w->islands.island_count = 0;
     w->islands.solve_count = 0;
-    /* 睡眠接地审计状态 */
+    /* sleep grounding audit state */
     memset(w->islands.sleep_rooted, 0, sizeof(w->islands.sleep_rooted));
-    w->islands.sleep_audit_dirty = true; /* 首次必然要审一次 */
+    w->islands.sleep_audit_dirty = true; /* the first frame always needs one audit */
     w->islands.step_tick = 0;
     w->islands.sleep_audit_stamp = -1;
-    /* 积分器策略回到默认（匀强重力） */
+    /* integrator policy back to the default (uniform gravity) */
     pcore_integrator_select(w);
-    /* 重置世界时把共享形状与调试棱表也放掉，否则反复切场景会把 128 个形状槽位漏光。
-       注意：allocator / clock_hook / clock_ctx 三个平台字段**不重置**，
-       那是世界创建时配置的，重置内容不该把它们抹掉。 */
+    /* Resetting the world releases shared shapes and debug edge tables too, otherwise switching
+       scenes repeatedly leaks all 128 shape slots.
+       Note: the three platform fields allocator / clock_hook / clock_ctx are **not reset**;
+       they were configured when the world was created and resetting content must not wipe them. */
     pcore_world_clear_shapes(w);
 }
 static int alloc_body_slot(PCoreWorld *w)
@@ -1149,7 +1177,7 @@ int pcore_world_add_body_with_shape(PCoreWorld *w, int shape_id, Vec3 pos, doubl
     b->mask_bits = PCORE_ALL_BITS_MASK;
     b->pos = pos;
     b->rot = (Quat){1.0, 0.0, 0.0, 0.0};
-    // 三角网格强制作为静态不可动表面（mass = 0）
+    // triangle meshes are forced to act as static immovable surfaces (mass = 0)
     b->mass = (s->type == PCORE_SHAPE_MESH) ? 0.0 : mass;
     b->radius = s->radius;
     b->half_extents = s->half_extents;
@@ -1230,7 +1258,7 @@ bool pcore_world_remove_body(PCoreWorld *w, int body_id)
     {
         w->shapes[b->shape_id].ref_count--;
     }
-    // 自动摘除所有连接在此刚体上的关节并回收关节槽位
+    // automatically detach every joint attached to this body and recycle the joint slots
     for (int j = 0; j < w->joint_count; ++j)
     {
         if (w->joints[j].active && (w->joints[j].body_a == body_id || w->joints[j].body_b == body_id))
@@ -1238,17 +1266,19 @@ bool pcore_world_remove_body(PCoreWorld *w, int body_id)
             pcore_world_remove_joint(w, j);
         }
     }
-    /* 从查询树里摘掉（异步到下一步也行，但这里是 O(log N)，不值得延后） */
+    /* detach from the query tree (deferring to the next step would work too, but this is O(log N) and not worth deferring) */
     pcore_world_dbvt_remove_body_hook(w, body_id);
-    /* 摘掉所有涉及该刚体的持久流形：不然槽位被复用时会带着旧冲量串号 */
+    /* remove every persistent manifold touching this body: otherwise slot reuse carries stale impulses across */
     manifold_remove_body(w, body_id);
-    /* 删掉一个刚体可能正好弄断了某个睡眠岛的唯一接地通路（叠罗汉抽底球），
-       置脏让下一帧的接地审计立刻把它唤醒。 */
+    /* Removing a body may be exactly what severs a sleeping island's only path to ground
+       (pulling the bottom ball out of a stack); set dirty so the next frame's grounding audit
+       wakes it immediately. */
     w->islands.sleep_audit_dirty = true;
-    /* 分离轴缓存里涉及该刚体的条目同样必须失效 */
+    /* entries in the separation-axis cache that involve this body must be invalidated too */
     sep_cache_clear_body(w, body_id);
-    /* 跟随这个刚体的引力源必须立刻停用：槽位复用后它会变成"幽灵引力"，
-       把一个完全无关的新刚体吸走。停用后重选积分器策略（可能恢复允许睡眠）。 */
+    /* A gravity source following this body must be disabled immediately: after slot reuse it
+       becomes "ghost gravity" and drags a completely unrelated new body away. Disabling it means
+       re-selecting the integrator policy (which may restore sleep permission). */
     for (int gs = 0; gs < w->gravity_source_count; ++gs)
     {
         if (w->gravity_sources[gs].active && w->gravity_sources[gs].body_id == body_id)
@@ -1283,11 +1313,11 @@ static bool validate_joint_bodies(const PCoreWorld *w, int body_a, int body_b)
         return false;
     if (body_b >= w->body_count || (body_b >= 0 && !w->bodies[body_b].active))
         return false;
-    /* 自己连自己是永远解不出来的约束（零力臂、零有效质量），
-       而且在岛并查集里会造出自环。直接拒绝。 */
+    /* A body joined to itself is a constraint that can never be solved (zero lever arm, zero
+       effective mass), and it creates a self-loop in the island union-find. Reject outright. */
     if (body_a == body_b)
         return false;
-    /* 双静态体之间的关节不会产生任何运动，只会白烧求解时间 */
+    /* A joint between two static bodies produces no motion at all, it only burns solver time */
     bool a_dyn = (w->bodies[body_a].mass > 0.0);
     bool b_dyn = (body_b >= 0 && w->bodies[body_b].mass > 0.0);
     if (!a_dyn && !b_dyn)
@@ -1416,8 +1446,9 @@ int pcore_world_add_slider_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anc
     j->local_anchor_b = anchor_b;
     j->data.slider.local_axis_a = axis_a;
     j->data.slider.local_axis_b = axis_b;
-    /* 参考正交基：用与世界轴 {0,1,0} 不平行的那个方向补齐。
-       单端滑块的 3 自由度旋转锁定全靠这组轴（只锁 rail 一根会留两个自由转动）。 */
+    /* Reference orthonormal basis: fill it in from whichever direction is not parallel to the
+       world axis {0,1,0}. A single-ended slider relies entirely on this axis set for its 3-DOF
+       rotation lock (locking only the rail leaves two free spins). */
     {
         double len = v3_len(axis_b);
         Vec3 n = (len > PCORE_MIN_DIST_EPS) ? v3_scale(axis_b, 1.0 / len) : (Vec3){1.0, 0.0, 0.0};
@@ -1426,7 +1457,7 @@ int pcore_world_add_slider_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anc
         t1 = (v3_len(t1) > PCORE_MIN_DIST_EPS) ? v3_scale(t1, 1.0 / v3_len(t1)) : (Vec3){1.0, 0.0, 0.0};
         Vec3 t2 = v3_cross(n, t1);
         j->data.slider.local_ref_b = t1;
-        /* 父体一侧的同名参考轴：把同一组世界基转向 body_a 的体坐标系 */
+        /* same-named reference axis on the parent side: rotate the same world basis into body_a's body frame */
         Vec3 ax_a[3];
         pcore_single_quat_axes(w->bodies[body_a].rot, ax_a);
         j->data.slider.local_ref_a = (Vec3){v3_dot(t1, ax_a[0]), v3_dot(t1, ax_a[1]), v3_dot(t1, ax_a[2])};
@@ -1442,13 +1473,13 @@ bool pcore_world_remove_joint(PCoreWorld *w, int joint_id)
         return false;
     w->joints[joint_id].active = false;
     w->free_joints[w->free_joint_count++] = joint_id;
-    /* 关节是支撑拓扑的一部分：拆掉吊着某个睡眠岛的关节，它就没有根了 */
+    /* Joints are part of the support topology: remove the joint a sleeping island hangs from and it loses its root */
     w->islands.sleep_audit_dirty = true;
     return true;
 }
-/* 关节属性被人从外面改了：把还醒着的动态侧唤醒并清零计时器。
-   单端关节（另一端是静态或 body_b == -1）没有岛内邻居可以帮忙唤醒，
-   不在这里叫醒它就会一直挂着旧约束继续睡。 */
+/* A joint property was changed from outside: wake the dynamic sides and clear their timers.
+   A single-ended joint (other end static, or body_b == -1) has no in-island neighbour to help
+   wake it, so without this it keeps sleeping while still carrying the old constraint. */
 static void joint_wake_dynamic_sides(PCoreWorld *w, int body_a, int body_b)
 {
     if (body_a >= 0 && body_a < w->body_count && w->bodies[body_a].active && w->bodies[body_a].mass > 0.0)
@@ -1473,8 +1504,9 @@ void pcore_world_set_joint_softness(PCoreWorld *w, int joint_id, double frequenc
     j->tension_only = tension_only;
     joint_wake_dynamic_sides(w, j->body_a, j->body_b);
 }
-/* 关节限位/电机的"启用状态翻转"清零：只有边界动了，旧累计冲量才失效。
-   平时不清零，累计冲量要跨帧带着走（热启动）。 */
+/* Zeroing on an "enable-state flip" of joint limit/motor: the old accumulated impulse only
+   becomes meaningless once the bound moved. It is not zeroed normally; accumulated impulses
+   must persist across frames (warm start). */
 static void joint_zero_limit_acc(PCoreJoint *j)
 {
     if (j->type == PCORE_JOINT_HINGE)
@@ -1497,7 +1529,7 @@ void pcore_world_set_joint_limit(PCoreWorld *w, int joint_id, bool enable, doubl
         return;
     PCoreJoint *j = &w->joints[joint_id];
     if (enable != j->enable_limit)
-        joint_zero_limit_acc(j); /* 启用状态翻转：旧限位冲量对新边界没有意义 */
+        joint_zero_limit_acc(j); /* enable-state flip: the old limit impulse means nothing for the new bound */
     j->enable_limit = enable;
     j->lower_limit = lower_limit;
     j->upper_limit = upper_limit;
@@ -1508,7 +1540,7 @@ void pcore_world_set_joint_collide_connected(PCoreWorld *w, int joint_id, bool e
     if (!w || joint_id < 0 || joint_id >= w->joint_count || !w->joints[joint_id].active)
         return;
     w->joints[joint_id].collide_connected = enable;
-    /* 开关一变，之前被跳过的这对可能立刻需要建流形（或反过来），把两侧叫醒重算 */
+    /* One flip of the switch and the pair skipped so far may immediately need a manifold (or the reverse), so wake both sides and recompute */
     joint_wake_dynamic_sides(w, w->joints[joint_id].body_a, w->joints[joint_id].body_b);
 }
 void pcore_world_set_joint_motor(PCoreWorld *w, int joint_id, bool enable, double motor_speed, double max_motor_force)
@@ -1528,19 +1560,20 @@ void pcore_world_set_mass(PCoreWorld *w, int body_id, double mass)
     if (!w || body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
         return;
     PCoreBody *b = &w->bodies[body_id];
-    /* 策略：三角网格永远是静态表面，拒绝改质量（不是形状分派，是语义约束） */
+    /* Policy: triangle meshes are always static surfaces, mass changes are refused (a semantic constraint, not shape dispatch) */
     if (b->shape == PCORE_SHAPE_MESH)
         return;
     if (mass != b->mass)
     {
-        /* 质量突变会改惯量与重力响应，必须唤醒；0 -> 正 的转变尤其致命
-           （静态变动态，支撑它的上层还在睡就会悬空）。 */
+        /* A mass jump changes inertia and gravity response, so it must wake; the 0 -> positive
+           transition is especially deadly (static becomes dynamic, and whatever rests on top of
+           it is still asleep and therefore left stranded). */
         b->sleeping = false;
         b->sleep_timer = 0.0;
     }
     b->mass = mass;
     pcore_shape_update_inertia(b);
-    /* 静态/动态状态切换会改"谁是根"，整张支撑图都要重审 */
+    /* A static/dynamic flip changes "who is the root", so the whole support graph must be re-audited */
     w->islands.sleep_audit_dirty = true;
 }
 void pcore_world_set_rotation(PCoreWorld *w, int body_id, Quat rot)
@@ -1552,15 +1585,16 @@ void pcore_world_set_rotation(PCoreWorld *w, int body_id, Quat rot)
         return;
     PCoreBody *b = &w->bodies[body_id];
     b->rot = (Quat){rot.w / n, rot.x / n, rot.y / n, rot.z / n};
-    /* 惯量是在体坐标里算的，不随朝向变；只需要重算 AABB */
+    /* inertia is computed in body coordinates and does not change with orientation; only the AABB needs recomputing */
     pcore_shape_update_aabb(b);
-    /* 外部突变必须唤醒：睡着的身子被摆到新朝向上，旧接触锚点是按旧朝向记的，
-       下一帧 point_refresh 会解出虚假穿透并灌进热启动冲量。
-       直接把涉及它的流形摘掉（下一帧窄相自然会重建干净的一份）。 */
+    /* An external jump must wake the body: a sleeping body has been placed at a new orientation
+       while the old contact anchors were recorded for the old one, so next frame point_refresh
+       would solve a bogus penetration and feed it into the warm-start impulses.
+       Drop the manifolds involving it outright (next frame's narrowphase rebuilds a clean set). */
     b->sleeping = false;
     b->sleep_timer = 0.0;
     manifold_remove_body(w, body_id);
-    /* 把一块支撑面转走，上面的睡眠岛就失去接地通路了 */
+    /* rotating a support surface away leaves the sleeping islands on top of it with no path to ground */
     w->islands.sleep_audit_dirty = true;
 }
 void pcore_world_set_collision_filter(PCoreWorld *w, int body_id, uint32_t category_bits, uint32_t mask_bits)
@@ -1623,9 +1657,10 @@ void pcore_world_clear_forces(PCoreWorld *w)
         w->bodies[i].torque = (Vec3){0.0, 0.0, 0.0};
     }
 }
-/* 关节连接的两颗刚体之间要不要**跳过碰撞**：
-   只有明确把 collide_connected 关掉（默认）的关节才跳过。
-   以前这里是硬编码"只要有活跃关节就跳过"，想给链条/布娃娃开口子只能改源码。 */
+/* Should collision be **skipped** between the two bodies a joint connects:
+   only joints that explicitly turned collide_connected off (the default) skip.
+   This used to be hard-coded as "any active joint skips", so opening a hole for chains/ragdolls
+   meant editing the source. */
 static bool are_bodies_collision_disabled(const PCoreWorld *w, int idx_a, int idx_b)
 {
     for (int j = 0; j < w->joint_count; ++j)
@@ -1648,8 +1683,8 @@ static void apply_swept_ccd_clamp(PCoreWorld *w, int body_idx, Vec3 start_pos)
     if (dist <= b->ccd_motion_threshold || dist <= PCORE_MIN_DIST_EPS)
         return;
     Vec3 dir = {delta.x / dist, delta.y / dist, delta.z / dist};
-    /* CCD 的等效核心半径：盒没有 radius，用最短半轴；其余形状用 radius。
-       这是一个派生量的取法，不属于形状行为分派。 */
+    /* Equivalent core radius for CCD: a box has no radius, so use its shortest half-axis; other
+       shapes use radius. This is a choice of derived quantity, not shape-behaviour dispatch. */
     double core_r = (b->shape == PCORE_SHAPE_BOX)
                         ? fmin(b->half_extents.x, fmin(b->half_extents.y, b->half_extents.z))
                         : b->radius;
@@ -1675,11 +1710,11 @@ static void apply_swept_ccd_clamp(PCoreWorld *w, int body_idx, Vec3 start_pos)
     }
     b->category_bits = saved_cat;
 }
-/* 平方反比引力：把每个源对刚体的吸引力累加到 force 上（每步清空）。
-   质量为零的刚体不参与（静态体当锚点用）。 */
+/* Inverse-square gravity: accumulate every source's pull on a body into force (cleared each step).
+   Zero-mass bodies do not take part (static bodies are used as anchors). */
 
-/* 七阶段剖析上下文：拆分后每个阶段函数各自给自己那段打标记。
-   关闭时只多一次结构体传参，开销可以忽略。 */
+/* Seven-stage profiling context: after the split each stage function marks its own segment.
+   When disabled the only extra cost is passing the struct, which is negligible. */
 typedef struct
 {
     int enabled;
@@ -1699,17 +1734,19 @@ static void prof_mark(PCoreWorld *w, PCoreProfCtx *pc, double *field)
 static void step_integrate(PCoreWorld *w, double dt, PCoreProfCtx *pc)
 {
 
-    /* 当前积分器策略：匀强重力（默认）或平滑保守力场。
-       引力子系统增删源时会切换策略表，主循环不再特判 gravity_source_count。 */
+    /* Current integrator policy: uniform gravity (default) or smooth conservative field.
+       The gravity-source system swaps the policy table on add/remove, so the main loop no longer
+       special-cases gravity_source_count. */
     const PCoreIntegratorOps *ops = w->integration ? w->integration : &pcore_integrator_uniform_ops;
 
-    /* 阶段 A：光滑保守力场单独用四阶辛格式推进（算子分裂）；匀强重力策略是空实现 */
+    /* Stage A: the smooth conservative field advances on its own 4th-order symplectic scheme
+       (operator splitting); the uniform-gravity policy is a no-op */
     ops->field_step(w, dt);
     prof_mark(w, pc, &w->stats.t_gravity);
-    /* 策略查询是循环不变量，提到循环外（每帧只算一次，不在每体上做间接调用） */
+    /* Policy queries are loop invariants, hoisted out of the loop (once per frame, no indirect call per body) */
     const double uniform_g = ops->uniform_g(w);
     const bool advance_pos = ops->advance_position(w);
-    /* 阶段 B：匀强重力 / 外力 / 阻尼 / 旋转 / CCD / 碰撞与约束 */
+    /* Stage B: uniform gravity / external forces / damping / rotation / CCD / collisions and constraints */
 
     for (int i = 0; i < w->body_count; ++i)
     {
@@ -1719,9 +1756,10 @@ static void step_integrate(PCoreWorld *w, double dt, PCoreProfCtx *pc)
         if (!b->sleeping && b->mass > 0.0)
         {
             Vec3 old_pos = b->pos;
-            /* 有引力源时：自由飞行与匀强重力都已经由阶段 A 的四阶辛格式处理过，
-               这里的 g 必须传 0，否则匀强重力会被算两遍 */
-            /* 迎风面积按形状策略在这里算（积分器只吃一个标量，不再反向依赖 pcore_shape） */
+            /* With gravity sources present: free flight and uniform gravity were both already handled
+               by stage A's 4th-order symplectic scheme, so g must be passed as 0 here or uniform
+               gravity is applied twice */
+            /* Frontal area is computed here by shape policy (the integrator takes one scalar, it no longer depends back on pcore_shape) */
             Vec3 step_axes[AX_DIM];
             pcore_single_quat_axes(b->rot, step_axes);
             double s_proj = pcore_shape_projected_area(b, step_axes);
@@ -1741,8 +1779,8 @@ static void step_integrate(PCoreWorld *w, double dt, PCoreProfCtx *pc)
 static void step_broadphase(PCoreWorld *w, PCoreProfCtx *pc)
 {
 
-    /* 持久化 SAP 集合：先剔除失效项，再把新激活的追加到尾部。
-       上一帧的数组基本有序，所以接下来的插入排序接近 O(N)。 */
+    /* Persistent SAP set: drop dead entries first, then append the newly activated ones at the
+       tail. Last frame's array is nearly sorted, so the insertion sort that follows is close to O(N). */
     {
         int n = 0;
         for (int k = 0; k < w->sap.count; ++k)
@@ -1784,11 +1822,11 @@ static void step_broadphase(PCoreWorld *w, PCoreProfCtx *pc)
 /* ---------- step_narrowphase ---------- */
 static void step_narrowphase(PCoreWorld *w, PCoreProfCtx *pc)
 {
-    /* SAP 数组在上一个阶段已经排好序（插入排序吃帧间连贯性），这里只读 */
+    /* The SAP array was already sorted in the previous stage (insertion sort cashes in frame coherence), read-only here */
     const int *sap_indices = w->sap.indices;
     const int sap_count = w->sap.count;
 
-    /* 窄相不再是"清空重建"：检测结果先进 scratch，再由 manifold_merge 并进持久池 */
+    /* Narrowphase is no longer "clear and rebuild": results land in scratch first, then manifold_merge folds them into the persistent pool */
     PCoreManifold scratch;
     for (int i = 0; i < w->body_count; ++i)
     {
@@ -1797,7 +1835,7 @@ static void step_narrowphase(PCoreWorld *w, PCoreProfCtx *pc)
             continue;
         if (b->sleeping)
         {
-            /* 整岛睡着：不重算，但必须把上帧的流形标记为"见过"，否则会被压实掉 */
+            /* whole island asleep: do not recompute, but last frame's manifolds must still be marked "seen" or compaction drops them */
             for (int p = 0; p < w->plane_count; ++p)
                 manifold_mark_seen(w, i, -1, p);
             continue;
@@ -1810,7 +1848,7 @@ static void step_narrowphase(PCoreWorld *w, PCoreProfCtx *pc)
         }
     }
     w->contacts.sep_stamp++;
-    const PCoreBody *bodies = w->bodies; /* 循环不变量：别在双层循环里反复算 w->bodies */
+    const PCoreBody *bodies = w->bodies; /* loop invariant: do not recompute w->bodies inside the double loop */
     for (int si = 0; si < sap_count; ++si)
     {
         int idx_a = sap_indices[si];
@@ -1833,8 +1871,9 @@ static void step_narrowphase(PCoreWorld *w, PCoreProfCtx *pc)
             int hi = (idx_a < idx_b) ? idx_b : idx_a;
             const PCoreBody *b1 = &bodies[lo];
             const PCoreBody *b2 = &bodies[hi];
-            /* 红线：休眠对必须先 mark_seen 再跳过，否则休眠高塔的流形会被
-               frame-end 的 manifold_compact 当成"本帧没命中"直接删掉。 */
+            /* red line: a sleeping pair must be mark_seen'd before skipping, otherwise a sleeping
+               tower's manifolds are treated as "not hit this frame" and deleted by frame-end
+               manifold_compact. */
             if (b1->sleeping && b2->sleeping)
             {
                 manifold_mark_seen(w, lo, hi, -1);
@@ -1844,8 +1883,8 @@ static void step_narrowphase(PCoreWorld *w, PCoreProfCtx *pc)
                 continue;
             if (are_bodies_collision_disabled(w, lo, hi))
                 continue;
-            /* 分离轴缓存早退：上一帧的最小穿透轴如果本帧已经分开，
-               就不必再跑完整 15 轴 SAT / GJK+EPA */
+            /* separation-axis cache early out: if last frame's minimum-penetration axis already
+               separates them this frame, skip the full 15-axis SAT / GJK+EPA */
             bool cacheable = a_eligible && sep_cache_eligible(b2);
             if (cacheable)
             {
@@ -1862,7 +1901,7 @@ static void step_narrowphase(PCoreWorld *w, PCoreProfCtx *pc)
             }
         }
     }
-    /* 只保留这一帧被命中的流形；没命中的直接回收，哈希重建 */
+    /* Keep only manifolds hit this frame; unhit ones are recycled, hash rebuilt */
     manifold_compact(w);
     prof_mark(w, pc, &w->stats.t_narrowphase);
 }
@@ -1870,14 +1909,16 @@ static void step_narrowphase(PCoreWorld *w, PCoreProfCtx *pc)
 /* ---------- step_build_islands ---------- */
 static void step_build_islands(PCoreWorld *w, int solver_iterations)
 {
-    /* 关节累计器**不再**每帧清零：累计冲量要跨帧带着走，靠 pcore_joint_warm_start
-       衰减后重新施加。限位/电机的边界变化由 set_joint_limit / set_joint_motor 负责清零。 */
+    /* Joint accumulators are **no longer** zeroed every frame: accumulated impulses must persist
+       across frames, re-applied after decaying inside pcore_joint_warm_start. Bound changes for
+       limits/motors are zeroed by set_joint_limit / set_joint_motor instead. */
 
-    /* 建层 -> 建岛 -> 整岛唤醒 -> 求解顺序（低层优先，只含清醒流形） */
+    /* build layers -> build islands -> whole-island wake -> solve order (low layers first, awake manifolds only) */
     build_layers(w);
 
-    /* ---- 睡眠接地审计的门禁 ----
-       常态（没有睡眠体、没有临近入睡的岛、外部无变更）整趟 O(V+E) BFS 直接跳过。 */
+    /* ---- gate for the sleep grounding audit ----
+       The normal case (no sleeping bodies, no island near sleep, no external change) skips the
+       whole O(V+E) BFS pass. */
     w->islands.step_tick++;
     {
         bool any_sleeping = false;
@@ -1898,8 +1939,8 @@ static void step_build_islands(PCoreWorld *w, int solver_iterations)
                           (any_sleeping && (w->islands.step_tick % PCORE_SLEEP_AUDIT_INTERVAL) == 0);
         if (need_audit)
         {
-            build_sleep_support(w); /* 填 sleep_rooted */
-            sleep_support_wake(w);  /* 悬空睡眠岛当帧唤醒 + 清掉冻结冲量 */
+            build_sleep_support(w); /* fill sleep_rooted */
+            sleep_support_wake(w);  /* wake stranded sleeping islands this frame + clear frozen impulses */
             w->islands.sleep_audit_stamp = w->islands.step_tick;
             w->islands.sleep_audit_dirty = false;
         }
@@ -1915,10 +1956,12 @@ static void step_build_islands(PCoreWorld *w, int solver_iterations)
 static void step_solve_velocity(PCoreWorld *w, double dt, int solver_iterations,
                                        PCoreProfCtx *pc)
 {
-    /* 世界逆惯量缓存 + 接触点预计算：速度迭代与冲击传播共用，位置迭代不需要 */
+    /* World inverse-inertia cache + contact precompute: shared by the velocity iterations and shock
+       propagation; the position iterations do not need them */
     build_solver_inertia(w);
     build_contact_cache(w);
-    /* 步首最大有效穿透：有深穿透的岛不许早退（位置求解还没机会动手） */
+    /* Max effective penetration at step start: an island with deep penetration may not early-exit
+       (the position solve has not had a chance to act yet) */
     for (int ri = 0; ri < w->islands.root_count; ++ri)
         w->islands.max_pen[w->islands.roots[ri]] = 0.0;
     for (int si = 0; si < w->islands.solve_count; ++si)
@@ -1936,7 +1979,7 @@ static void step_solve_velocity(PCoreWorld *w, double dt, int solver_iterations,
             w->islands.max_pen[root] = deep;
     }
     w->islands.skip_manifold_solves = 0;
-    /* 热启动：接触与关节都在速度迭代之前把上帧冲量衰减后施加回去 */
+    /* Warm start: contacts and joints both re-apply last frame's impulse (decayed) before the velocity iterations */
     for (int si = 0; si < w->islands.solve_count; ++si)
     {
         pcore_pair_warm_start(w->bodies, &w->contacts.manifolds[w->islands.solve_order[si]]);
@@ -1946,23 +1989,24 @@ static void step_solve_velocity(PCoreWorld *w, double dt, int solver_iterations,
         if (w->joints[j].active)
             pcore_joint_warm_start(w->bodies, &w->joints[j], dt);
     }
-    /* 弹性阈值要有下限：gravity == 0（太空 / 纯中心引力场）时下面那项会归零，
-       微小的接触接近速度会一直触发恢复系数，物体在接触面上无限微弹。 */
+    /* The restitution threshold needs a lower bound: with gravity == 0 (space / pure central field)
+       the term below collapses to zero, and tiny approach speeds keep tripping the restitution
+       coefficient, so objects micro-bounce on the contact surface forever. */
     double restitution_slop = fmax(PCORE_RESTITUTION_SLOP_MIN,
                                    PCORE_RESTITUTION_SLOP_G_MULT * fabs(w->gravity) * dt);
 
     for (int iter = 0; iter < solver_iterations; ++iter)
     {
-        /* 每轮清零各岛残差，然后接触 + 关节统一归集 */
+        /* Clear each island's residual every round, then gather contacts + joints uniformly */
         for (int ri = 0; ri < w->islands.root_count; ++ri)
             w->islands.max_delta[w->islands.roots[ri]] = 0.0;
         for (int si = 0; si < w->islands.solve_count; ++si)
         {
             if (iter >= (int)w->islands.solve_iter[si])
-                continue; /* 小岛降低迭代轮数 */
+                continue; /* small island: fewer iteration rounds */
             if (w->islands.converged[w->islands.solve_root[si]])
             {
-                w->islands.skip_manifold_solves++; /* 该岛已收敛：本步后续轮次全部跳过 */
+                w->islands.skip_manifold_solves++; /* island already converged: skip all remaining rounds this step */
                 continue;
             }
             double d = pcore_pair_solve_velocity(w->bodies, w->islands.inertia,
@@ -1976,19 +2020,19 @@ static void step_solve_velocity(PCoreWorld *w, double dt, int solver_iterations,
         {
             int root = w->islands.joint_root[j];
             if (root >= 0 && w->islands.converged[root])
-                continue; /* 已收敛的岛，关节也不动 */
+                continue; /* converged island, joints stay put too */
             double d = pcore_joint_solve_velocity(w->bodies, &w->joints[j], dt);
             if (root >= 0 && d > w->islands.max_delta[root])
                 w->islands.max_delta[root] = d;
         }
 
-        /* ---- 按岛残差早退的三重门禁（绝不用全局标量） ----
-           1) 最低轮数：至少完整跑满 PCORE_SOLVER_EARLY_EXIT_MIN_ITER 轮，
-              让热启动冲量有时间在多体链条与高塔里传开；
-           2) 连续 PCORE_SOLVER_EARLY_EXIT_QUIET 轮 max|Δimpulse| 低于阈值
-              （带软弹簧/活跃电机的岛用更严的阈值）；
-           3) 该岛无超过 (系数 × 位置死区) 的残留穿透。
-           三条同时满足才置 converged，之后跳过该岛剩余轮次。 */
+        /* ---- triple gate for per-island residual early exit (never a global scalar) ----
+           1) minimum rounds: run at least PCORE_SOLVER_EARLY_EXIT_MIN_ITER full rounds so the
+              warm-start impulse has time to spread through multi-body chains and tall stacks;
+           2) max|delta impulse| below threshold for PCORE_SOLVER_EARLY_EXIT_QUIET consecutive
+              rounds (islands with soft springs/active motors use a stricter threshold);
+           3) the island has no leftover penetration beyond (factor x position slop).
+           Only when all three hold is converged set and the island's remaining rounds skipped. */
         for (int ri = 0; ri < w->islands.root_count; ++ri)
         {
             int root = w->islands.roots[ri];
@@ -2006,9 +2050,11 @@ static void step_solve_velocity(PCoreWorld *w, double dt, int solver_iterations,
         }
     }
 
-    /* 冲击传播：自底向上单向扫掠，把下层的支撑力继续往上推。
-       沿用并累加原有 acc_jn / acc_jt1 / acc_jt2，不清零重算。
-       遍数按岛的最大拓扑层数自适应：浅岛 2 遍，高层堆叠岛最多 8 遍。 */
+    /* Shock propagation: bottom-up single-direction sweep that keeps pushing the support force
+       from lower layers upward. It reuses and accumulates the existing acc_jn / acc_jt1 / acc_jt2
+       instead of zeroing and recomputing.
+       Pass count adapts to the island's max topological layer: shallow islands 2 passes, deep
+       stacked islands up to 8. */
     for (int pass = 0; pass < PCORE_SHOCK_PASSES_MAX; ++pass)
     {
         for (int si = 0; si < w->islands.solve_count; ++si)
@@ -2043,16 +2089,18 @@ static void step_solve_velocity(PCoreWorld *w, double dt, int solver_iterations,
 static void step_solve_position(PCoreWorld *w, double dt, PCoreProfCtx *pc)
 {
 
-    /* 位置求解：Split Impulse。多轮累加伪速度，最后统一积分一次位姿，
-       不再像以前那样每个流形直接改 pos（那会把位置能量直接注入系统）。 */
+    /* Position solve: Split Impulse. Pseudo-velocities accumulate over several rounds, then the
+       pose is integrated once at the end, instead of the old behaviour of writing pos directly per
+       manifold (which injected positional energy straight into the system). */
     for (int it = 0; it < PCORE_POSITION_ITERATIONS; ++it)
     {
         for (int si = 0; si < w->islands.solve_count; ++si)
         {
-            /* 位置层也自底向上单向推开，但只给一半步长：
-               单向锁会把"两个刚体分摊"的纠偏全压到上层，等质量的小堆叠
-               （3 层塔）会被推开约 2 倍距离而弹起来；乘 0.5 正好还原成
-               双体分摊的量级。20 层塔需要这个单向性才能不震荡。 */
+            /* The position layer also pushes one-way bottom-up, but with only half a step:
+               a one-sided lock dumps the whole "shared between two bodies" correction onto the
+               upper body, so an equal-mass small stack (3-layer tower) gets pushed ~2x the distance
+               and pops up; 0.5 restores exactly the two-body shared magnitude. A 20-layer tower
+               needs this one-sidedness to stay stable. */
             PCoreManifold *m = &w->contacts.manifolds[w->islands.solve_order[si]];
             int la = (m->body_b < 0) ? 0 : w->islands.layer[m->body_a];
             int lb = (m->body_b < 0) ? 0 : w->islands.layer[m->body_b];
@@ -2081,8 +2129,9 @@ static void step_solve_position(PCoreWorld *w, double dt, PCoreProfCtx *pc)
         if (b->active && !b->sleeping && b->mass > 0.0)
             pcore_shape_update_aabb(b);
     }
-    /* prev_manifolds 已经在步首指向本帧这块缓冲，不需要再整块 memcpy */
-    /* 位姿已定，把越出胖盒的刚体增量重插。静止/微动刚体在这里只花 6 次比较。 */
+    /* prev_manifolds already points at this frame's buffer at step start, so no whole-block memcpy is needed */
+    /* Pose is settled; reinsert incrementally the bodies whose fat box was escaped. A resting or barely
+       moving body costs just 6 comparisons here. */
     pcore_world_dbvt_sync(w);
     prof_mark(w, pc, &w->stats.t_pos_solver);
 }
@@ -2090,7 +2139,7 @@ static void step_solve_position(PCoreWorld *w, double dt, PCoreProfCtx *pc)
 /* ---------- step_update_sleep ---------- */
 static void step_update_sleep(PCoreWorld *w, double dt, PCoreProfCtx *pc)
 {
-    /* allow_sleep 是积分器策略标记（轨道运动不许睡），只在这一段用到 */
+    /* allow_sleep is an integrator policy flag (orbital motion may not sleep), used only in this section */
     const PCoreIntegratorOps *ops = w->integration ? w->integration : &pcore_integrator_uniform_ops;
 
     bool *has_support = w->islands.has_support;
@@ -2124,8 +2173,9 @@ static void step_update_sleep(PCoreWorld *w, double dt, PCoreProfCtx *pc)
             w->islands.sleep_ok[root] = 0;
             continue;
         }
-        /* 不接地的悬空岛严禁入睡。只在"本帧做过审计"时用 sleep_rooted 判，
-           否则会死锁：审计不跑 → 标志陈旧 → 复位计时器 → 永远 near_sleep 不到 → 审计永不跑。 */
+        /* A stranded island with no ground path is never allowed to sleep. sleep_rooted is consulted
+           only when "an audit ran this frame", otherwise it deadlocks: audit does not run -> flag is
+           stale -> timer reset -> never reaches near_sleep -> audit never runs. */
         if (w->islands.sleep_audit_stamp == w->islands.step_tick && !w->islands.sleep_rooted[i])
         {
             b->sleep_timer = 0.0;
@@ -2137,12 +2187,12 @@ static void step_update_sleep(PCoreWorld *w, double dt, PCoreProfCtx *pc)
         Vec3 w_vec = pcore_single_ang_vel(b, axes);
         double lin_v = sqrt(b->mom.x * b->mom.x + b->mom.y * b->mom.y + b->mom.z * b->mom.z) / b->mass;
         double ang_v = sqrt(w_vec.x * w_vec.x + w_vec.y * w_vec.y + w_vec.z * w_vec.z);
-        /* allow_sleep 是策略标记：轨道运动不允许睡眠，远地点一睡轨道就冻死了 */
+        /* allow_sleep is a policy flag: orbital motion may not sleep, one sleep at apoapsis freezes the orbit for good */
         if (ops->allow_sleep && lin_v < PCORE_SLEEP_LIN_VEL_THRESH && ang_v < PCORE_SLEEP_ANG_VEL_THRESH)
         {
             b->sleep_timer += dt;
             if (b->sleep_timer <= PCORE_SLEEP_TIME_THRESH)
-                w->islands.sleep_ok[root] = 0; /* 还没攒够，整岛继续等 */
+                w->islands.sleep_ok[root] = 0; /* not accumulated long enough yet, the whole island keeps waiting */
         }
         else
         {
@@ -2150,9 +2200,10 @@ static void step_update_sleep(PCoreWorld *w, double dt, PCoreProfCtx *pc)
             w->islands.sleep_ok[root] = 0;
         }
     }
-    /* 整岛同步入睡：岛内全体都达标才一起睡。
-       逐个刚体各自入睡再被邻居唤醒是 20 层塔睡不着的原因——
-       成员跨阈值的帧次天然错开，先睡下的那个下一帧就被邻居的"唤醒规则"清零。 */
+    /* Whole-island synchronised sleep: every member must qualify before any of them sleeps.
+       Letting each body fall asleep on its own and be woken by its neighbours is exactly why a
+       20-layer tower never slept: members cross the threshold on naturally staggered frames, and
+       whichever slept first was zeroed by its neighbour's "wake rule" the next frame. */
     for (int i = 0; i < w->body_count; ++i)
     {
         PCoreBody *b = &w->bodies[i];
@@ -2166,24 +2217,27 @@ static void step_update_sleep(PCoreWorld *w, double dt, PCoreProfCtx *pc)
         b->ang_mom = (Vec3){0.0, 0.0, 0.0};
     }
     prof_mark(w, pc, &w->stats.t_sleep);
-    /* 外力/力矩每步清零（原先这行在 #undef PCORE_PROF_MARK 之后，
-       拆函数时差点被一起删掉——analytic 套件立刻用"恒力矩转角大 670 倍"抓到了）。 */
+    /* External forces/torques are cleared every step (this line used to sit after #undef PCORE_PROF_MARK
+       and was very nearly deleted along with it when the function was split out; the analytic suite
+       caught it instantly with "constant torque rotates 670x too far"). */
     pcore_world_clear_forces(w);
 }
 
 /* ============================================================================
-   单步主流程：按职责拆成七个 static 子函数（原先是 460 行的上帝函数）。
-   执行顺序与拆分前逐条等价，所以物理轨迹必须逐位一致（§5.4 的 traj --check 卡这条）。
+   Main step flow: split by responsibility into seven static sub-functions (it used to be a
+   460-line god function). Execution order is line-by-line equivalent to before the split, so the
+   physics trajectory must be bitwise identical (section 5.4's traj --check gates on this).
 
-     1 step_integrate      阶段 A 光滑保守力场（四阶辛）+ 阶段 B 单刚体闭式积分 / CCD / AABB
-     2 step_broadphase     持久化 SAP 维护与配对筛选
-     3 step_narrowphase    窄相检测 + 持久流形刷新/剪枝/压实
-     4 step_build_islands  睡眠接地审计 -> 建层 -> 建岛 -> 整岛唤醒 -> 求解顺序
-     5 step_solve_velocity 逆惯量/接触分母缓存 -> 热启动 -> 迭代 -> 冲击传播
-     6 step_solve_position Split Impulse 位置迭代 + 关节位置 + 伪速度积分
-     7 step_update_sleep   支撑图 -> 睡眠门禁 -> 整岛入睡 -> 清外力
+     1 step_integrate      stage A smooth conservative field (4th-order symplectic) + stage B single-body closed-form integration / CCD / AABB
+     2 step_broadphase     persistent SAP maintenance and pair filtering
+     3 step_narrowphase    narrowphase detection + persistent manifold refresh/prune/compact
+     4 step_build_islands  sleep grounding audit -> build layers -> build islands -> whole-island wake -> solve order
+     5 step_solve_velocity inverse-inertia/contact denominator cache -> warm start -> iterations -> shock propagation
+     6 step_solve_position Split Impulse position iterations + joint positions + pseudo-velocity integration
+     7 step_update_sleep   support graph -> sleep gate -> whole-island sleep -> clear external forces
 
-   剖析器的七段耗时标记仍分别落在对应子函数里（prof_mark），所以分段账不变。
+   The profiler's seven segment marks still land in the matching sub-functions (prof_mark), so the
+   per-segment accounting is unchanged.
    ============================================================================ */
 void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations)
 {

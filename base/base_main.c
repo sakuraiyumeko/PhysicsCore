@@ -60,8 +60,8 @@ static void scan_and_load_plugins(BaseHost* host) {
     if (last_slash) *last_slash = '\0';
 
     char search_pattern[MAX_PATH];
-    /* 显式检查 snprintf 返回值：-Wformat-truncation 只在看不出"是否处理了截断"时报警。
-       路径超过 MAX_PATH 本来也不可能加载成功，直接当找不到插件。 */
+    /* Check the snprintf return value explicitly: -Wformat-truncation only warns when it cannot tell
+       whether truncation was handled. A path past MAX_PATH could never load anyway, so treat it as no plugins found. */
     int sp_n = snprintf(search_pattern, sizeof(search_pattern), "%s\\plugins\\*.dll", exe_dir);
     if (sp_n < 0 || sp_n >= (int)sizeof(search_pattern)) {
         host_log("BASE", "Executable path too long for plugin scan.");
@@ -76,13 +76,13 @@ static void scan_and_load_plugins(BaseHost* host) {
     }
     do {
         if (g_plugin_count >= MAX_PLUGINS) break;
-        /* exe_dir(<=MAX_PATH) + 子目录 + 文件名(<=MAX_PATH)：容量按两倍开 */
+        /* exe_dir(<=MAX_PATH) + subdirectory + filename(<=MAX_PATH): size the buffer at twice that */
         char path[2 * MAX_PATH + 32];
         snprintf(path, sizeof(path), "%s\\plugins\\%s", exe_dir, fd.cFileName);
         HMODULE mod = LoadLibraryA(path);
         if (!mod) continue;
-        /* FARPROC -> 函数指针在 ISO C 里不允许直接强转（-Wpedantic 会报）。
-           union 重解释是 Win32 下的通行做法，且不会触发那条诊断。 */
+        /* ISO C forbids casting FARPROC straight to a function pointer (-Wpedantic flags it).
+           Reinterpreting through a union is the accepted Win32 idiom and does not trip that diagnostic. */
         union {
             FARPROC raw;
             GetPluginDescFn fn;

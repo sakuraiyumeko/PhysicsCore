@@ -1,16 +1,16 @@
 #ifndef PCORE_MATH_H
 #define PCORE_MATH_H
 
-/* 引擎内部的公共数学层：只放 static inline，零运行时开销。
-   所有 .c 文件都从这里拿向量、坐标变换、四元数与指数滞后因子，
-   不要再在各自文件里重复定义一份。 */
+/* Engine-internal common math layer: static inline only, zero runtime cost.
+   Every .c file gets vectors, coordinate transforms, quaternions and the exponential lag factor
+   from here; do not define another copy locally in each file. */
 
 #include <math.h>
 
 #include "pcore_types.h"
 
-/* 体轴系下标：以前在 pcore_single.c / pcore_pair.c / pcore_joint.c 各写了一份
-   完全相同的 enum，现在只在数学层定义一次。 */
+/* Body-axis indices: pcore_single.c / pcore_pair.c / pcore_joint.c each used to carry an identical
+   copy of this enum; now it is defined once, in the math layer. */
 enum
 {
     AX_X = 0,
@@ -19,7 +19,7 @@ enum
     AX_DIM = 3
 };
 
-/* ---------- 向量 / 标量 ---------- */
+/* ---------- vectors / scalars ---------- */
 
 static inline Vec3 v3_add(Vec3 a, Vec3 b) { return (Vec3){a.x + b.x, a.y + b.y, a.z + b.z}; }
 static inline Vec3 v3_sub(Vec3 a, Vec3 b) { return (Vec3){a.x - b.x, a.y - b.y, a.z - b.z}; }
@@ -38,7 +38,7 @@ static inline Vec3 v3_norm(Vec3 a)
 }
 static inline double clamp_d(double v, double lo, double hi) { return (v < lo) ? lo : ((v > hi) ? hi : v); }
 
-/* 给定单位法线，构造一组正交切向基 */
+/* Build an orthonormal tangent basis from a unit normal */
 static inline void build_tangent_basis(Vec3 n, Vec3 *t1, Vec3 *t2)
 {
     Vec3 up = (fabs(n.x) < 0.7) ? (Vec3){1.0, 0.0, 0.0} : (Vec3){0.0, 1.0, 0.0};
@@ -48,7 +48,7 @@ static inline void build_tangent_basis(Vec3 n, Vec3 *t1, Vec3 *t2)
     *t2 = v3_cross(n, *t1);
 }
 
-/* ---------- 坐标变换（axes 为体轴系基底，按列展开） ---------- */
+/* ---------- coordinate transforms (axes are the body frame basis, laid out by column) ---------- */
 
 static inline Vec3 local_to_world(const PCoreBody *b, const Vec3 axes[3], Vec3 p)
 {
@@ -77,11 +77,12 @@ static inline Vec3 dir_world_to_local(const Vec3 axes[3], Vec3 d)
     return (Vec3){v3_dot(d, axes[0]), v3_dot(d, axes[1]), v3_dot(d, axes[2])};
 }
 
-/* ---------- 指数滞后因子 ---------- */
+/* ---------- exponential lag factor ---------- */
 
-/* f(y) = y - 1 + e^(-y)。
-   直接算 dt - tau*(1-e) 会在 y 很小时把两个同量级的数相减，
-   只剩两三位有效数字；小 y 走泰勒展开（y²/2 - y³/6 + y⁴/24 - y⁵/120）保住全精度。 */
+/* f(y) = y - 1 + e^(-y).
+   Computing dt - tau*(1-e) directly subtracts two same-magnitude numbers when y is tiny,
+   leaving only two or three significant digits; small y takes the Taylor expansion
+   (y²/2 - y³/6 + y⁴/24 - y⁵/120) to keep full precision. */
 static inline double exp_lag_factor(double y)
 {
     if (y < 1e-3)
@@ -92,10 +93,10 @@ static inline double exp_lag_factor(double y)
     return y + expm1(-y);
 }
 
-/* ---------- 四元数 ---------- */
+/* ---------- quaternions ---------- */
 
-/* 旋转矢量 -> 单位四元数： dq = (cos(θ/2), sin(θ/2)/θ · vecθ)
-   |θ|² < 1e-16 时用四阶泰勒，避免除零与 NaN。 */
+/* Rotation vector -> unit quaternion: dq = (cos(θ/2), sin(θ/2)/θ · vecθ)
+   For |θ|² < 1e-16 use a fourth-order Taylor branch to avoid division by zero and NaN. */
 static inline Quat pcore_quat_from_rotvec(Vec3 theta)
 {
     double th2 = v3_dot(theta, theta);
@@ -117,7 +118,7 @@ static inline Quat pcore_quat_from_rotvec(Vec3 theta)
     return (Quat){c, theta.x * s, theta.y * s, theta.z * s};
 }
 
-/* 标准哈密顿乘法（世界系左乘增量用），结果归一化兜底 */
+/* Standard Hamilton product (used for world-space left-multiplied increments), result renormalised as a safety net */
 static inline Quat pcore_quat_mul(Quat a, Quat b)
 {
     Quat r;
@@ -140,9 +141,9 @@ static inline Quat pcore_quat_mul(Quat a, Quat b)
     return r;
 }
 
-/* 四元数 -> 体轴系三根基向量（世界系）。axes[k] = R·e_k。
-   原来是 pcore_single.c 里的外部符号，但它只是纯数学，所有模块都要用；
-   上提到这里之后 convex / mesh / pair / joint / shape 都不必再依赖 pcore_single.h。 */
+/* Quaternion -> the three body-frame basis vectors (world space). axes[k] = R·e_k.
+   This used to be an external symbol in pcore_single.c, but it is pure math and every module needs
+   it; hoisting it here lets convex / mesh / pair / joint / shape stop depending on pcore_single.h. */
 static inline void pcore_single_quat_axes(Quat q, Vec3 axes[AX_DIM])
 {
     double xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z;
@@ -153,8 +154,9 @@ static inline void pcore_single_quat_axes(Quat q, Vec3 axes[AX_DIM])
     axes[AX_Z] = (Vec3){2.0 * (xz + wy), 2.0 * (yz - wx), 1.0 - 2.0 * (xx + yy)};
 }
 
-/* 由世界系角动量（体轴系惯量逆映射）还原世界系角速度。
-   和 quat_axes 一样属于纯数学：joint / pair 都要用，不该让它们去依赖 pcore_single.h。 */
+/* Recover world-space angular velocity from world-space angular momentum (via the body-frame inverse
+   inertia).
+   Like quat_axes this is pure math: joint and pair need it, they should not have to depend on pcore_single.h. */
 static inline Vec3 pcore_single_ang_vel(const PCoreBody *b, const Vec3 axes[AX_DIM])
 {
     if (b->mass <= 0.0)
@@ -165,7 +167,8 @@ static inline Vec3 pcore_single_ang_vel(const PCoreBody *b, const Vec3 axes[AX_D
     return v3_add(v3_add(v3_scale(axes[AX_X], lx), v3_scale(axes[AX_Y], ly)), v3_scale(axes[AX_Z], lz));
 }
 
-/* 沿 dir 的角向有效质量倒数：rc = r × dir 在体轴系上的分量平方加权 inv_I 分量。 */
+/* Angular effective inverse mass along dir: the squared body-frame components of rc = r × dir,
+   weighted by the inv_I components. */
 static inline double pcore_single_rot_inv_inertia(const PCoreBody *b, const Vec3 axes[AX_DIM], Vec3 r, Vec3 dir)
 {
     if (b->mass <= 0.0)
@@ -177,10 +180,11 @@ static inline double pcore_single_rot_inv_inertia(const PCoreBody *b, const Vec3
     return cx * cx * b->inv_inertia_b.x + cy * cy * b->inv_inertia_b.y + cz * cz * b->inv_inertia_b.z;
 }
 
-/* ---------- 接触点剪枝（纯几何，与求解器无关） ----------
-   保留支撑面积最大的 PCORE_MAX_MANIFOLD_POINTS 个点。窄相检测、复合体-平面合并、
-   持久流形刷新三处共用同一套选择逻辑 —— 以前它住在 pcore_pair.h 里，
-   结果 pcore_convex.c 为了用这一个函数被迫 include 整个求解器头（反向依赖）。 */
+/* ---------- contact-point pruning (pure geometry, independent of the solver) ----------
+   Keep the PCORE_MAX_MANIFOLD_POINTS points with the largest support area. Narrow-phase detection,
+   compound-plane merging and persistent-manifold refresh all share this one selection logic -- it
+   used to live in pcore_pair.h, so pcore_convex.c had to include the whole solver header just to
+   use this single function (an inverted dependency). */
 int pcore_pair_select_points(const PCoreContactPoint *pts, int count, int *out_keep);
 int pcore_pair_prune_points(PCoreContactPoint *pts, int count);
 

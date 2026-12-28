@@ -1,6 +1,6 @@
-/* demo 两个新场景的无头版：只验物理，不验渲染 */
+/* Headless version of the two new demo scenes: verify physics only, not rendering */
 #include "pcore_api.h"
-#include "pcore_debug_draw.h" /* 现在是 plugins/pcore 里的插件内部辅助（编译时加 -Iplugins/pcore） */
+#include "pcore_debug_draw.h" /* now a plugin-internal helper in plugins/pcore (add -Iplugins/pcore when building) */
 #include <math.h>
 #include <stdio.h>
 
@@ -129,17 +129,18 @@ static void scene_compound(void)
     int ok = all_finite(w, pcore_sdk_get_body_count(w), &lo, &hi);
     snprintf(buf, sizeof(buf), "y∈[%.2f, %.2f]", lo, hi);
     check("[7] 复合体场景 10 秒后全部有限", ok, buf);
-    /* 上界从 1.5 放宽到 2.5（斜坡顶端高度）：改成冲击传播后，有一个 T 型块
-       稳稳停在斜坡中段（y≈1.53）而不是滑到地面——摩擦 0.7、坡度 ~20°，
-       物理上本来就该停住，是原断言的假设不再成立，不是穿透。
-       真正要守的底线是 lo > -0.3（不能穿到地面以下）。 */
+    /* Upper bound relaxed 1.5 -> 2.5 (ramp top height): after the switch to shock propagation
+       one T block rests solidly mid-ramp (y~1.53) instead of sliding to the floor -- friction
+       0.7, slope ~20 deg, so physically it should stop there; the old assertion's assumption
+       no longer holds, this is not penetration. The real floor to protect is lo > -0.3
+       (must not sink through the ground). */
     check("[7] 复合体都在地面或斜坡上而不是穿透", lo > -0.3 && hi < 2.5, buf);
     pcore_sdk_destroy_world(w);
 }
 
 static void shape_slot_recycle(void)
 {
-    /* 反复“重置世界 + 建形状”不能把 128 个形状槽位耗光 */
+    /* Repeated "reset world + build shapes" must not exhaust the 128 shape slots */
     PCoreWorld *w = fresh_world();
     int ok = 1;
     for (int iter = 0; iter < 200; ++iter)
@@ -161,7 +162,7 @@ static void shape_slot_recycle(void)
 
 static void render_parts_sanity(void)
 {
-    /* 复刻插件那条路径：拿可绘制部件，检查指针与索引合法性 */
+    /* Mirror the plugin path: fetch drawable parts, check pointer and index validity */
     PCoreWorld *w = fresh_world();
     pcore_sdk_add_plane(w, (PCoreVec3){0, 0, 0}, (PCoreVec3){0, 1, 0}, 0);
 
@@ -180,13 +181,13 @@ static void render_parts_sanity(void)
     char buf[192];
     snprintf(buf, sizeof(buf), "parts=%d points=%d edges=%d（内核不再持有视图数据）", np, parts[0].point_count,
              parts[0].edge_count);
-    /* 提交 3：内核只交顶点流，edges 恒为 NULL / 0（字段保留，向后兼容） */
+    /* Commit 3: the kernel hands out vertex streams only, edges is always NULL / 0 (field kept, backward compatible) */
     check("凸包体给出 1 个部件，且内核不再附带棱表", np == 1 && parts[0].shape == 4 && parts[0].points != NULL &&
                                                           parts[0].point_count == 6 && parts[0].edges == NULL &&
                                                           parts[0].edge_count == 0,
           buf);
 
-    /* 线框改由调用方用纯函数现算：顶点流进、索引对出，不碰世界也不分配 */
+    /* Wireframe moved to a caller-side pure function: vertex stream in, index pairs out, no world touch, no alloc */
     {
         int edges[64];
         int ne = pcore_debug_build_convex_edges(parts[0].points, parts[0].point_count, edges, 32);
@@ -200,13 +201,13 @@ static void render_parts_sanity(void)
         snprintf(buf, sizeof(buf), "楔块 6 顶点 -> %d 条棱，索引全部合法", ne);
         check("纯函数棱表生成器：顶点流 -> 合法索引对", idx_ok, buf);
 
-        /* 反向验证：缓冲区不够时不许写越界，返回值就是实际写入的条数 */
+        /* Negative check: no out-of-bounds write when the buffer is short; the return value is the actual count */
         int tiny[2];
         int nt = pcore_debug_build_convex_edges(parts[0].points, parts[0].point_count, tiny, 1);
         snprintf(buf, sizeof(buf), "容量 1 条时返回 %d", nt);
         check("纯函数棱表生成器：调用方缓冲区容量生效", nt <= 1, buf);
 
-        /* 退化输入必须安全返回 0，不是野指针 */
+        /* Degenerate input must safely return 0, not a wild pointer */
         int n0 = pcore_debug_build_convex_edges(NULL, 6, edges, 32);
         int n1 = pcore_debug_build_convex_edges(parts[0].points, 3, edges, 32);
         snprintf(buf, sizeof(buf), "NULL->%d, 顶点数 3->%d", n0, n1);
@@ -231,8 +232,9 @@ static void render_parts_sanity(void)
 
     check("非凸包部件不带顶点", parts[0].points == NULL && parts[0].point_count == 0, NULL);
 
-    /* 复合体里的凸包子形状：内核同样只给顶点流，棱表由调用方现算。
-       这里防的是"复合体路径忘了把 points 交出来"那条退化。 */
+    /* Convex sub-shape inside a compound: the kernel again gives only the vertex stream and the
+       caller computes the edge table. This guards the regression where the compound path forgot
+       to hand out points. */
     {
         int kids2[2] = {ramp_shape, ball};
         PCoreVec3 lp2[2] = {{0, 0, 0}, {0, 1.2, 0}};
@@ -254,7 +256,7 @@ static void render_parts_sanity(void)
         pcore_sdk_destroy_shape(w, comp2);
     }
 
-    /* 销毁后查询必须安全地返回 0，而不是拿到野指针 */
+    /* A query after removal must safely return 0 instead of a wild pointer */
     pcore_sdk_remove_body(w, ramp);
     np = pcore_sdk_get_body_render_parts(w, ramp, parts, 16);
     snprintf(buf, sizeof(buf), "parts=%d", np);
@@ -265,7 +267,7 @@ static void render_parts_sanity(void)
 
 static void bare_body_parts(void)
 {
-    /* 裸形体（不走 shape 资源）也必须给出正确的外接尺寸 */
+    /* Bare bodies (no shape asset) must also report correct bounding extents */
     PCoreWorld *w = fresh_world();
     int sp = pcore_sdk_add_sphere(w, (PCoreVec3){0, 1, 0}, 0.37, 1.0, 0);
     int cp = pcore_sdk_add_capsule(w, (PCoreVec3){2, 1, 0}, 0.21, 0.55, 1.0, 0);

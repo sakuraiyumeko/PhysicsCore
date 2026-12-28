@@ -1,29 +1,31 @@
-/* §5.4 物理轨迹自检探针（零漂移标尺）
+/* Section 5.4 physics trajectory self-check probe (zero-drift ruler)
  *
- * 为什么要有它：耗时 / 流形数 / 入睡数只能证明"没崩"，证明不了"物理是对的"。
- * 纯重构（拆函数、挪结构体、去重）的验收标准是"逐位一致"，而逐位一致必须
- * 拿**刚体状态本身**比，不能拿帧时比。
+ * Why it exists: timings / manifold counts / sleep counts only prove "it did not crash", not
+ * "the physics is right". The acceptance bar for a pure refactor (split functions, move structs,
+ * dedupe) is "bit-for-bit identical", and that must be compared on the **body state itself**,
+ * never on frame timings.
  *
- * 三个场景（覆盖 §5.4 要求的三组）：
- *   1) tower   20 层方块塔（0.3 + i*0.6，half 0.3），1000 步 / 14 迭代，
- *              抽第 1 / 60 / 300 / 600 / 1000 帧；
- *   2) spheres 15 球金字塔从 6 m 高处落下堆叠倾倒（顶层给 2 kg·m/s 横向动量），
- *              600 步，每 30 帧抽一帧；
- *   3) chain   8 节球铰链（顶部静态盒 + 8 个动态盒），600 步 / 14 迭代，
- *              每 50 帧抽一帧。
+ * Three scenes (covering the three groups required by Section 5.4):
+ *   1) tower   20-layer box tower (0.3 + i*0.6, half 0.3), 1000 steps / 14 iterations,
+ *              sampled at frames 1 / 60 / 300 / 600 / 1000;
+ *   2) spheres 15-sphere pyramid dropped from 6 m, piling and toppling (top sphere gets
+ *              2 kg*m/s lateral momentum), 600 steps, one sample every 30 frames;
+ *   3) chain   8-link ball-joint chain (static top box + 8 dynamic boxes), 600 steps / 14 iter,
+ *              one sample every 50 frames.
  *
- * 输出两种视图：
- *   --dump            机器可读行（%.17g，double 往返无损）→ 存成基线文件
- *   --check <file>    逐行逐 token 比对基线，报告首个不一致 + 全量最大偏差
- *   （无参数）        人眼视图：pos / |mom| / mom 方向 / |ω| / manifold / sleeping
+ * Two output views:
+ *   --dump            machine-readable lines (%.17g, lossless double round trip) -> baseline file
+ *   --check <file>    compare against the baseline line by line, token by token; report the first
+ *                     mismatch plus the global max deviation
+ *   (no arguments)    human view: pos / |mom| / mom direction / |w| / manifold / sleeping
  *
- * 编译（仓库根目录）：
- *   gcc -O2 -std=c11 -Wall -Wextra tests/pcore_trajectory.c sdk/pcore/<全部>.c \
+ * Build (from the repo root):
+ *   gcc -O2 -std=c11 -Wall -Wextra tests/pcore_trajectory.c sdk/pcore/<all>.c \
  *       -Iinclude -Isdk/pcore -lm -o build/traj.exe
  *
- * 用法：
- *   ./build/traj.exe                                  # 人眼审一遍
- *   ./build/traj.exe --dump > /tmp/t.txt              # 全精度快照
+ * Usage:
+ *   ./build/traj.exe                                  # eyeball one pass
+ *   ./build/traj.exe --dump > /tmp/t.txt              # full-precision snapshot
  *   ./build/traj.exe --check tests/baselines/trajectory_baseline.txt
  */
 #include "pcore_api.h"
@@ -46,7 +48,7 @@ typedef enum
 
 static ViewMode g_mode = VIEW_HUMAN;
 
-/* ---------- 基线比对状态 ---------- */
+/* ---------- baseline comparison state ---------- */
 static FILE *g_base = NULL;
 static long g_base_line = 0;
 static long g_mismatch_lines = 0;
@@ -80,7 +82,7 @@ static int body_manifold_count(const PCoreWorld *w, int id)
     return c;
 }
 
-/* ---------- 逐 token 比对一行 ---------- */
+/* ---------- compare one line, token by token ---------- */
 static void compare_line(const char *got)
 {
     char base[1024];
@@ -133,7 +135,7 @@ static void compare_line(const char *got)
         size_t plen = (size_t)(pe - p), qlen = (size_t)(qe - q);
         if (plen != qlen || memcmp(p, q, plen) != 0)
         {
-            /* 数值 token：算出偏差；文法 token 不一致就直接记 */
+            /* numeric token: compute the deviation; a grammar token mismatch is just recorded */
             char pb[64], qb[64];
             if (plen < sizeof(pb) && qlen < sizeof(qb))
             {
@@ -172,7 +174,7 @@ static void emit(const char *fmt, ...)
         compare_line(line);
 }
 
-/* ---------- 能量：用来区分"能量注入"与"堆在塌" ---------- */
+/* ---------- energy: tells "energy injection" apart from "the pile is collapsing" ---------- */
 static double total_kinetic(const PCoreWorld *w, const int *ids, int n)
 {
     double ke = 0.0;
@@ -190,7 +192,8 @@ static double total_kinetic(const PCoreWorld *w, const int *ids, int n)
     return ke;
 }
 
-/* 重力势能（参考面 y = 0）。绝对大小没意义，只看 KE 上升时 PE 是否同步下降。 */
+/* Gravitational PE (datum y = 0). The absolute value is meaningless; only check that PE falls
+   as KE rises. */
 static double total_potential(const PCoreWorld *w, const int *ids, int n)
 {
     double pe = 0.0;
@@ -204,14 +207,16 @@ static double total_potential(const PCoreWorld *w, const int *ids, int n)
     return pe;
 }
 
-/* ---------- 人眼视图 ---------- */
-/* 列场景专用：多打两列"接触冲量"。为什么要它——
-   光看 pos 只能说"它没倒"，看不出是"在算"还是"被冻住"，也看不出谁在扛谁的重量。 */
+/* ---------- human view ---------- */
+/* Column scenes only: print two extra "contact impulse" columns. Why:
+   pos alone only says "it did not fall over", not whether the solver is working or the body is
+   frozen, and not who is carrying whose weight. */
 static int g_show_impulse = 0;
 
-/* 该刚体本步收到的接触冲量与折算竖向力。
-   约定：manifold.normal 严格从 body_a 指向 body_b，所以作用在 A 上的法向冲量沿 -normal。
-   把一步内的冲量除以 dt 就是平均力（N），直接和 m·g 比就知道它扛了几层。 */
+/* Contact impulse this body received this step and the resulting vertical force.
+   Convention: manifold.normal runs strictly from body_a to body_b, so the normal impulse acting on
+   A is along -normal. Impulse over one step divided by dt is the mean force (N); comparing that
+   against m*g shows how many layers it carries. */
 static void body_impulse(const PCoreWorld *w, int id, double dt, double *out_jn, double *out_jt, double *out_fy,
                          int *out_pts)
 {
@@ -286,9 +291,9 @@ static void human_body(const PCoreWorld *w, int id)
            b->sleeping ? 'S' : '.', body_manifold_count(w, id), b->pos.x, b->pos.y, b->pos.z, pm, om_mag, ux, uy, uz);
 }
 
-/* ---------- 单帧采样：人眼视图 + 机器行 ----------
-   ids 必须显式给：场景里可能有静态墙/静态锚点排在前面的刚体槽位上，
-   按 bodies[0..n-1] 采样会把墙当成被审计的刚体，还会漏掉真正的球。 */
+/* ---------- one-frame sample: human view + machine line ----------
+   ids must be passed explicitly: a scene may park static walls / static anchors on the leading
+   body slots, so sampling bodies[0..n-1] would audit a wall as a body and miss the real spheres. */
 static void sample(const char *scene, int frame, PCoreWorld *w, const int *ids, int n)
 {
     human_header(scene, frame, w, ids, n);
@@ -326,7 +331,7 @@ static void summary(const char *scene, const PCoreWorld *w, const int *ids, int 
            max_xz, max_pm, total_kinetic(w, ids, n), w->islands.skip_manifold_solves);
 }
 
-/* ---------- 场景 1：20 层塔 ---------- */
+/* ---------- scene 1: 20-layer tower ---------- */
 static void scene_tower(void)
 {
     const int layers = 20, iters = 14, steps = 1000;
@@ -352,9 +357,11 @@ static void scene_tower(void)
     pcore_sdk_destroy_world(w);
 }
 
-/* ---------- 场景 2：15 球金字塔从高处落下堆叠倾倒（四壁兜住，才会真的静止入睡） ----------
-   为什么不给平地：medium_density = 0 且没有滚动阻力，球在平面上是纯滚动——摩擦不耗能，
-   物理上它们会永远滚下去，永远不得睡。要想验"逐个入睡"就必须用墙把水平动量消耗掉。 */
+/* ---------- scene 2: 15-sphere pyramid dropped from height, piling and toppling (walls contain
+   it, so it can really come to rest and sleep) ----------
+   Why not a bare floor: medium_density = 0 and no rolling resistance means the spheres roll
+   purely on the plane -- friction dissipates nothing -- so physically they roll forever and never
+   sleep. Testing "falls asleep one by one" requires walls to eat the horizontal momentum. */
 static void scene_spheres(void)
 {
     const int rows = 5, steps = 900, stride = 30;
@@ -362,7 +369,7 @@ static void scene_spheres(void)
     PCoreWorld *w = mk_world(9.8);
     pcore_sdk_register_material(w, 0, 0.3, 0.5, 0.0, 0.0, 0.02);
     pcore_sdk_add_plane(w, v3(0, 0, 0), v3(0, 1, 0), 0);
-    /* 四壁：静态盒，把堆限制在 |x| < 2.0 / |z| < 1.0 里 */
+    /* four walls: static boxes, confining the pile to |x| < 2.0 / |z| < 1.0 */
     pcore_sdk_add_box(w, v3(-2.2, 1.5, 0), v3(0.2, 1.5, 1.2), 0.0, 0);
     pcore_sdk_add_box(w, v3(2.2, 1.5, 0), v3(0.2, 1.5, 1.2), 0.0, 0);
     pcore_sdk_add_box(w, v3(0, 1.5, -1.2), v3(2.0, 1.5, 0.2), 0.0, 0);
@@ -379,7 +386,8 @@ static void scene_spheres(void)
             ids[n++] = pcore_sdk_add_sphere(w, v3(x, y, 0.0), r, 1.0, 0);
         }
     }
-    /* 顶层给一个横向动量：对称落体只会轻轻散开，倾倒才看得出"碰撞后朝分离方向" */
+    /* one lateral momentum on the top sphere: a symmetric drop only spreads gently; toppling is
+       what shows "moving apart after the collision" */
     pcore_sdk_set_momentum(w, ids[n - 1], v3(2.0, 0.0, 0.0));
 
     for (int s = 1; s <= steps; ++s)
@@ -392,13 +400,14 @@ static void scene_spheres(void)
     pcore_sdk_destroy_world(w);
 }
 
-/* ---------- 场景 3：8 节球铰链 ---------- */
+/* ---------- scene 3: 8-link ball-joint chain ---------- */
 static void scene_chain(void)
 {
     const int N = 8, steps = 600, stride = 50, iters = 14;
     const double hy = 0.2;
-    /* 段长 = 2*hy：关节初始就是满足的。写成 0.5 会让第一帧就带着 25% 的约束违反，
-       那一帧的"拉长"量测的是初始摆位，不是求解器。 */
+    /* Segment length = 2*hy: the joints are satisfied from the start. Writing 0.5 would leave 25%
+       constraint violation on frame 1, so the "stretch" measured there would be the initial
+       placement, not the solver. */
     const double seg = 2.0 * hy;
     PCoreWorld *w = mk_world(9.8);
     pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
@@ -410,7 +419,7 @@ static void scene_chain(void)
     pcore_sdk_add_ball_joint(w, top, ids[0], v3(0, -hy, 0), v3(0, hy, 0));
     for (int i = 0; i + 1 < N; ++i)
         pcore_sdk_add_ball_joint(w, ids[i], ids[i + 1], v3(0, -hy, 0), v3(0, hy, 0));
-    aud[0] = top; /* 静态锚点也入审计表：它的 pos/rot 被改了就说明关节把静态端也动了 */
+    aud[0] = top; /* the static anchor is audited too: if its pos/rot moves, the joint dragged the static end */
     for (int i = 0; i < N; ++i)
         aud[1 + i] = ids[i];
 
@@ -420,7 +429,7 @@ static void scene_chain(void)
         if (s == 1 || s % stride == 0)
             sample("chain", s, w, aud, 1 + N);
     }
-    /* 段长拉伸是链条唯一可靠的定量判据：理想锚点间距 = 2*hy */
+    /* Segment stretch is the chain's only reliable quantitative gauge: ideal anchor spacing = 2*hy */
     double max_seg = 0.0;
     for (int i = 0; i + 1 < N; ++i)
     {
@@ -438,9 +447,10 @@ static void scene_chain(void)
     pcore_sdk_destroy_world(w);
 }
 
-/* 接触法线与竖直方向的夹角（度），取该刚体冲量最大的那条接触。
-   为什么要它：球堆"糖葫芦"的关键是——两个球心横向错位几厘米，接触法线却仍只歪几度，
-   于是摩擦力轻松扛住切向载荷，整列看起来像一根刚性斜杆。 */
+/* Angle (deg) between the contact normal and vertical, taken from the contact carrying the largest
+   impulse on that body. Why: the "candied haw" sphere stack works because two sphere centres
+   offset laterally by a few centimetres still give a contact normal tilted by only a few degrees,
+   so friction carries the tangential load easily and the column looks like one rigid diagonal rod. */
 static double body_worst_tilt_deg(const PCoreWorld *w, int id)
 {
     double best_jn = -1.0, tilt = 0.0;
@@ -462,10 +472,13 @@ static double body_worst_tilt_deg(const PCoreWorld *w, int id)
     return tilt;
 }
 
-/* ---------- 场景 4a：地面垂直单列 8 球 + 顶部微小扰动（"糖葫芦"的切变形态） ----------
-   为什么必需：前面的 15 球金字塔是"从高处砸下来"，搭完就散；实机里出现的是一根垂直球柱，
-   底下已经滚散、上面一整串却像刚性斜杆一样挂着。这种"亚稳楔紧态"只有从"静止叠好 + 极小扰动"
-   才能复现，而且必须打印接触冲量与法线倾角才看得出来它到底是在算还是被冻住。 */
+/* ---------- scene 4a: vertical single column of 8 spheres on the ground + tiny top perturbation
+   (the "candied haw" shear mode) ----------
+   Why it is required: the 15-sphere pyramid above is "smashed down from height" and scatters once
+   built; the real case is a vertical sphere column whose bottom has rolled apart while the whole
+   upper string hangs like a rigid diagonal strut. That metastable wedged state only reproduces
+   from "stacked at rest + minuscule perturbation", and it takes the contact impulse and normal
+   tilt printout to see whether it is being computed or is frozen. */
 static void print_contacts(const PCoreWorld *w)
 {
     if (g_mode != VIEW_HUMAN)
@@ -490,13 +503,13 @@ static void print_contacts(const PCoreWorld *w)
 
 static PCoreWorld *mk_column(int ids[8], double lateral_step)
 {
-    const double r = 0.2, gap = 0.3995; /* 间距比 2r 小 0.5 mm：上来就有接触 */
+    const double r = 0.2, gap = 0.3995; /* spacing 0.5 mm under 2r: in contact from the start */
     PCoreWorld *w = mk_world(9.8);
     pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
     pcore_sdk_add_plane(w, v3(0, 0, 0), v3(0, 1, 0), 0);
-    /* lateral_step：每层一个极小的横向台阶。真实球不会完美对中，
-       而完美对中的列在触地后也会完美重列——看不出"散开"，所以只给
-       col_knock 加 0.4 mm 台阶（远小于半径 r=0.2 m，仍是"几乎对中"）。 */
+    /* lateral_step: a minuscule lateral step per layer. Real spheres are never perfectly centred,
+       and a perfectly centred column also re-centres perfectly after impact -- no "spread" would
+       show, so only col_knock gets a 0.4 mm step (far below r = 0.2 m, still "almost centred"). */
     for (int i = 0; i < 8; ++i)
         ids[i] = pcore_sdk_add_sphere(w, v3((double)i * lateral_step, r + (double)i * gap, 0), r, 1.0, 0);
     return w;
@@ -524,7 +537,8 @@ static void column_sample(const char *tag, int s, PCoreWorld *w, const int *ids,
     }
 }
 
-/* ---------- 场景 4b：静置入睡之后把底球摘掉（"悬在半空"的形态） ---------- */
+/* ---------- scene 4b: settle to sleep first, then remove the bottom sphere (the "hanging in mid
+   air" mode) ---------- */
 static void scene_column_knock(void)
 {
     const int N = 8, settle = 600, after = 600;
@@ -550,7 +564,7 @@ static void scene_column_knock(void)
     pcore_sdk_destroy_world(w);
 }
 
-/* ---------- 场景 4a 主体：顶部 0.15 kg·m/s 横向扰动（观察"切变但不散架"） ---------- */
+/* ---------- scene 4a main body: 0.15 kg*m/s lateral kick on top (watch "shear without collapse") ---------- */
 static void scene_column(void)
 {
     const int N = 8, steps = 300, iter = 14;
@@ -570,10 +584,11 @@ static void scene_column(void)
     pcore_sdk_destroy_world(w);
 }
 
-/* ---------- 场景 5：带 local_rot 的复合体砸地 ----------
-   提交 4 的四组修复里有两组（子形状朝向、复合体-平面剪枝）在原来的五个场景里
-   一条都碰不到，所以专门加一组：三个复合体，每个由两根 45° 斜装的长条组成。
-   AABB / 惯量 / 射线 / 平面剪枝任何一条退化，这里的位置与姿态都会变。 */
+/* ---------- scene 5: compounds with local_rot hitting the ground ----------
+   Two of the four fixes in commit 4 (child-shape orientation, compound-plane pruning) were not
+   touched by any of the five original scenes, so add a dedicated group: three compounds, each made
+   of two rods mounted at 45 deg. Any regression in AABB / inertia / raycast / plane pruning changes
+   the positions and orientations here. */
 static void scene_compound(void)
 {
     const int steps = 600, stride = 60;
@@ -581,10 +596,11 @@ static void scene_compound(void)
     pcore_sdk_register_material(w, 0, 0.2, 0.7, 0.0, 0.0, 0.02);
     pcore_sdk_add_plane(w, v3(0, 0, 0), v3(0, 1, 0), 0);
     int rod = pcore_sdk_create_box_shape(w, v3(0.45, 0.05, 0.05));
-    /* 四元数是半角：45° 绕 z 是 w=cos(22.5°)=0.92388, z=sin(22.5°)=0.38268。
-       写成 0.7071/0.7071 是 90°——那样杆子会立起来，AABB 退化成不旋转的样子，测不出东西。 */
+    /* Quaternions are half angles: 45 deg about z is w=cos(22.5 deg)=0.92388, z=sin(22.5 deg)=0.38268.
+       Writing 0.7071/0.7071 means 90 deg -- the rods would stand upright, the AABB would degenerate
+       to the unrotated case, and nothing would be measured. */
     const double qc = 0.9238795325112867, qs = 0.3826834323650898;
-    PCoreQuat rot[2] = {{qc, 0.0, 0.0, qs}, {qc, 0.0, 0.0, -qs}}; /* +45° / -45° 绕 z */
+    PCoreQuat rot[2] = {{qc, 0.0, 0.0, qs}, {qc, 0.0, 0.0, -qs}}; /* +45 / -45 deg about z */
     PCoreVec3 lp[2] = {{-0.12, 0.0, 0.0}, {0.12, 0.0, 0.0}};
     double wt[2] = {1.0, 1.0};
     int kids[2] = {rod, rod};

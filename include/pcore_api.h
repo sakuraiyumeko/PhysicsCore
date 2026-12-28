@@ -31,16 +31,17 @@ typedef struct {
     PCoreVec3 max;
 } PCoreAABBInfo;
 
-/* 可插拔内存分配器。user 会原样传回两个钩子。
-   只提供 alloc / free：引擎的堆分配只有"建时一次分配、销毁时整块释放"一种形态，
-   没有任何路径需要原地扩容（新增一个永远不被调用的 realloc 只会变成死 API）。 */
+/* Pluggable memory allocator. user is passed back verbatim to both hooks.
+   Only alloc / free: every engine heap allocation is "alloc once at build, free the whole block at
+   destroy"; nothing ever needs to grow in place (an unused realloc would only be dead API). */
 typedef struct {
     void* user;
     void* (*alloc)(void* user, size_t size);
     void  (*free)(void* user, void* ptr);
 } PCoreAllocatorSpec;
 
-/* 单调微秒时钟钩子：返回递增的微秒数（值本身无绝对意义，只看差）。 */
+/* Monotonic microsecond clock hook: returns increasing microseconds (absolute value is meaningless,
+   only deltas matter). */
 typedef double (*PCoreClockFn)(void* ctx);
 
 typedef struct {
@@ -62,29 +63,29 @@ typedef struct {
     double distance;
 } PCoreRayHitInfo;
 
-/* 一个刚体的可绘制部件。复合体会被拆成多个部件，各自带自己的局部位置。
-   points/edges 指向 SDK 内部数据，在对应形状被销毁前一直有效，不要 free。 */
+/* One drawable part of a rigid body. A compound is split into several parts, each with its own local position.
+   points/edges point into SDK-owned data, valid until that shape is destroyed - do not free. */
 typedef struct {
-    int shape;            /* 0 球 / 1 盒 / 2 胶囊 / 4 凸包 */
-    PCoreVec3 local_pos;  /* 相对父体（单体恒为 0） */
-    PCoreVec3 half_ext;   /* 球/盒/胶囊用 */
-    const double* points; /* 3 * point_count，部件局部坐标；非凸包为 NULL */
+    int shape;            /* 0 sphere / 1 box / 2 capsule / 4 convex hull */
+    PCoreVec3 local_pos;  /* relative to the parent body (always 0 for single bodies) */
+    PCoreVec3 half_ext;   /* used by sphere/box/capsule */
+    const double* points; /* 3 * point_count, part-local coords; NULL unless convex */
     int point_count;
-    const int* edges;     /* 2 * edge_count，顶点索引；非凸包为 NULL */
+    const int* edges;     /* 2 * edge_count, vertex indices; NULL unless convex */
     int edge_count;
 } PCoreRenderPart;
 
 // World lifecycle & stepping
 PCORE_API PCoreWorld* pcore_sdk_create_world(double gravity, double medium_density);
-/* 带自定义内存分配器构造世界：spec 为 NULL 等同 pcore_sdk_create_world。
-   世界内部所有堆分配（形状顶点/平面、网格三角形与 BVH、惰性调试棱表）
-   以及 PCoreWorld 自身都走这三个钩子；alloc / free 必须同时给。 */
+/* Create a world with a custom memory allocator: spec == NULL is the same as pcore_sdk_create_world.
+   Every heap allocation inside the world (shape vertices/planes, mesh triangles and BVH, lazy debug
+   edge tables) plus PCoreWorld itself goes through these hooks; alloc / free must both be given. */
 PCORE_API PCoreWorld* pcore_sdk_create_world_ex(double gravity, double medium_density,
                                                const PCoreAllocatorSpec* allocator);
 PCORE_API void        pcore_sdk_world_init(PCoreWorld* w, double gravity, double medium_density);
 PCORE_API void        pcore_sdk_destroy_world(PCoreWorld* w);
 PCORE_API void        pcore_sdk_step(PCoreWorld* w, double dt, int sub_steps, int solver_iterations);
-/* 注入单调微秒时钟（剖析器用）。now_us 为 NULL 则回到平台默认。 */
+/* Inject a monotonic microsecond clock (for the profiler). now_us == NULL falls back to the platform default. */
 PCORE_API void        pcore_sdk_set_clock(PCoreWorld* w, PCoreClockFn now_us, void* ctx);
 
 // Per-world material & surface interaction tables
@@ -161,7 +162,7 @@ PCORE_API int  pcore_sdk_create_capsule_shape(PCoreWorld* w, double radius, doub
 PCORE_API int  pcore_sdk_create_mesh_shape(PCoreWorld* w, const PCoreVec3* vertices, int vertex_count, const int* indices, int index_count);
 PCORE_API int  pcore_sdk_create_convex_shape(PCoreWorld* w, const PCoreVec3* vertices, int vertex_count);
 PCORE_API int  pcore_sdk_create_compound_shape(PCoreWorld* w, const int* child_shape_ids, const PCoreVec3* local_positions, const double* weights, int child_count);
-/* 带子形状朝向（PCoreQuat，可为 NULL = 全部单位四元数）。零四元数内部退化为单位四元数。 */
+/* With child orientations (PCoreQuat, may be NULL = all identity). Zero quaternions degrade to identity inside. */
 PCORE_API int  pcore_sdk_create_compound_shape_ex(PCoreWorld* w, const int* child_shape_ids, const PCoreVec3* local_positions,
                                                   const PCoreQuat* local_rotations, const double* weights, int child_count);
 PCORE_API bool pcore_sdk_destroy_shape(PCoreWorld* w, int shape_id);

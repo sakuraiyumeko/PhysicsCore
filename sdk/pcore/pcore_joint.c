@@ -1,5 +1,5 @@
 #include "pcore_joint.h"
-/* 关节纠偏比例等常量统一在 pcore_config.h 里，本文件不再重复定义 */
+/* Joint correction ratios and friends live in pcore_config.h; not redefined here */
 #include <math.h>
 #include <stddef.h>
 #include "pcore_math.h"
@@ -118,7 +118,7 @@ static double compute_hinge_angle(const PCoreBody *b, const Vec3 ax_a[AX_DIM], c
     Vec3 ref_a = dir_local_to_world(ax_a, j->data.hinge.local_ref_a);
     Vec3 ref_b = b ? dir_local_to_world(ax_b, j->data.hinge.local_ref_b) : j->data.hinge.local_ref_b;
 
-    // 投影到垂直于铰链轴 ha 的平面内计算有符号夹角
+    // Project into the plane perpendicular to hinge axis ha to get a signed angle
     ref_a = v3_sub(ref_a, v3_scale(ha, v3_dot(ref_a, ha)));
     ref_b = v3_sub(ref_b, v3_scale(ha, v3_dot(ref_b, ha)));
     double la = v3_len(ref_a);
@@ -195,7 +195,7 @@ static double solve_hinge_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
     build_tangent_basis(ha, &t1, &t2);
     Vec3 tangents[2] = {t1, t2};
 
-    // 1. 锁定垂直于铰链轴的 2 个旋转自由度
+    // 1. Lock the 2 rotational DOFs perpendicular to the hinge axis
     for (int k = 0; k < 2; ++k)
     {
         Vec3 wa = a_dyn ? pcore_single_ang_vel(a, ax_a) : (Vec3){0, 0, 0};
@@ -217,7 +217,7 @@ static double solve_hinge_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
     if (axial_inv_i <= PCORE_JOINT_INV_MASS_EPS)
         return max_d;
 
-    // 2. 铰链旋转电机（Motor）
+    // 2. Hinge rotation motor
     if (j->enable_motor && j->max_motor_force > 0.0)
     {
         Vec3 wa = a_dyn ? pcore_single_ang_vel(a, ax_a) : (Vec3){0, 0, 0};
@@ -233,7 +233,7 @@ static double solve_hinge_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
             max_d = fabs(new_imp - old_imp);
     }
 
-    // 3. 铰链角度限位（Angular Limit）
+    // 3. Hinge angular limit
     if (j->enable_limit && j->lower_limit <= j->upper_limit)
     {
         double angle = compute_hinge_angle(b, ax_a, ax_b, j);
@@ -243,7 +243,7 @@ static double solve_hinge_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
 
         if (angle <= j->lower_limit)
         {
-            /* 温和偏置：越界深度减掉死区后按比例回推，单向钳位（只推不拉） */
+            /* Gentle bias: proportional push-back on the overshoot past the slop, one-way clamp (push only, never pull) */
             double exceed = (j->lower_limit - angle) - PCORE_JOINT_LIMIT_SLOP;
             double bias = (exceed > 0.0) ? (PCORE_JOINT_LIMIT_BETA * exceed / dt) : 0.0;
             double d_imp = (bias - rel_w) / axial_inv_i;
@@ -278,7 +278,7 @@ static double solve_slider_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn
                             Vec3 r_a, Vec3 r_b, Vec3 diff,
                             PCoreJoint *j, double dt)
 {
-    // 1. 锁定 3 个旋转自由度
+    // 1. Lock all 3 rotational DOFs
     double max_d = 0.0;
     Vec3 rot_basis[3] = {{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}};
     for (int k = 0; k < 3; ++k)
@@ -296,7 +296,7 @@ static double solve_slider_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn
                 max_d = fabs(ang_j);
         }
     }
-    // 2. 锁定垂直于导轨的 2 个平移自由度
+    // 2. Lock the 2 translational DOFs perpendicular to the rail
     Vec3 rail = b ? v3_norm(dir_local_to_world(ax_b, j->data.slider.local_axis_b))
                   : v3_norm(j->data.slider.local_axis_b);
     Vec3 t1, t2;
@@ -315,7 +315,7 @@ static double solve_slider_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn
         }
     }
     double cur_offset = v3_dot(diff, rail);
-    // 3. 导轨方向软弹簧驱动
+    // 3. Soft spring drive along the rail
     if (j->frequency_hz > 0.0)
     {
         double offset_err = cur_offset - j->data.slider.rest_offset;
@@ -335,7 +335,7 @@ static double solve_slider_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn
                 max_d = fabs(d_j);
         }
     }
-    // 4. 滑块直线电机（Linear Motor）
+    // 4. Slider linear motor
     if (j->enable_motor && j->max_motor_force > 0.0)
     {
         double vrel, inv_m;
@@ -352,7 +352,7 @@ static double solve_slider_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn
                 max_d = fabs(new_imp - old_imp);
         }
     }
-    // 5. 滑块行程限位（Linear Limit）
+    // 5. Slider travel limit
     if (j->enable_limit && j->lower_limit <= j->upper_limit)
     {
         double vrel, inv_m;
@@ -391,30 +391,31 @@ static double solve_slider_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn
     }
     return max_d;
 }
-/* 关节姿态纠偏：世界系左乘增量，走精确指数映射。
-   原来的一阶增量在大角度纠偏时会掉模长、偏方向（一阶误差 O(|dθ|²)），
-   exp map 对任意角度都精确。 */
+/* Joint orientation correction: left-multiply a world-frame increment using the exact exponential map.
+   The old first-order increment lost norm and tilted direction on large corrections (O(|dtheta|^2)
+   first-order error); the exp map is exact for any angle. */
 static void quat_integrate_small_angle(Quat *q, Vec3 dtheta)
 {
     *q = pcore_quat_mul(pcore_quat_from_rotvec(dtheta), *q);
 }
-/* 关节求解框架：刚体指针 + 动态性 + 体轴系 + 世界锚点 + 力臂。
-   三个求解阶段（warm_start / velocity / position）本来各抄一份，
-   现在只在 eval_joint_frame 里实现一次：
-   - 世界锚点**永远**过旋转变换（静态刚体也会被外部摆朝向，锚点必须跟着转）；
-   - 力臂 r_a / r_b 只在动态侧填——静态侧我们本来就不施加冲量。 */
+/* Joint solve frame: body pointers + dynamicness + body axes + world anchors + lever arms.
+   The three solve stages (warm_start / velocity / position) each used to duplicate this,
+   now computed once in eval_joint_frame:
+   - world anchors **always** go through the rotation (static bodies get their orientation set
+     from outside too, so the anchor must follow);
+   - lever arms r_a / r_b are filled on the dynamic side only - static sides get no impulse anyway. */
 typedef struct
 {
     PCoreBody *a;
-    PCoreBody *b; /* 单端关节（body_b == -1）时为 NULL */
-    /* 两种口径，别混：
-       a_dyn  = 质量>0（速度/位置层的分派口径，休眠体仍然参与求解）
-       a_awake = a_dyn && !sleeping（热启动口径：睡着的刚体不吃也没给过冲量） */
+    PCoreBody *b; /* NULL for single-ended joints (body_b == -1) */
+    /* Two separate notions, do not mix them:
+       a_dyn   = mass > 0 (dispatch in the velocity/position stages; sleeping bodies still take part)
+       a_awake = a_dyn && !sleeping (warm-start notion: a sleeping body never got nor gave an old impulse) */
     bool a_dyn, b_dyn;
     bool a_awake, b_awake;
     Vec3 ax_a[AX_DIM];
     Vec3 ax_b[AX_DIM];
-    Vec3 arm_a; /* 体坐标锚点转到世界后的力臂（未按动态性过滤） */
+    Vec3 arm_a; /* lever arm of the body-space anchor rotated to world (not filtered by dynamicness) */
     Vec3 arm_b;
     Vec3 world_a;
     Vec3 world_b;
@@ -443,7 +444,7 @@ static void eval_joint_frame(PCoreBody *bodies, const PCoreJoint *j, JointFrame 
     }
     else
     {
-        /* 单端关节：local_anchor_b 直接就是世界坐标 */
+        /* Single-ended joint: local_anchor_b is already a world position */
         f->world_b = j->local_anchor_b;
     }
 }
@@ -457,7 +458,7 @@ void pcore_joint_warm_start(PCoreBody *bodies, PCoreJoint *j, double dt)
     eval_joint_frame(bodies, j, &fr);
     PCoreBody *a = fr.a;
     PCoreBody *b = fr.b;
-    bool a_dyn = fr.a_awake; /* 热启动：睡着的一侧不吃旧冲量 */
+    bool a_dyn = fr.a_awake; /* warm start: the sleeping side does not take the old impulse */
     bool b_dyn = fr.b_awake;
     const Vec3 *ax_a = fr.ax_a;
     const Vec3 *ax_b = fr.ax_b;
@@ -523,9 +524,10 @@ void pcore_joint_warm_start(PCoreBody *bodies, PCoreJoint *j, double dt)
     }
     }
 
-    /* 线性部分必须带上力臂的角向项（cross(r, imp)），否则等于丢了一半角动量：
-       布娃娃这种多刚体组装会立刻被注入能量飞出去——这个坑实测踩过。
-       轴向的电机/限位冲量是纯力矩，单独加在 ang_imp 上。 */
+    /* The linear part must carry the lever-arm angular term (cross(r, imp)), otherwise half the angular
+       momentum is dropped: a multi-body assembly like a ragdoll instantly gets energy injected and flies
+       apart - this trap was hit for real. Axial motor/limit impulses are pure torques, added separately
+       through ang_imp. */
     if (a_dyn)
     {
         a->mom = v3_sub(a->mom, imp);
@@ -550,8 +552,8 @@ double pcore_joint_solve_velocity(PCoreBody *bodies, PCoreJoint *j, double dt)
     bool b_dyn = fr.b_dyn;
     if (!a_dyn && !b_dyn)
         return 0.0;
-    /* 两侧都是"静态或已休眠"就整条关节跳过：休眠岛的唤醒由 island_wake_pass 在
-       求解器之前统一处理，关节不能再把睡着的一侧拉起来。 */
+    /* If both sides are "static or asleep", skip the whole joint: island wake-up is handled
+       uniformly by island_wake_pass before the solver, so a joint must not wake a sleeping side. */
     if (!fr.a_awake && !fr.b_awake)
         return 0.0;
     const Vec3 *ax_a = fr.ax_a;
@@ -578,7 +580,7 @@ void pcore_joint_solve_position(PCoreBody *bodies, const PCoreJoint *j)
 {
     if (!j || !j->active)
         return;
-    /* 同 solve_velocity：两侧都睡着（或静态）就别动它们 */
+    /* Same as solve_velocity: both sides asleep (or static) means leave them alone */
     {
         const PCoreBody *ja = &bodies[j->body_a];
         const PCoreBody *jb = (j->body_b >= 0) ? &bodies[j->body_b] : NULL;
@@ -597,13 +599,13 @@ void pcore_joint_solve_position(PCoreBody *bodies, const PCoreJoint *j)
     bool b_dyn = fr.b_dyn;
     if (!a_dyn && !b_dyn)
         return;
-    /* 两侧都是"静态或已休眠"就整条关节跳过：休眠岛的唤醒由 island_wake_pass 在
-       求解器之前统一处理，关节不能再把睡着的一侧拉起来。 */
+    /* If both sides are "static or asleep", skip the whole joint: island wake-up is handled
+       uniformly by island_wake_pass before the solver, so a joint must not wake a sleeping side. */
     if (!fr.a_awake && !fr.b_awake)
         return;
     const Vec3 *ax_a = fr.ax_a;
     const Vec3 *ax_b = fr.ax_b;
-    /* 位置层只用世界锚点算误差，不需要力矩臂 */
+    /* The position stage needs only the world anchors for the error; no lever arms */
     Vec3 world_a = fr.world_a, world_b = fr.world_b;
     Vec3 diff = v3_sub(world_b, world_a);
     Vec3 corr = {0, 0, 0};
@@ -631,7 +633,7 @@ void pcore_joint_solve_position(PCoreBody *bodies, const PCoreJoint *j)
         double along = v3_dot(diff, rail);
         Vec3 perp_err = v3_sub(diff, v3_scale(rail, along));
         corr = v3_scale(perp_err, PCORE_JOINT_POS_BETA);
-        // 滑块行程限位位置纠偏
+        // Slider travel limit position correction
         if (j->enable_limit && j->lower_limit <= j->upper_limit)
         {
             double limit_err = 0.0;
@@ -662,7 +664,7 @@ void pcore_joint_solve_position(PCoreBody *bodies, const PCoreJoint *j)
         Vec3 ha = v3_norm(dir_local_to_world(ax_a, j->data.hinge.local_axis_a));
         Vec3 hb = b ? v3_norm(dir_local_to_world(ax_b, j->data.hinge.local_axis_b)) : v3_norm(j->data.hinge.local_axis_b);
         Vec3 axis_err = v3_cross(ha, hb);
-        // 铰链角度限位位置纠偏
+        // Hinge angular limit position correction
         if (j->enable_limit && j->lower_limit <= j->upper_limit)
         {
             double angle = compute_hinge_angle(b, ax_a, ax_b, j);
@@ -711,17 +713,18 @@ void pcore_joint_solve_position(PCoreBody *bodies, const PCoreJoint *j)
     }
     else if (j->type == PCORE_JOINT_SLIDER && !b && a_dyn)
     {
-        /* 单端滑块：锁定**全部 3 个**旋转自由度。
-           只对 rail 一根轴做叉乘误差只能锁 1 个自由度，滑块还能绕 rail 自转、
-           以及绕两个横向轴摆——那正是"滑块装上去却是歪的"的来源。
-           这里用创建时记下的正交参考基，对三根轴各做一次叉乘误差，和双体分支同构。 */
+        /* Single-ended slider: lock **all 3** rotational DOFs.
+           A cross error on the rail axis alone pins just 1 DOF - the slider could still spin about the
+           rail and tilt about both lateral axes, which is exactly what makes a mounted slider come out
+           crooked. Use the orthonormal reference basis recorded at creation, one cross error per axis,
+           mirroring the two-body branch. */
         Vec3 n_world = v3_norm(j->data.slider.local_axis_b);
         Vec3 r_world = v3_norm(j->data.slider.local_ref_b);
         Vec3 n_a = v3_norm(dir_local_to_world(ax_a, j->data.slider.local_axis_a));
         Vec3 r_a = v3_norm(dir_local_to_world(ax_a, j->data.slider.local_ref_a));
         Vec3 t_n = v3_cross(n_a, n_world);
         Vec3 t_r = v3_cross(r_a, r_world);
-        /* 第三根轴由前两根叉乘得到（保证误差项总是三维正交基，不会漏自由度） */
+        /* Third axis = cross of the first two (the error term stays a full 3D orthonormal basis, no DOF missed) */
         Vec3 b_n = v3_cross(n_a, r_a);
         Vec3 b_w = v3_cross(n_world, r_world);
         Vec3 t_b = v3_cross(b_n, b_w);

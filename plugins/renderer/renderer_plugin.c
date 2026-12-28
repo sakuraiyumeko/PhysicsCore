@@ -11,8 +11,8 @@ static HDC g_hdc = NULL;
 static HGLRC g_hrc = NULL;
 static bool g_open = false;
 
-/* 键盘状态必须靠窗口消息维护：GetAsyncKeyState 在某些环境下（不同输入队列 /
-   注入输入）永远返回 0，拿它轮询会发生“按键完全没反应”。 */
+/* Keyboard state must be maintained from window messages: in some environments (different input
+   queue / injected input) GetAsyncKeyState always returns 0, so polling it gives "keys do nothing at all". */
 static bool g_key_down[256];
 
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -25,7 +25,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if (msg == WM_KILLFOCUS || msg == WM_ACTIVATEAPP) {
-        /* 失焦时按住的键收不到 KEYUP，必须主动清掉，否则会“卡键” */
+        /* A key held while focus is lost never gets its KEYUP, so clear it actively or it stays stuck down */
         if (msg == WM_KILLFOCUS || wp == 0)
             memset(g_key_down, 0, sizeof(g_key_down));
         return 0;
@@ -118,7 +118,7 @@ static void r_draw_body(const RenderBodyDesc* b) {
 
         gluDeleteQuadric(q);
     } else if (b->shape == 4 && b->points && b->edge_count > 0) {
-        /* 凸包：只画棱和顶点，颜色高亮一下，和盒子区分开 */
+        /* Convex hull: draw only edges and vertices, brighter colour so it reads differently from a box */
         glColor3f(b->color[COL_R], b->color[COL_G], b->color[COL_B]);
         glBegin(GL_LINES);
         for (int e = 0; e < b->edge_count; ++e) {
@@ -158,7 +158,7 @@ static void r_draw_body(const RenderBodyDesc* b) {
 static void r_end_frame(void) { SwapBuffers(g_hdc); }
 static bool r_is_key(int vk) {
     if (vk >= 0 && vk < 256 && g_key_down[vk]) return true;
-    /* 消息通道失效时退到轮询，两边任一为准 */
+    /* Fall back to polling when the message path fails, either source counting as pressed */
     return (GetAsyncKeyState(vk) & 0x8000) != 0;
 }
 
@@ -181,7 +181,7 @@ static bool on_load(BaseHost* host) {
     wglMakeCurrent(g_hdc, g_hrc);
     glEnable(GL_DEPTH_TEST);
 
-    /* 启动就把焦点拿到手，不然一启动按键就是死的 */
+    /* Grab focus at startup, otherwise keys are dead the moment it launches */
     ShowWindow(g_hwnd, SW_SHOW);
     SetForegroundWindow(g_hwnd);
     SetFocus(g_hwnd);

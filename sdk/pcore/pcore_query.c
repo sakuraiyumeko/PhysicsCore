@@ -41,9 +41,10 @@ bool pcore_world_raycast(const PCoreWorld *w, Vec3 origin, Vec3 dir, double max_
         }
     }
 
-    /* 刚体部分走 DBVT（O(log N) + 精确形状求交）。
-       DBVT 与线性扫描给出**完全等价**的结果：胖盒只剪枝，t 的比较语义
-       （更近才换、相等时保留下标更小者）与线性扫描一致；树不可用时退回全表扫。 */
+    /* Bodies go through the DBVT (O(log N) + exact shape intersection).
+       The DBVT gives **exactly equivalent** results to a linear scan: fat boxes only prune, and the t
+       comparison semantics (replace only when closer, keep the lower index on ties) match the scan;
+       when the tree is unusable we fall back to scanning the whole table. */
     int hit_body = -1;
     double t_hit = 0.0;
     Vec3 n_hit = {0.0, 1.0, 0.0};
@@ -62,7 +63,7 @@ bool pcore_world_raycast(const PCoreWorld *w, Vec3 origin, Vec3 dir, double max_
     }
     else if (!pcore_world_dbvt_usable(w))
     {
-        /* 树不可用（节点池溢出 / 空树）：退回原来的线性扫描，语义逐项一致 */
+        /* Tree unusable (node pool overflow / empty tree): fall back to the linear scan, semantics item-for-item identical */
         for (int i = 0; i < w->body_count; ++i)
         {
             const PCoreBody *b = &w->bodies[i];

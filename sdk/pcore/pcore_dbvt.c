@@ -7,20 +7,24 @@
 #include "pcore_shape.h"
 
 /* ============================================================================
-   动态包围盒树（DBVT）—— 只服务全局空间查询
+   Dynamic bounding volume tree (DBVT) -- serves global spatial queries only
 
-   宽相仍然是持久化 SAP：改宽相的枚举顺序就会改同层流形的 PGS 次序，那是
-   "逐位可复现"红线的命门。这棵树**不参与**窄相配对，只用来把
-   pcore_world_raycast / overlap_sphere / overlap_aabb 从 O(N) 降到 O(log N)。
+   The broad phase is still a persistent SAP: changing the broad-phase enumeration order would
+   change the per-manifold PGS order within a layer, and that is the crux of the "bit-for-bit
+   reproducible" red line. This tree does **not** take part in narrow-phase pairing; it only takes
+   pcore_world_raycast / overlap_sphere / overlap_aabb from O(N) down to O(log N).
 
-   三个设计要点：
-   1. **胖包围盒**：真实 AABB 只要还在 fat 盒内就不动树。静止/微动刚体零重构；
-   2. **定长池 + 空闲链表**：2N 个节点值内嵌在 PCoreWorld 里，全程零 malloc/free；
-   3. **AVL 式旋转平衡**：按表面积启发式选兄弟，回溯时重算高度并旋转，
-      按顺序插一列垂直堆叠也不会退化成链表。
+   Three design points:
+   1. **Fat AABBs**: leave the tree alone while the real AABB still fits the fat box. Resting /
+      barely moving bodies cost zero refits;
+   2. **Fixed-size pool + free list**: 2N node slots are embedded in PCoreWorld, zero malloc/free
+      throughout;
+   3. **AVL-style rotation balancing**: pick the sibling by the surface-area heuristic, recompute
+      heights and rotate on the way back up, so inserting a column of vertically stacked bodies in
+      order does not degenerate into a linked list.
 
-   节点约定：parent/left/right 一律是节点下标（-1 = 无）；刚体下标单独放 body，
-             叶的 body >= 0，内部节点 body == -1。
+   Node convention: parent/left/right are always node indices (-1 = none); the body index is kept
+                    separately in body -- leaves have body >= 0, internal nodes body == -1.
    ============================================================================ */
 
 #define DBVT_NULL (-1)
@@ -94,18 +98,19 @@ static void dbvt_reparent(PCoreWorldDBVT *t, int old_child, int new_child)
         t->nodes[p].right = new_child;
 }
 
-/* AVL 式旋转：把 i 的子树调平，返回新的子树根。 */
+/* AVL-style rotation: rebalance i's subtree, return the new subtree root. */
 static int dbvt_rotate(PCoreWorldDBVT *t, int i)
 {
     PCoreDBVTNode *ni = &t->nodes[i];
     int l = ni->left;
     int r = ni->right;
     if (l == DBVT_NULL || r == DBVT_NULL)
-        return i; /* 叶节点或半空节点不参与旋转 */
+        return i; /* leaf or half-empty nodes do not rotate */
     int hl = t->nodes[l].height;
     int hr = t->nodes[r].height;
-    /* 关键：重的那一侧如果是**叶节点**就绝不能旋 —— 叶没有子节点，把它转上来会让
-       内部节点失去一侧孩子（历史上就是这里把树转坏，导致多个叶指向同一个刚体）。 */
+    /* Critical: never rotate when the heavy side is a **leaf** -- a leaf has no children, so
+       pulling it up leaves the internal node missing one of its children (this is exactly where the
+       tree got corrupted historically, making several leaves point at the same body). */
     if (hl < hr - 1 && !dbvt_leaf(&t->nodes[r]))
     {
         int nr_idx = r;
@@ -144,10 +149,10 @@ static int dbvt_alloc_node(PCoreWorldDBVT *t)
     int idx = t->free_head;
     if (idx == DBVT_NULL)
     {
-        t->overflowed = true; /* 池满：查询退回线性扫描，绝不漏结果 */
+        t->overflowed = true; /* pool exhausted: queries fall back to linear scan, never miss a result */
         return DBVT_NULL;
     }
-    t->free_head = t->nodes[idx].right; /* 空闲链用 right 串下一个空槽 */
+    t->free_head = t->nodes[idx].right; /* the free list chains the next empty slot through right */
     PCoreDBVTNode *n = &t->nodes[idx];
     memset(n, 0, sizeof(*n));
     n->parent = DBVT_NULL;
@@ -202,7 +207,7 @@ static void dbvt_insert_leaf(PCoreWorldDBVT *t, int leaf, const PCoreAABB *fat)
         t->nodes[leaf].parent = DBVT_NULL;
         return;
     }
-    /* 表面积启发式：每层选"合并后表面积增量"更小的孩子下探 */
+    /* Surface-area heuristic: at each level descend into the child whose merged-area increase is smaller */
     int idx = t->root;
     while (!dbvt_leaf(&t->nodes[idx]))
     {
@@ -232,7 +237,7 @@ static void dbvt_insert_leaf(PCoreWorldDBVT *t, int leaf, const PCoreAABB *fat)
     else
         t->nodes[old_parent].right = parent;
 
-    /* 回溯：重算高度并平衡 */
+    /* Walk back up: recompute heights and rebalance */
     int cur = parent;
     while (cur != DBVT_NULL)
     {
@@ -321,7 +326,7 @@ void pcore_world_dbvt_sync(PCoreWorld *w)
             dbvt_insert_body(w, i);
             continue;
         }
-        /* 真实 AABB 还在胖盒里就什么都不做：静止/微动刚体零重构 */
+        /* Do nothing while the real AABB is still inside the fat box: resting / barely moving bodies cost zero refits */
         const PCoreAABB *fat = &w->dbvt.nodes[w->dbvt.leaf_of[i]].fat;
         if (!dbvt_contains(fat, &b->aabb))
         {
@@ -338,9 +343,9 @@ bool pcore_world_dbvt_usable(const PCoreWorld *w)
     return w->dbvt.live_nodes > 0;
 }
 
-/* ---------- 精确查询（胖盒只用来剪枝，命中与否仍由真实几何决定） ---------- */
+/* ---------- Exact queries (fat boxes only prune; the real geometry decides a hit) ---------- */
 
-/* slab 测试：dir 必须是单位向量，t 即世界距离。返回 false = 不相交。 */
+/* Slab test: dir must be a unit vector, so t is the world distance. false = no intersection. */
 static inline bool dbvt_ray_slab(const PCoreAABB *box, Vec3 orig, Vec3 dir, double max_t, double *out_enter)
 {
     double t_enter = 0.0;
@@ -412,7 +417,8 @@ bool pcore_world_dbvt_raycast(const PCoreWorld *w, Vec3 origin, Vec3 dir, double
             Vec3 nrm = {0.0, 1.0, 0.0};
             if (pcore_shape_raycast(b, origin, dir, best, &t, &nrm))
             {
-                /* 与线性扫描严格同序：更近才换；完全相等时保留下标更小的那个 */
+                /* Strictly the same order as the linear scan: swap only when nearer; on an exact
+                   tie keep the smaller index */
                 if (t < best || (t == best && (best_body < 0 || body < best_body)))
                 {
                     best = t;
@@ -429,7 +435,8 @@ bool pcore_world_dbvt_raycast(const PCoreWorld *w, Vec3 origin, Vec3 dir, double
         double el = 0.0, er = 0.0;
         bool hl = dbvt_ray_slab(&w->dbvt.nodes[l].fat, origin, dir, best, &el);
         bool hr = dbvt_ray_slab(&w->dbvt.nodes[r].fat, origin, dir, best, &er);
-        /* 先压远的，近的后压 -> 近的先弹出（配合 best_t 收缩剪枝最有效） */
+        /* Push the far one first, the near one last -> the near one pops first (pairs best with
+           the shrinking best_t pruning) */
         if (hl && hr)
         {
             if (el <= er)
@@ -472,8 +479,8 @@ bool pcore_world_dbvt_raycast(const PCoreWorld *w, Vec3 origin, Vec3 dir, double
     return true;
 }
 
-/* 把命中下标排成升序：线性扫描天然是按下标顺序给出的，
-   调用方（尤其测试里的暴力对拍）依赖这个顺序。 */
+/* Sort the hit indices ascending: the linear scan naturally emits them in index order, and
+   callers (especially the brute-force cross-checks in tests) rely on that order. */
 static void dbvt_sort_ids(int *ids, int count)
 {
     for (int i = 1; i < count; ++i)
@@ -546,7 +553,7 @@ int pcore_world_dbvt_overlap_aabb(const PCoreWorld *w, PCoreAABB box, uint32_t l
             if (body < 0 || body >= w->body_count || count >= max_results)
                 continue;
             const PCoreBody *b = &w->bodies[body];
-            /* 真实 AABB 复核：胖盒只负责剪枝，结果集与线性扫描逐项一致 */
+            /* Real AABB recheck: the fat box only prunes; the result set matches the linear scan item for item */
             if (!b->active || (b->category_bits & layer_mask) == 0)
                 continue;
             if (dbvt_overlaps(&b->aabb, &box))

@@ -3,118 +3,129 @@
 #include "pcore_integrator.h"
 #include "pcore_platform.h"
 #include "pcore_types.h"
-/* 单步七个子阶段的耗时（微秒）。enabled=0 时这些字段恒为 0。 */
+/* Per-substage timing of one step (microseconds). These fields stay 0 while enabled=0. */
 typedef struct
 {
     int enabled;
-    double t_gravity;     /* 阶段 A：引力场 Yoshida 辛积分 */
-    double t_integrate;   /* 阶段 B：单刚体闭式积分 + CCD + AABB */
-    double t_broadphase;  /* 持久化 SAP 维护与配对筛选 */
-    double t_narrowphase; /* 窄相检测 + 持久流形刷新/剪枝 */
-    double t_vel_solver;  /* 热启动 + 速度约束迭代 + 关节速度 */
-    double t_pos_solver;  /* Split Impulse 迭代 + 关节位置 */
-    double t_sleep;       /* 支撑传播与休眠状态更新 */
+    double t_gravity;     /* stage A: gravity-field Yoshida symplectic integrator */
+    double t_integrate;   /* stage B: single-body closed-form integration + CCD + AABB */
+    double t_broadphase;  /* persistent SAP maintenance and pair filtering */
+    double t_narrowphase; /* narrowphase detection + persistent manifold refresh/prune */
+    double t_vel_solver;  /* warm start + velocity constraint iterations + joints */
+    double t_pos_solver;  /* Split Impulse iterations + joint positions */
+    double t_sleep;       /* support propagation and sleep-state update */
 } PCoreStepStats;
 
 /* ============================================================================
-   世界状态按职责分组为三个**值内嵌**子结构体（零额外分配、零额外访存：
-   编译期就是同一块连续内存，只是名字分了三层）。
-   拆出来是为了让七大子阶段的读写边界在类型上显式可见：
-   接触池只被窄相/求解器碰，岛求解器只被建岛/求解/睡眠碰，SAP 只被宽相碰。
+   World state is grouped by responsibility into three **value-embedded** substructs
+   (zero extra allocation, zero extra memory traffic: at compile time it is the same
+   contiguous block of memory, just named in three layers).
+   Split out so the read/write boundary of the seven substages is explicit in the types:
+   contact pool is touched only by narrowphase/solver, island solver only by
+   build/solve/sleep, SAP only by broadphase.
    ============================================================================ */
 
-/* 接触池：持久流形 + 冷数据锚点 + 哈希/复选 + 分离轴缓存 + 求解预计算块 */
+/* Contact pool: persistent manifolds + cold anchor data + hash/seen flags + separation-axis cache + solver precompute blocks */
 typedef struct
 {
     PCoreManifold pool[PCORE_MAX_BODIES * PCORE_MANIFOLD_POOL_MULT];
-    /* 池首指针。`w->manifolds[i]` 的既有写法保留，指向 pool。 */
+    /* Head pointer of the pool. The existing `w->manifolds[i]` spelling is kept and points at pool. */
     PCoreManifold *manifolds;
-    int count; /* 池中活跃流形数（= 对外可见的流形数） */
-    /* 接触池溢出的累计次数：静默丢弃流形是最难查的一类"鬼穿模"，
-       留一个可观测计数器，调用方可以据此把 PCORE_MANIFOLD_POOL_MULT 调大。 */
+    int count; /* active manifolds in the pool (= the manifold count visible outside) */
+    /* Cumulative contact-pool overflows: silently dropping manifolds is the nastiest
+       class of "ghost tunnelling"; keep an observable counter so the caller can raise
+       PCORE_MANIFOLD_POOL_MULT because of it. */
     long overflow_count;
-    /* 与 pool 一一对应的冷数据（跨帧锚点）。求解器热循环完全不碰它，
-       但 compact / remove_body 压缩槽位时必须同步搬移，否则锚点错位。 */
+    /* Cold data (cross-frame anchors), 1:1 with pool. The solver hot loop never touches
+       it, but compact / remove_body must move it in step when slots are compacted,
+       otherwise the anchors desync. */
     PCoreManifoldMeta meta[PCORE_MAX_BODIES * PCORE_MANIFOLD_POOL_MULT];
-    int hash[PCORE_MANIFOLD_HASH_BUCKETS]; /* 开放寻址，值是池下标，-1 空 */
+    int hash[PCORE_MANIFOLD_HASH_BUCKETS]; /* open addressing, value is a pool slot, -1 = empty */
     unsigned char seen[PCORE_MAX_BODIES * PCORE_MANIFOLD_POOL_MULT];
-    /* 接触点预计算块：按 [流形池槽位 * 4 + 点下标] 1:1 对应 pool，
-       只在速度迭代前填一次，迭代内层纯标量读。 */
+    /* Contact-point precompute block: indexed as [manifold pool slot * 4 + point index],
+       1:1 with pool. Filled once before the velocity iterations; the iteration inner
+       loop is pure scalar reads. */
     PCoreContactCache cache[PCORE_MAX_BODIES * PCORE_MANIFOLD_POOL_MULT * PCORE_MAX_MANIFOLD_POINTS];
-    /* 窄相分离轴缓存（独立开放寻址表，不占用池的计数） */
+    /* Narrowphase separation-axis cache (separate open-addressed table, consumes no pool slots) */
     PCoreSepAxisEntry sep[PCORE_SEP_CACHE_BUCKETS];
     int sep_stamp;
 } PCoreContactPool;
 
-/* 岛求解器：分层 / 求解顺序 / 并查集岛 / 残差与早退 / 逆惯量缓存 / 睡眠接地审计 */
+/* Island solver: layering / solve order / union-find islands / residual & early exit / inverse-inertia cache / sleep grounding audit */
 typedef struct
 {
-    /* 冲击传播用的层号与求解顺序 */
+    /* Layer numbers and solve order used by shock propagation */
     int layer[PCORE_MAX_BODIES];
-    int layer_head[PCORE_MAX_BODIES + 1];        /* BFS 邻接链表头（按刚体索引） */
-    int layer_next[PCORE_MANIFOLD_POOL_CAP * 2]; /* 邻接链表：每条流形两端各一个节点 */
-    int layer_queue[PCORE_MAX_BODIES];           /* BFS 队列 */
-    int solve_order[PCORE_MANIFOLD_POOL_CAP];    /* 只含"至少一侧清醒"的流形 */
-    int solve_count;                             /* solve_order 的有效长度 */
-    unsigned char solve_iter[PCORE_MANIFOLD_POOL_CAP];  /* 该流形参与的迭代轮数（按岛） */
-    unsigned char solve_shock[PCORE_MANIFOLD_POOL_CAP]; /* 该流形参与的冲击传播遍数（按岛） */
-    int solve_root[PCORE_MANIFOLD_POOL_CAP];            /* 该流形所属岛的根（残差归集用） */
-    /* 并查集模拟岛：1~3 刚体的小岛降迭代，大岛保默认；整岛同睡同醒。
-       parent/rank 是并查集本体（按体索引），其余按压实后的根索引。 */
+    int layer_head[PCORE_MAX_BODIES + 1];        /* BFS adjacency list head (indexed by body) */
+    int layer_next[PCORE_MANIFOLD_POOL_CAP * 2]; /* adjacency list: one node per manifold end */
+    int layer_queue[PCORE_MAX_BODIES];           /* BFS queue */
+    int solve_order[PCORE_MANIFOLD_POOL_CAP];    /* only manifolds with "at least one awake side" */
+    int solve_count;                             /* valid length of solve_order */
+    unsigned char solve_iter[PCORE_MANIFOLD_POOL_CAP];  /* iteration rounds this manifold joins (per island) */
+    unsigned char solve_shock[PCORE_MANIFOLD_POOL_CAP]; /* shock passes this manifold joins (per island) */
+    int solve_root[PCORE_MANIFOLD_POOL_CAP];            /* root of this manifold's island (residual gathering) */
+    /* Union-find simulation islands: 1~3-body islands get fewer iterations, large islands
+       keep the default; the whole island sleeps and wakes together.
+       parent/rank are the union-find itself (body-indexed); the rest are root-indexed. */
     int parent[PCORE_MAX_BODIES];
     int rank[PCORE_MAX_BODIES];
-    int root[PCORE_MAX_BODIES];      /* 每个刚体所属岛的根 */
-    int size[PCORE_MAX_BODIES];      /* 每个根的动态刚体数 */
-    int max_layer[PCORE_MAX_BODIES]; /* 每个根的最大拓扑层数 */
+    int root[PCORE_MAX_BODIES];      /* island root each body belongs to */
+    int size[PCORE_MAX_BODIES];      /* dynamic body count of each root */
+    int max_layer[PCORE_MAX_BODIES]; /* max topological layer of each root */
     int iter_limit[PCORE_MAX_BODIES];
     int shock_limit[PCORE_MAX_BODIES];
-    unsigned char sleep_ok[PCORE_MAX_BODIES]; /* 每个根：成员是否都达到入睡条件 */
+    unsigned char sleep_ok[PCORE_MAX_BODIES]; /* per root: did every member meet the sleep condition */
     int island_count;
-    /* 关节岛归属：单端（动态↔静态锚点）关节不对静态体做 union，
-       否则一块共享地面会把整世界粘成一个岛。 */
+    /* Joint -> island ownership: single-ended (dynamic<->static anchor) joints never union
+       the static body, otherwise one shared ground glues the whole world into one island. */
     int joint_root[PCORE_MAX_JOINTS];
-    /* 紧凑的岛根列表：清残差/统计收敛只遍历这些根，不扫全体刚体 */
+    /* Compact island-root list: clearing residuals / measuring convergence walks only these roots, never all bodies */
     int roots[PCORE_MAX_BODIES];
     int root_count;
-    int has_joint[PCORE_MAX_BODIES];   /* 岛内有活跃关节约束 */
-    int has_drive[PCORE_MAX_BODIES];   /* 岛内有软弹簧或活跃电机（早退要更严） */
-    double max_delta[PCORE_MAX_BODIES];/* 本轮所有约束冲量修正的最大绝对值 */
-    int quiet_streak[PCORE_MAX_BODIES];/* 连续安静轮数 */
-    unsigned char converged[PCORE_MAX_BODIES]; /* 本步已收敛，可跳过剩余轮次 */
-    double max_pen[PCORE_MAX_BODIES];  /* 步首最大有效穿透 */
-    int skip_manifold_solves;          /* 统计：本步因早退跳过的流形求解次数 */
-    /* 支撑图标记：每帧重置后由流形/关节填。放世界结构体里是为了省掉栈上
-       每帧一次 memset + 保证大刚体数下不爆线程栈。 */
+    int has_joint[PCORE_MAX_BODIES];   /* island holds active joint constraints */
+    int has_drive[PCORE_MAX_BODIES];   /* island holds a soft spring or active motor (early exit must be stricter) */
+    double max_delta[PCORE_MAX_BODIES];/* max absolute impulse correction over all constraints this round */
+    int quiet_streak[PCORE_MAX_BODIES];/* consecutive quiet rounds */
+    unsigned char converged[PCORE_MAX_BODIES]; /* converged this step, remaining rounds can be skipped */
+    double max_pen[PCORE_MAX_BODIES];  /* max effective penetration at step start */
+    int skip_manifold_solves;          /* stats: manifold solves skipped this step by early exit */
+    /* Support-graph flags: reset every frame, then filled by manifolds/joints. Kept in the
+       world struct to save a per-frame stack memset + guarantee no thread-stack blowup at
+       large body counts. */
     bool has_support[PCORE_MAX_BODIES];
-    /* 速度求解器的世界逆惯量缓存（1:1 直接索引，和 PCoreBody 同下标） */
+    /* World inverse-inertia cache for the velocity solver (1:1 direct index, same index as PCoreBody) */
     PCoreSolverInertia inertia[PCORE_MAX_BODIES];
-    /* ---------- 睡眠接地审计（有根支撑可达性） ----------
-       只有沿接触/关节能连到接地点（静态刚体或无限平面）的岛才允许睡。
-       sleep_rooted 每帧重算，sleep_audit_dirty 由外部变更（删刚体/删关节/
-       改质量/改朝向）置位，让悬空岛在下一帧的首个求解阶段之前就被叫醒。 */
+    /* ---------- Sleep grounding audit (rooted-support reachability) ----------
+       Only islands that can reach a ground point (a static body or an infinite plane)
+       along contacts/joints may sleep. sleep_rooted is recomputed every frame;
+       sleep_audit_dirty is set by external changes (remove body / remove joint /
+       change mass / change rotation) so a stranded island is woken before the next
+       frame's first solve stage. */
     unsigned char sleep_rooted[PCORE_MAX_BODIES];
     bool sleep_audit_dirty;
-    long step_tick;         /* 步计数，用于周期巡检与"本帧是否审计过"戳 */
-    long sleep_audit_stamp; /* 最近一次审计的 step_tick，-1 表示从未审计 */
-    int sleep_queue[PCORE_MAX_BODIES];    /* 审计 BFS 队列（预分配，零动态分配） */
-    int joint_head[PCORE_MAX_BODIES];     /* 关节邻接链表头（按体索引） */
-    int joint_next[PCORE_MAX_JOINTS * 2]; /* 关节邻接链表：每根关节两端各一个节点 */
+    long step_tick;         /* step counter, used for periodic sweeps and the "audited this frame?" stamp */
+    long sleep_audit_stamp; /* step_tick of the last audit, -1 = never audited */
+    int sleep_queue[PCORE_MAX_BODIES];    /* audit BFS queue (preallocated, zero dynamic allocation) */
+    int joint_head[PCORE_MAX_BODIES];     /* joint adjacency list head (indexed by body) */
+    int joint_next[PCORE_MAX_JOINTS * 2]; /* joint adjacency list: one node per joint end */
 } PCoreIslandSolver;
 
-/* 动态包围盒树（DBVT），**只服务全局空间查询**（射线 / 球重叠 / AABB 重叠）。
-   宽相仍然是上面的持久化 SAP —— 不动宽相的枚举顺序，才能守住流形求解次序与
-   逐位可复现基线；DBVT 只是把查询从 O(N) 线性扫描降到 O(log N)。
+/* Dynamic bounding volume tree (DBVT), **serves global spatial queries only** (ray / sphere overlap / AABB overlap).
+   Broadphase is still the persistent SAP above: leaving broadphase enumeration order untouched
+   is the only way to keep manifold solve order and the bitwise-reproducible baseline; DBVT just
+   takes queries from an O(N) linear scan down to O(log N).
 
-   全部内存值内嵌在 PCoreWorld 里（2N 个节点 + 每个刚体一个叶下标），
-   空闲链表管理，步进与查询全程零 malloc/free。
+   All memory is value-embedded in PCoreWorld (2N nodes + one leaf slot per body), managed by a
+   free list; stepping and querying never call malloc/free.
 
-   节点约定：parent/left/right 一律是**节点下标**（-1 = 无），刚体下标单独放 body。
-   以前把"叶的刚体号"塞进 right_or_body 复用，结果旋转时很容易把体号当子节点下标去重排
-   （多个叶指向同一个刚体那种串味），宁可多花 4 字节也要把两者分开。
-     body >= 0  -> 叶节点，对应刚体下标
-     body == -1 -> 内部节点（left/right 都指向子节点）
-     height     -> AVL 式平衡用（叶为 0）
-     fat        -> 带 PCORE_DBVT_FAT_MARGIN 外扩的胖包围盒；真实 AABB 越出它才重插 */
+   Node convention: parent/left/right are always **node indices** (-1 = none); the body index
+   lives separately in body. It used to be packed into a reused right_or_body, and then a rotation
+   would happily treat a body index as a child-node index when rebalancing (that multi-leaf-pointing-
+   at-one-body mixup); better to spend 4 extra bytes and keep the two apart.
+     body >= 0  -> leaf node, holds the body index
+     body == -1 -> internal node (left/right both point at children)
+     height     -> AVL-style balancing value (0 for a leaf)
+     fat        -> fat AABB grown by PCORE_DBVT_FAT_MARGIN; only a real AABB escaping it forces a reinsert */
 typedef struct
 {
     PCoreAABB fat;
@@ -128,16 +139,17 @@ typedef struct
 typedef struct
 {
     PCoreDBVTNode nodes[2 * PCORE_MAX_BODIES];
-    int leaf_of[PCORE_MAX_BODIES]; /* 每个刚体的叶节点下标，-1 = 不在树里 */
-    int free_head;                 /* 空闲链表头，-1 = 空 */
+    int leaf_of[PCORE_MAX_BODIES]; /* leaf node index per body, -1 = not in the tree */
+    int free_head;                 /* free list head, -1 = empty */
     int root;
     int live_nodes;
-    /* 节点池满了（刚体数超过 PCORE_MAX_BODIES 的 2N 约束）：置位后所有查询
-       无条件退回线性扫描，宁可慢也绝不漏结果。 */
+    /* Node pool exhausted (body count breaks the 2N bound of PCORE_MAX_BODIES): once set,
+       every query falls back unconditionally to a linear scan; slower, but never misses a
+       result. */
     bool overflowed;
 } PCoreWorldDBVT;
 
-/* 宽相：持久化 SAP。索引数组跨帧复用，靠插入排序吃到帧间连贯性。 */
+/* Broadphase: persistent SAP. The index array is reused across frames; insertion sort cashes in frame-to-frame coherence. */
 typedef struct
 {
     int indices[PCORE_MAX_BODIES];
@@ -147,11 +159,11 @@ typedef struct
 
 typedef struct PCoreWorld
 {
-    /* 平台服务：内存分配器与时钟钩子。world_init 必须保留它们（只重置世界内容）。 */
+    /* Platform services: memory allocator and clock hook. world_init must preserve them (it resets world content only). */
     PCoreAllocator allocator;
     PCoreClockHook clock_hook;
     void *clock_ctx;
-    /* 当前积分器策略（匀强重力 / 平滑保守力场），由引力子系统切换 */
+    /* Current integrator policy (uniform gravity / smooth conservative field), switched by the gravity subsystem */
     const PCoreIntegratorOps *integration;
     PCoreMaterial materials[PCORE_MAX_MATERIALS];
     PCorePairProp pair_table[PCORE_PAIR_TABLE_SIZE];
@@ -166,14 +178,14 @@ typedef struct PCoreWorld
     int joint_count;
     int free_joints[PCORE_MAX_JOINTS];
     int free_joint_count;
-    /* ---- 三个高内聚子状态（值内嵌，单次整块分配，零额外访存） ---- */
-    PCoreContactPool contacts;      /* 接触池 */
-    PCoreIslandSolver islands;      /* 岛求解器 + 睡眠审计 */
-    PCoreBroadphaseSAP sap;         /* 持久化 SAP（宽相，保持枚举顺序） */
-    PCoreWorldDBVT dbvt;            /* 查询加速树（只读路径用，不参与宽相） */
-    /* 单步性能剖析（默认关闭，关闭时代价只有一个 if） */
+    /* ---- three high-cohesion substates (value-embedded, one block allocation, zero extra memory traffic) ---- */
+    PCoreContactPool contacts;      /* contact pool */
+    PCoreIslandSolver islands;      /* island solver + sleep audit */
+    PCoreBroadphaseSAP sap;         /* persistent SAP (broadphase, keeps enumeration order) */
+    PCoreWorldDBVT dbvt;            /* query acceleration tree (read paths only, not part of broadphase) */
+    /* Per-step profiling (off by default; when off the cost is one if) */
     PCoreStepStats stats;
-    /* 平方反比引力源（可选，与标量 gravity 叠加使用） */
+    /* Inverse-square gravity sources (optional, summed on top of the scalar gravity) */
     PCoreGravitySource gravity_sources[PCORE_MAX_GRAVITY_SOURCES];
     int gravity_source_count;
     double gravity_softening;
@@ -191,13 +203,13 @@ int pcore_world_create_capsule_shape(PCoreWorld *w, double radius, double half_h
 int pcore_world_create_mesh_shape(PCoreWorld *w, const Vec3 *vertices, int vertex_count, const int *indices, int index_count);
 int pcore_world_create_convex_shape(PCoreWorld *w, const Vec3 *vertices, int vertex_count);
 int pcore_world_create_compound_shape(PCoreWorld *w, const int *child_shape_ids, const Vec3 *local_positions, const double *weights, int child_count);
-/* 带子形状朝向的重载：local_rotations 为 NULL 时等价于上一个入口（单位四元数） */
+/* Overload with per-child orientation: with local_rotations == NULL this equals the entry above (identity quaternion) */
 int pcore_world_create_compound_shape_ex(PCoreWorld *w, const int *child_shape_ids, const Vec3 *local_positions,
                                          const Quat *local_rotations, const double *weights, int child_count);
 bool pcore_world_destroy_shape(PCoreWorld *w, int shape_id);
-// World init 是完全重置：会停用所有刚体并释放形共享形状（包括凸包与复合体）。
-// 第一次使用前必须先把 PCoreWorld 整体清零（pcore_sdk_create_world 已经做了），
-// 否则它会去 free 形状表里的野指针。
+// World init is a full reset: it deactivates every body and releases shared shapes (convex hulls and compounds included).
+// PCoreWorld must be zeroed as a whole before first use (pcore_sdk_create_world already does that),
+// otherwise this will free wild pointers out of the shape table.
 void pcore_world_init(PCoreWorld *w, double gravity, double medium_density);
 void pcore_world_clear_shapes(PCoreWorld *w);
 int pcore_world_add_body_with_shape(PCoreWorld *w, int shape_id, Vec3 pos, double mass, int mat_id);
@@ -225,7 +237,7 @@ void pcore_world_apply_force(PCoreWorld *w, int body_id, Vec3 force, Vec3 contac
 void pcore_world_apply_torque(PCoreWorld *w, int body_id, Vec3 torque);
 void pcore_world_clear_forces(PCoreWorld *w);
 
-// 平方反比引力
+// Inverse-square gravity
 int  pcore_world_add_gravity_source(PCoreWorld *w, Vec3 pos, double mu);
 int  pcore_world_add_gravity_source_for_body(PCoreWorld *w, int body_id, double mu);
 void pcore_world_clear_gravity_sources(PCoreWorld *w);
@@ -234,17 +246,17 @@ void pcore_world_set_gravity_source_mu(PCoreWorld *w, int idx, double mu);
 void pcore_world_set_gravity_softening(PCoreWorld *w, double softening);
 void pcore_world_set_circular_orbit(PCoreWorld *w, int body_id, int source_idx);
 
-// 动态包围盒树（只服务空间查询，不参与宽相配对）
+// Dynamic bounding volume tree (serves spatial queries only, takes no part in broadphase pairing)
 void pcore_world_dbvt_reset(PCoreWorld *w);
-void pcore_world_dbvt_sync(PCoreWorld *w); /* 每步末：真实 AABB 越出胖盒的重插 */
-void pcore_world_dbvt_remove_body_hook(PCoreWorld *w, int body_id); /* remove_body 时摘叶 */
+void pcore_world_dbvt_sync(PCoreWorld *w); /* end of each step: reinsert bodies whose real AABB escaped the fat box */
+void pcore_world_dbvt_remove_body_hook(PCoreWorld *w, int body_id); /* detach the leaf on remove_body */
 bool pcore_world_dbvt_usable(const PCoreWorld *w);
 bool pcore_world_dbvt_raycast(const PCoreWorld *w, Vec3 origin, Vec3 dir, double max_dist, uint32_t layer_mask,
                               int *out_body, double *out_t, Vec3 *out_n);
 int pcore_world_dbvt_overlap_sphere(const PCoreWorld *w, Vec3 center, double radius, uint32_t layer_mask, int *out_ids,
                                     int max_results);
 int pcore_world_dbvt_overlap_aabb(const PCoreWorld *w, PCoreAABB box, uint32_t layer_mask, int *out_ids, int max_results);
-// 单步性能剖析开关（默认关闭）
+// Per-step profiling switch (off by default)
 void pcore_world_set_profiling(PCoreWorld *w, bool enable);
 void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations);
 #endif

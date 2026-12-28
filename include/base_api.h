@@ -20,9 +20,9 @@ typedef struct {
     BaseQuat rot;
     BaseVec3 half_ext;
     float color[3];
-    /* 凸包（shape == 4）才填：points 是 3 * point_count 的 xyz 流，
-       edges 是 2 * edge_count 的顶点索引对，点都在部件局部坐标里。
-       复合体会被拆成多条 RenderBodyDesc，每条已经是自己的世界位置。 */
+    /* Filled for convex hulls only (shape == 4): points is a 3 * point_count xyz stream,
+       edges is 2 * edge_count vertex index pairs, all points in part-local space.
+       A compound is split into several RenderBodyDesc, each already at its own world position. */
     const double* points;
     int point_count;
     const int* edges;

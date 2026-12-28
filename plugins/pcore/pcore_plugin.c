@@ -1,6 +1,6 @@
 #include "base_api.h"
 #include "pcore_api.h"
-#include "pcore_debug_draw.h" /* 纯函数线框棱表：不碰世界、不分配 */
+#include "pcore_debug_draw.h" /* pure-function edge table: no world access, no allocation */
 #include <math.h>
 #include <stddef.h>
 #include <string.h>
@@ -8,13 +8,13 @@
 #define PCORE_RENDER_MAX_PARTS 16
 
 /* ---------------------------------------------------------------------------
-   视图线框棱表缓存（**在渲染桥这一侧**，内核里一份都没有）
-   提交 3 之前棱表缓存在 PCoreWorld.debug_edges[] 里，渲染查询会反向写世界；
-   现在 pcore_debug_build_convex_edges() 是纯函数，这里按"顶点流指针"做一张小表：
-   同一个形状资产的顶点指针是稳定的，所以指针即键，命中就不必重算 O(n^4) 的面枚举。
+   View wireframe edge-table cache (**on the render-bridge side**, the kernel keeps none)
+   Before commit 3 the edge table lived in PCoreWorld.debug_edges[], so a render query wrote back into the world;
+   now that pcore_debug_build_convex_edges() is a pure function, keep a small table keyed by "vertex stream pointer":
+   a shape asset's vertex pointer is stable, so the pointer is the key and a hit skips the O(n^4) face enumeration.
    --------------------------------------------------------------------------- */
 #define EDGE_CACHE_SLOTS 64
-#define EDGE_MAX_PER_PART 128 /* 凸包顶点上限 24，棱最多 3F-6，128 足够 */
+#define EDGE_MAX_PER_PART 128 /* hull caps at 24 vertices, at most 3F-6 edges, 128 is plenty */
 
 typedef struct
 {
@@ -39,7 +39,7 @@ static const int *render_edges_for(const PCoreRenderPart *pr, int *out_edge_coun
             return g_edge_cache[i].edge_count > 0 ? g_edge_cache[i].edges : NULL;
         }
     }
-    /* 找空槽（首次遇到这个形状）；满了就覆盖第 0 槽，最坏只是多算一次 */
+    /* Find an empty slot (first time this shape shows up); if full, overwrite slot 0, worst case is one extra recompute */
     int slot = 0;
     for (int i = 0; i < EDGE_CACHE_SLOTS; ++i)
     {
@@ -74,7 +74,7 @@ static void quat_rotate(BaseQuat q, double x, double y, double z, double *out_x,
     *out_z = z + 2.0 * (qw * cz + ccz);
 }
 
-/* 复合体子部件按序号给色相，方便肉眼分辨是哪一块 */
+/* Hue per sub-part index for compounds, so the eye can tell which part is which */
 static void part_color(int part_idx, float out[3])
 {
     double h = fmod(0.08 + 0.17 * (double)part_idx, 1.0);
@@ -126,7 +126,7 @@ static int srv_get_render_bodies(RenderBodyDesc *out_buf, int max_count)
         int shape = 0;
         PCoreVec3 pos = {0, 0, 0}, ext = {0, 0, 0};
         PCoreQuat rot = {1, 0, 0, 0};
-        /* 已销毁回收的空槽位或静态 Mesh（shape == 3）跳过 */
+        /* Skip recycled empty slots and static Mesh bodies (shape == 3) */
         if (!pcore_sdk_get_body_render_data(w, i, &shape, &pos, &rot, &ext) || shape == 3)
             continue;
 
@@ -145,7 +145,7 @@ static int srv_get_render_bodies(RenderBodyDesc *out_buf, int max_count)
             dst->half_ext = (BaseVec3){pr->half_ext.x, pr->half_ext.y, pr->half_ext.z};
             dst->points = pr->points;
             dst->point_count = pr->point_count;
-            dst->edges = render_edges_for(pr, &dst->edge_count); /* 内核不再提供，这里现算 */
+            dst->edges = render_edges_for(pr, &dst->edge_count); /* the kernel no longer supplies it, compute it here */
 
             if (is_compound)
             {

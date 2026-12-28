@@ -1,4 +1,4 @@
-/* 平方反比引力：圆轨道、Kepler 第三定律、椭圆、八字三体 */
+/* Inverse-square gravity: circular orbit, Kepler's third law, ellipse, figure-eight 3-body */
 #include "pcore_api.h"
 #include <math.h>
 #include <stdio.h>
@@ -13,7 +13,7 @@ static void check(const char *name, int ok, const char *detail)
 
 static PCoreWorld *fresh_world(void)
 {
-    PCoreWorld *w = pcore_sdk_create_world(0.0, 0.0); /* 均匀重力关掉，只留平方反比 */
+    PCoreWorld *w = pcore_sdk_create_world(0.0, 0.0); /* uniform gravity off, keep inverse-square only */
     pcore_sdk_init_tables(w);
     for (int i = 0; i < 8; ++i)
         pcore_sdk_register_material(w, i, 0.2, 0.7, 0.0, 0.0, 0.0);
@@ -34,7 +34,7 @@ static double dist_to(PCoreVec3 p, PCoreVec3 c)
     return sqrt(dx * dx + dy * dy + dz * dz);
 }
 
-/* 圆轨道：半径应该基本不漂，且周期符合 T = 2π√(r³/μ) */
+/* Circular orbit: radius must barely drift and the period must match T = 2*pi*sqrt(r^3/mu) */
 static void test_circular_orbit(void)
 {
     const double mu = 40.0;
@@ -62,7 +62,7 @@ static void test_circular_orbit(void)
     snprintf(buf, sizeof(buf), "r∈[%.4f, %.4f] 起始 %.2f, 10 个周期", rmin, rmax, r0);
     check("圆轨道半径漂移 < 3%", (rmax - rmin) / r0 < 0.03 && rmin > r0 * 0.97, buf);
 
-    /* 周期：回到出发点附近的时间应该接近解析值 */
+    /* Period: the time to come back near the start must match the analytic value */
     double t = 0.0;
     int crossings = 0;
     PCoreVec3 prev = pos_of(w, body);
@@ -122,7 +122,7 @@ static void test_kepler_third_law(void)
     check("Kepler 第三定律 T ∝ r^1.5", measured > 0.0 && fabs(measured - analytic) / analytic < 0.02, buf);
 }
 
-/* 椭圆：从 r=4 处以 0.62 倍圆速度切向出发，轨道应被束缚在 a(1-e)..a(1+e) 里 */
+/* Ellipse: launch tangentially from r=4 at 0.62x circular speed; orbit must stay within a(1-e)..a(1+e) */
 static void test_elliptic_orbit(void)
 {
     const double mu = 40.0, r0 = 4.0;
@@ -131,13 +131,13 @@ static void test_elliptic_orbit(void)
     int body = pcore_sdk_add_sphere(w, (PCoreVec3){r0, 0, 0}, 0.1, 1.0, 0);
     pcore_sdk_set_collision_filter(w, body, 1u, 1u);
     pcore_sdk_set_circular_orbit(w, body, src);
-    /* 速度取 0.62 倍圆速度：出发点 r0 变成远地点（v < vc），
-       半长轴 a = 1/(2/r0 - v^2/mu)，e = r0/a - 1 */
+    /* 0.62x circular speed: start point r0 becomes apoapsis (v < vc),
+       semimajor a = 1/(2/r0 - v^2/mu), e = r0/a - 1 */
     pcore_sdk_set_momentum(w, body, (PCoreVec3){0.0, 0.0, -0.62 * sqrt(mu / r0) * 1.0});
 
     double v = 0.62 * sqrt(mu / r0);
     double a = 1.0 / (2.0 / r0 - v * v / mu);
-    double ecc = fabs(r0 / a - 1.0);   /* 出发点在远地点，所以是 r0/a - 1 */
+    double ecc = fabs(r0 / a - 1.0);   /* start point is apoapsis, hence r0/a - 1 */
     double peri = a * (1.0 - ecc), aph = a * (1.0 + ecc);
 
     double rmin = 1e9, rmax = -1e9;
@@ -156,11 +156,11 @@ static void test_elliptic_orbit(void)
     pcore_sdk_destroy_world(w);
 }
 
-/* 八字三体解（Chenciner-Montgomery）：三个等质量互相吸引 */
+/* Figure-eight 3-body solution (Chenciner-Montgomery): three equal masses attracting each other */
 static void test_figure_eight(void)
 {
-    const double s = 4.0;          /* 棍子放大 4 倍 */
-    const double mu = s * s * s;   /* 保持周期不变：mu = s^3 (G=m=1) */
+    const double s = 4.0;          /* scale the stick by 4x */
+    const double mu = s * s * s;   /* keep the period: mu = s^3 (G=m=1) */
     PCoreWorld *w = fresh_world();
     double base_p[3][2] = {{-0.97000436, 0.24308753}, {0.0, 0.0}, {0.97000436, -0.24308753}};
     double base_v[3][2] = {{0.4662036850, 0.4323657300}, {-0.93240737, -0.86473146}, {0.4662036850, 0.4323657300}};
@@ -168,7 +168,7 @@ static void test_figure_eight(void)
     for (int i = 0; i < 3; ++i)
     {
         ids[i] = pcore_sdk_add_sphere(w, (PCoreVec3){base_p[i][0] * s, base_p[i][1] * s, 0.0}, 0.10, 1.0, 0);
-        pcore_sdk_set_collision_filter(w, ids[i], 1u, 1u); /* 三个人互不碰撞，只看引力 */
+        pcore_sdk_set_collision_filter(w, ids[i], 1u, 1u); /* no body-body collision, gravity only */
         pcore_sdk_set_momentum(w, ids[i],
                                (PCoreVec3){base_v[i][0] * s, base_v[i][1] * s, 0.0});
         pcore_sdk_add_gravity_source_for_body(w, ids[i], mu);
@@ -214,7 +214,7 @@ static void test_figure_eight(void)
     pcore_sdk_destroy_world(w);
 }
 
-/* 正面砸向源：有 softening 才不该出 NaN */
+/* Head-on dive into the source: only softening keeps this NaN-free */
 static void test_softening(void)
 {
     PCoreWorld *w = fresh_world();
@@ -240,7 +240,7 @@ static void test_softening(void)
     pcore_sdk_destroy_world(w);
 }
 
-/* 有引力源时不能睡着（远地点速度很小） */
+/* Must not sleep while a gravity source acts (apoapsis speed is tiny) */
 static void test_no_sleep(void)
 {
     const double mu = 40.0, r0 = 6.0;

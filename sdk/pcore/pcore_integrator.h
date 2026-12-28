@@ -1,12 +1,13 @@
 #ifndef PCORE_INTEGRATOR_H
 #define PCORE_INTEGRATOR_H
 
-/* 积分器策略：把"保守力场 + 单刚体闭式解"的组合从主步进管线里抽出来。
+/* Integrator policy: pulls the "conservative force field + single-body closed form" combination out
+   of the main stepping pipeline.
 
-   背景：主循环里原先有三处硬编码的 `w->gravity_source_count > 0` 特判
-   （匀强重力要不要置 0、闭式解要不要推进位置、刚体允许不允许睡眠）。
-   现在改成两张静态策略表 + 一个 allow_sleep 标记，引力子系统增删源时
-   自动调用 pcore_integrator_select() 切换，主循环只查表。 */
+   Background: the main loop used to hard-code three `w->gravity_source_count > 0` special cases
+   (whether uniform gravity must be set to 0, whether the closed form advances position, whether bodies may sleep).
+   Now there are two static policy tables + an allow_sleep flag; when the gravity subsystem adds or
+   removes a source it calls pcore_integrator_select() to switch, and the main loop just looks up a table. */
 
 #include <stdbool.h>
 
@@ -14,23 +15,25 @@ struct PCoreWorld;
 
 typedef struct PCoreIntegratorOps
 {
-    const char *name; /* 只给人看（调试器里认表用），引擎逻辑不读它 */
-    /* 阶段 A：先把光滑保守力场推进 dt（匀强重力表里是空实现） */
+    const char *name; /* human-readable only (identifies the table in a debugger); engine logic never reads it */
+    /* Stage A: advance the smooth conservative force field by dt first (a no-op in the uniform-gravity table) */
     void (*field_step)(struct PCoreWorld *w, double dt);
-    /* 单刚体闭式解里还要再叠加的匀强重力（已由 field_step 处理过的表返回 0） */
+    /* Uniform gravity still to be added inside the single-body closed form (tables that already
+       handled it in field_step return 0) */
     double (*uniform_g)(const struct PCoreWorld *w);
-    /* 闭式解是否负责推进位置 */
+    /* Whether the closed form is responsible for advancing position */
     bool (*advance_position)(const struct PCoreWorld *w);
-    /* 这套积分器允许刚体睡眠吗（轨道运动不允许：远地点一睡轨道就冻死了） */
+    /* May bodies sleep under this integrator (not for orbital motion: sleeping at apoapsis freezes the orbit) */
     bool allow_sleep;
 } PCoreIntegratorOps;
 
-/* 匀强重力（默认策略）：重力进单刚体闭式解，无阶段 A，允许睡眠 */
+/* Uniform gravity (default policy): gravity goes into the single-body closed form, no stage A, sleeping allowed */
 extern const PCoreIntegratorOps pcore_integrator_uniform_ops;
-/* 平滑保守力场（平方反比引力源）：Yoshida 四阶辛积分单独推 dt，禁止睡眠 */
+/* Smooth conservative field (inverse-square gravity sources): a Yoshida fourth-order symplectic
+   integrator advances it on its own dt, sleeping forbidden */
 extern const PCoreIntegratorOps pcore_integrator_smooth_ops;
 
-/* 按引子系统的当前状态选表（有源 -> smooth，无源 -> uniform） */
+/* Pick the table from the gravity subsystem's current state (sources -> smooth, none -> uniform) */
 void pcore_integrator_select(struct PCoreWorld *w);
 
 #endif

@@ -4,9 +4,10 @@
 #include "pcore_math.h"
 
 
-/* 参与碰撞的两个物体的特征尺度：各自包围盒半尺寸最大分量之和。
-   极小几何体（毫米级）如果沿用 1e-5 的绝对容差，EPA 会立刻判定收敛并给出
-   粗得离谱的穿透量，所以容差和退化穿透量都按尺度缩放。 */
+/* Characteristic scale of the two colliding bodies: the sum of each one's largest bounding-box
+   half-extent. For tiny geometry (millimetre scale), keeping the absolute 1e-5 tolerance makes EPA
+   declare convergence immediately and return a grossly coarse penetration, so both the tolerance
+   and the degenerate-penetration floor scale with size. */
 static double body_char_scale(const PCoreBody *b)
 {
     double m = fmax(b->half_extents.x, fmax(b->half_extents.y, b->half_extents.z));
@@ -15,8 +16,9 @@ static double body_char_scale(const PCoreBody *b)
     return m;
 }
 
-/* 凸包的最小半尺寸（板厚方向），用**局部** AABB 算：旋转一块薄板时世界 AABB 会变厚，
-   但板厚没变。射线步进的采样间距靠它定，所以不能拿最大分量。 */
+/* Minimum half-extent of the hull (the plate-thickness direction), computed from the **local** AABB:
+   rotating a thin plate thickens the world AABB but the plate thickness does not change. The
+   ray-march sample spacing comes from this, so the largest component must not be used. */
 static double hull_min_half_extent(const PCoreBody *b)
 {
     const PCoreShapeAsset *as = b->shape_asset;
@@ -302,9 +304,10 @@ static bool epa_penetration(const PCoreBody *a, const Vec3 ax_a[3],
 {
     double char_scale = pair_char_scale(a, b);
     double epa_tol = epa_tolerance_for(char_scale);
-    /* 两个去重阈值必须跟特征尺度跑：写死的 1e-6 / 1e-8 是**长度平方**的绝对值，
-       即"1 mm / 0.1 mm 以内算同一个点"——毫米级凸包会上整个单形判重而直接失败，
-       10 m 大物体又嫌紧。 */
+    /* Both dedup thresholds must follow the characteristic scale: hard-coded 1e-6 / 1e-8 are
+       absolute values of **squared length**, i.e. "within 1 mm / 0.1 mm counts as the same point" --
+       a millimetre-scale hull would dedup the whole simplex and fail outright, while a 10 m body
+       finds them too tight. */
     const double dup_tol_sq = (PCORE_EPA_DUP_REL * char_scale) * (PCORE_EPA_DUP_REL * char_scale);
     const double edge_tol_sq = (PCORE_EPA_EDGE_REL * char_scale) * (PCORE_EPA_EDGE_REL * char_scale);
     if (simplex_n < 4)
@@ -415,8 +418,8 @@ static bool epa_penetration(const PCoreBody *a, const Vec3 ax_a[3],
     }
     return false;
 }
-/* 沿单位轴 n（方向 A -> B）量两个凸体的重叠深度：n·(support_a(n) - support_b(-n))。
-   叠得越浅值越小，完全分开时为负。 */
+/* Measure the overlap depth of two convex bodies along unit axis n (direction A -> B):
+   n*(support_a(n) - support_b(-n)). Shallower overlap = smaller value; negative when fully apart. */
 static double convex_axis_overlap(const PCoreBody *a, const Vec3 ax_a[3], const PCoreBody *b,
                                  const Vec3 ax_b[3], Vec3 n, Vec3 *out_pa, Vec3 *out_pb)
 {
@@ -429,7 +432,8 @@ static double convex_axis_overlap(const PCoreBody *a, const Vec3 ax_a[3], const 
     return v3_dot(n, v3_sub(pa, pb));
 }
 
-/* 候选轴去重追加：归一化后与已收集的轴近共线（含反号）就跳过。 */
+/* Append a candidate axis with dedup: skip when, once normalized, it is nearly collinear
+   (either sign) with an axis already collected. */
 static void convex_push_axis(Vec3 *dst, int *count, int max, Vec3 n)
 {
     double L = v3_len(n);
@@ -444,17 +448,21 @@ static void convex_push_axis(Vec3 *dst, int *count, int max, Vec3 n)
     dst[(*count)++] = n;
 }
 
-/* EPA 在"顶点/棱正好接触"这类退化几何上会构不出四面体。
-   谎报"没有碰撞"比给一个粗略法线危险得多（物体会直接穿过去），所以必须回退。
+/* EPA cannot build a tetrahedron on degenerate geometry such as "vertex/edge exactly touching".
+   Falsely reporting "no collision" is far more dangerous than handing out a rough normal (the body
+   goes straight through), so a fallback is mandatory.
 
-   【回退策略】不再只用质心连线：扁平/薄片凸包在退化接触时，质心连线几乎与真实接触
-   法线垂直（两片薄板面对面叠在一起，质心连线恰好躺在板面内），用它当法线会把物体
-   沿错误方向推开——这就是"扁平凸包弹飞"的根因。
-   改成在候选轴里取**重叠最浅**的那根（MTV 近似）：
-     世界六轴 + 刚体自身三轴 + 质心连线 + 两侧凸包面法线（吃满预算为止）。
+   [FALLBACK STRATEGY] No longer centroid-line only: for flat/thin hulls in degenerate contact the
+   centroid line is almost perpendicular to the true contact normal (two thin plates face to face
+   put the centroid line right inside the plate plane), so using it as the normal pushes bodies
+   apart in the wrong direction -- that is the root cause of "flat hulls get launched".
+   Instead take the **shallowest overlap** axis among the candidates (MTV approximation):
+     world six axes + each body's own three axes + centroid line + both hulls' face normals
+     (until the budget is exhausted).
 
-   单独导出（而不是留成 static）是为了能直接单测：否则这条路径只能靠"造一个 EPA 必失败
-   的退化用例"碰运气，实际永远测不到。 */
+   Exported separately (instead of staying static) so it can be unit-tested directly: otherwise the
+   only way to reach this path is to get lucky building "a degenerate case where EPA must fail",
+   which in practice is never covered. */
 void pcore_convex_fallback_contact(const PCoreBody *a, const Vec3 ax_a[3], const PCoreBody *b,
                                    const Vec3 ax_b[3], Vec3 *out_normal, double *out_pen,
                                    Vec3 *out_contact)
@@ -474,7 +482,7 @@ void pcore_convex_fallback_contact(const PCoreBody *a, const Vec3 ax_a[3], const
         convex_push_axis(cand, &nc, PCORE_EPA_FALLBACK_MAX_AXES, ax_a[k]);
         convex_push_axis(cand, &nc, PCORE_EPA_FALLBACK_MAX_AXES, ax_b[k]);
     }
-    /* 凸包的面法线：局部系 -> 世界系 */
+    /* Face normals of the hulls: local frame -> world frame */
     for (int t = 0; t < 2; ++t)
     {
         const PCoreBody *body = (t == 0) ? a : b;
@@ -506,7 +514,8 @@ void pcore_convex_fallback_contact(const PCoreBody *a, const Vec3 ax_a[3], const
     {
         *out_normal = cand[best];
         *out_contact = v3_scale(v3_add(best_pa, best_pb), 0.5);
-        /* 重叠比特征尺度还深时说明这堆候选轴估计已经不可信，夹到尺度上限 */
+        /* Overlap deeper than the characteristic scale means the candidate-axis estimate is no
+           longer trustworthy: clamp to the scale upper bound */
         *out_pen = (best_ov < char_scale) ? best_ov : char_scale;
         return;
     }
@@ -562,11 +571,12 @@ bool pcore_convex_detect_plane(const PCoreBody *b, int body_idx,
     out_m->body_b = -1;
     out_m->plane_idx = plane_idx;
     out_m->prop = prop;
-    // 流形法线约定：从 body_a 指向 body_b（平面在 -1，所以朝下）
+    // Manifold normal convention: from body_a to body_b (the plane is -1, so it points down)
     out_m->normal = v3_scale(pl->normal, -1.0);
     build_tangent_basis(out_m->normal, &out_m->tangent1, &out_m->tangent2);
-    /* 所有落在平面下方的顶点都是候选（半空间是凸的，落在下面的面一定是个多边形）。
-       先全收进缓冲区，再按支撑面积剪枝到 4 个，避免"顶点表顺序"决定支撑面。 */
+    /* Every vertex below the plane is a candidate (a half-space is convex, so the part below it is
+       certainly a polygon). Collect them all into the buffer first, then prune to 4 by support area,
+       so the vertex-table order cannot decide the support face. */
     PCoreContactPoint cand[PCORE_CONVEX_FACET_MAX_VERTS];
     int cand_n = 0;
     for (int i = 0; i < asset->convex_vert_count; ++i)
@@ -589,7 +599,7 @@ bool pcore_convex_detect_plane(const PCoreBody *b, int body_idx,
 }
 static bool point_inside_convex(const PCoreBody *hull, const Vec3 axes[3], Vec3 p)
 {
-    /* 把查询点退化成一个半径 0 的球体，与凸包做 GJK 相交测试 */
+    /* Degenerate the query point into a radius-0 sphere and run the GJK intersection test */
     PCoreBody pt = *hull;
     pt.shape = PCORE_SHAPE_SPHERE;
     pt.radius = 0.0;
@@ -599,7 +609,7 @@ static bool point_inside_convex(const PCoreBody *hull, const Vec3 axes[3], Vec3 
     return gjk_intersect(&pt, axes, hull, axes, simplex, &simplex_n);
 }
 
-/* 射线与 body AABB 求交，得到参数区间 [t0, t1]（单位：dir 的长度） */
+/* Intersect the ray with the body AABB to get the parameter interval [t0, t1] (in units of dir length) */
 static bool convex_ray_slab(const PCoreAABB *box, Vec3 orig, Vec3 dir, double max_dist,
                             double *out_t0, double *out_t1)
 {
@@ -640,8 +650,9 @@ static bool convex_ray_slab(const PCoreAABB *box, Vec3 orig, Vec3 dir, double ma
     return true;
 }
 
-/* 在 [t0, t1] 里采样 + 二分，求出凸包表面的入射参数（采样是为了绕过 AABB 里空出来的部分）。
-   t 与 dir 同尺度：调用方传进来的 dir 必须是**单位向量**，所以 t 就是世界距离。 */
+/* Sample + bisect over [t0, t1] to find the entry parameter on the hull surface (sampling skips the
+   empty part of the AABB). t shares dir's scale: the caller's dir must be a **unit vector**, so t is
+   the world distance. */
 static bool convex_ray_march(const PCoreBody *b, const Vec3 axes[3], Vec3 orig, Vec3 dir,
                              double t0, double t1, double *out_t)
 {
@@ -655,9 +666,10 @@ static bool convex_ray_march(const PCoreBody *b, const Vec3 axes[3], Vec3 orig, 
         return true;
     }
 
-    /* 采样步数自适应：薄片凸包的 AABB 弦长可达板厚的上千倍，
-       固定步数会让间距远大于壳层厚度，整段跳过去直接判"没打中"。
-       间距尺度用局部最小半尺寸（板厚），而不是最大尺寸。 */
+    /* Adaptive sample count: a thin hull's AABB chord can be a thousand times the plate thickness,
+       and a fixed step count puts the spacing far above the shell thickness, jumping the whole span
+       and reporting "missed". The spacing scale comes from the local minimum half-extent (plate
+       thickness), not from the maximum. */
     int march_steps = PCORE_HULL_RAY_MARCH_STEPS;
     double chord = t1 - t0;
     double feat = hull_min_half_extent(b);
@@ -688,9 +700,9 @@ static bool convex_ray_march(const PCoreBody *b, const Vec3 axes[3], Vec3 orig, 
     if (!found)
         return false;
 
-    /* 二分：迭代上限 + 长度容差提前退出。
-       写死 20 次时精度天花板 = 弦长/2^20，2 m 弦长只到 2 µm，
-       和解析分支（Cyrus-Beck）对不齐。 */
+    /* Bisection: iteration cap plus early exit on length tolerance. With a hard-coded 20 steps the
+       accuracy ceiling is chord/2^20 -- only 2 um for a 2 m chord, which does not line up with the
+       analytic branch (Cyrus-Beck). */
     for (int i = 0; i < PCORE_HULL_RAY_BISECT_STEPS_MAX; ++i)
     {
         if (i >= PCORE_HULL_RAY_BISECT_STEPS && (hi - lo) <= PCORE_HULL_RAY_BISECT_TOL)
@@ -705,8 +717,8 @@ static bool convex_ray_march(const PCoreBody *b, const Vec3 axes[3], Vec3 orig, 
     return true;
 }
 
-/* Cyrus-Beck：把射线变换到刚体局部空间，对所有半空间平面做裁剪。
-   n·x <= offset（n 朝外），进入面用 denom < 0 判定。 */
+/* Cyrus-Beck: transform the ray into body-local space and clip against every half-space plane.
+   n*x <= offset (n faces outward); the entry face is the one with denom < 0. */
 static bool convex_ray_cyrus_beck(const PCoreBody *b, const Vec3 axes[3], Vec3 orig, Vec3 nd,
                                  double t_limit, double *out_t, Vec3 *out_n)
 {
@@ -725,7 +737,7 @@ static bool convex_ray_cyrus_beck(const PCoreBody *b, const Vec3 axes[3], Vec3 o
         double num = pl->offset - v3_dot(pl->normal, o);
         if (fabs(denom) < PCORE_GEOM_EPS)
         {
-            /* 射线平行于这个面：只要起点在面外侧就永远进不去 */
+            /* Ray parallel to this face: if the origin is outside it, the ray can never get in */
             if (num < 0.0)
                 return false;
             continue;
@@ -758,7 +770,7 @@ static bool convex_ray_cyrus_beck(const PCoreBody *b, const Vec3 axes[3], Vec3 o
     }
     else
     {
-        /* 起点已经在凸包内部（没有任何进入面被更新）：退回质心向外方向 */
+        /* Origin already inside the hull (no entry face was updated): fall back to the centroid-outward direction */
         Vec3 outward = v3_sub(orig, b->pos);
         double L = v3_len(outward);
         nrm = (L > PCORE_GEOM_EPS) ? v3_scale(outward, 1.0 / L) : v3_scale(nd, -1.0);
@@ -777,7 +789,7 @@ bool pcore_convex_raycast(const PCoreBody *b, Vec3 orig, Vec3 dir, double max_di
     if (dir_len <= PCORE_GEOM_EPS)
         return false;
     Vec3 nd = v3_scale(dir, 1.0 / dir_len);
-    double t_limit = max_dist; /* nd 是单位向量，所以参数即世界距离 */
+    double t_limit = max_dist; /* nd is a unit vector, so the parameter is the world distance */
 
     double t0 = 0.0;
     double t1 = 0.0;
@@ -787,17 +799,20 @@ bool pcore_convex_raycast(const PCoreBody *b, Vec3 orig, Vec3 dir, double max_di
     Vec3 axes[3];
     pcore_single_quat_axes(b->rot, axes);
 
-    /* 有平面表就走解析裁剪（快且精确），否则回退到采样 + 二分的 GJK 步进 */
+    /* Use analytic clipping when a plane table exists (fast and exact), otherwise fall back to the
+       sample + bisect GJK march */
     if (b->shape_asset->convex_planes && b->shape_asset->convex_plane_count > 0)
     {
         double t_cb = 0.0;
         Vec3 n_cb;
         if (!convex_ray_cyrus_beck(b, axes, orig, nd, t_limit, &t_cb, &n_cb))
             return false;
-        /* 【语义】convex_ray_cyrus_beck 吃的是已归一化的 nd，所以它给出的 t_cb 已经是
-           世界距离。原来这里多除了一次 dir_len，非单位 dir 会让返回距离缩小 dir_len 倍
-           （SDK 层总是先归一化再进来，所以旧 bug 一直隐身在测试里）。
-           本函数的契约：dir 允许非单位长度，max_dist 与 out_t 一律是世界空间距离。 */
+        /* [SEMANTICS] convex_ray_cyrus_beck consumes the already normalized nd, so the t_cb it
+           returns is already a world distance. This spot used to divide by dir_len once more, so a
+           non-unit dir shrank the returned distance by dir_len (the SDK layer always normalizes
+           before coming in, which is why the old bug stayed hidden in tests).
+           Contract of this function: dir may be non-unit length, max_dist and out_t are always
+           world-space distances. */
         *out_t = t_cb;
         *out_n = n_cb;
         return true;
@@ -807,7 +822,8 @@ bool pcore_convex_raycast(const PCoreBody *b, Vec3 orig, Vec3 dir, double max_di
     if (!convex_ray_march(b, axes, orig, nd, t0, t1, &t_hit))
         return false;
 
-    /* 法线用横向差分求：把射线原点沿两个切向平移 eps，看入射参数怎么变 */
+    /* Normal via transverse differencing: shift the ray origin by eps along both tangents and see
+       how the entry parameter moves */
     Vec3 t1v, t2v;
     build_tangent_basis(nd, &t1v, &t2v);
     double diag = v3_len(v3_sub(b->aabb.max, b->aabb.min));
@@ -840,9 +856,9 @@ bool pcore_convex_raycast(const PCoreBody *b, Vec3 orig, Vec3 dir, double max_di
     Vec3 normal;
     if (ok)
     {
-        /* n ∝ dir - (dt/ds1)*t1 - (dt/ds2)*t2 */
+        /* n is proportional to dir - (dt/ds1)*t1 - (dt/ds2)*t2 */
         normal = v3_sub(nd, v3_add(v3_scale(t1v, slope[0]), v3_scale(t2v, slope[1])));
-        /* 差分只给出法线所在的直线，再按“法线必须迎着射线”定向 */
+        /* Differencing only fixes the line the normal lies on; orient it so the normal faces the ray */
         if (v3_dot(normal, nd) > 0.0)
             normal = v3_scale(normal, -1.0);
         double nl = v3_len(normal);
@@ -862,7 +878,7 @@ bool pcore_convex_raycast(const PCoreBody *b, Vec3 orig, Vec3 dir, double max_di
         normal = (ol > PCORE_GEOM_EPS) ? v3_scale(outward, 1.0 / ol) : v3_scale(nd, -1.0);
     }
 
-    *out_t = t_hit; /* 世界距离 */
+    *out_t = t_hit; /* world distance */
     *out_n = normal;
     return true;
 }
@@ -873,7 +889,7 @@ bool pcore_convex_overlap_sphere(const PCoreBody *hull, Vec3 center, double radi
         return false;
     if (radius < 0.0)
         return false;
-    /* 球本身也是合法的凸体（support = center + r*dir），所以直接拿 GJK 判相交 */
+    /* A sphere is itself a valid convex body (support = center + r*dir), so just run GJK */
     PCoreBody sph = *hull;
     sph.shape = PCORE_SHAPE_SPHERE;
     sph.radius = radius;

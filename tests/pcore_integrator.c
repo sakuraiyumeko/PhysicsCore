@@ -1,4 +1,4 @@
-/* 积分器专项：闭式指数解是否真的解对了 */
+/* Integrator spot checks: does the closed-form exponential solution actually solve it? */
 #include "pcore_api.h"
 #include <math.h>
 #include <stdio.h>
@@ -28,7 +28,7 @@ static PCoreVec3 pos(PCoreWorld *w, int id)
     return p;
 }
 
-/* 无阻力自由落体：闭式解应该精确给出 y = y0 + v0 t - ½ g t² */
+/* Drag-free free fall: the closed form must give y = y0 + v0*t - 0.5*g*t^2 exactly */
 static void test_free_fall_exact(void)
 {
     const double g = 9.8, dt = 1.0 / 120.0;
@@ -51,7 +51,7 @@ static void test_free_fall_exact(void)
     pcore_sdk_destroy_world(w);
 }
 
-/* 恒外力 + 无阻力：x(t) = ½ (F/m) t² */
+/* Constant force, no drag: x(t) = 0.5*(F/m)*t^2 */
 static void test_constant_force_exact(void)
 {
     const double dt = 1.0 / 240.0;
@@ -74,12 +74,12 @@ static void test_constant_force_exact(void)
     pcore_sdk_destroy_world(w);
 }
 
-/* 有阻力时的终端速度应趋于 F/k_eff */
+/* With drag the terminal velocity must approach F/k_eff */
 static void test_terminal_velocity(void)
 {
     const double mass = 2.0, fx = 40.0, density = 1.0;
     PCoreWorld *w = mk(0.0, density);
-    /* cd1 = 0.5，迎风面积由球体半径决定；这里直接标定 k = density * area * cd1 */
+    /* cd1 = 0.5; frontal area comes from the sphere radius. Calibrate k = density * area * cd1 directly here */
     pcore_sdk_register_material(w, 1, 0.0, 0.0, 0.5, 0.0, 0.0);
     int b = pcore_sdk_add_sphere(w, (PCoreVec3){0, 0, 0}, 0.5, mass, 1);
     for (int i = 0; i < 20000; ++i)
@@ -87,13 +87,13 @@ static void test_terminal_velocity(void)
         pcore_sdk_apply_force(w, b, (PCoreVec3){fx, 0, 0}, (PCoreVec3){0, 0, 0});
         pcore_sdk_step(w, 1.0 / 120.0, 1, 1);
     }
-    /* 位置差分求末速度 */
+    /* finite-difference the final velocity from positions */
     PCoreVec3 p0 = pos(w, b);
     pcore_sdk_apply_force(w, b, (PCoreVec3){fx, 0, 0}, (PCoreVec3){0, 0, 0});
     pcore_sdk_step(w, 1.0 / 120.0, 1, 1);
     PCoreVec3 p1 = pos(w, b);
     double v = (p1.x - p0.x) / (1.0 / 120.0);
-    /* 球体投影面积 = πr²（各向同性），k = density * πr² * cd1 */
+    /* sphere projected area = pi*r^2 (isotropic), k = density * pi*r^2 * cd1 */
     double area = 3.14159265358979323846 * 0.5 * 0.5;
     double k = density * area * 0.5;
     double expect = fx / k;
@@ -103,7 +103,7 @@ static void test_terminal_velocity(void)
     pcore_sdk_destroy_world(w);
 }
 
-/* 斜向恒力：速度方向应沿力方向（HUD 里"侧风"就是这个） */
+/* Oblique constant force: velocity must follow the force direction (this is the HUD "side wind") */
 static void test_diagonal_force_direction(void)
 {
     PCoreWorld *w = mk(0.0, 0.0);
@@ -116,26 +116,26 @@ static void test_diagonal_force_direction(void)
     PCoreVec3 p = pos(w, b);
     char buf[192];
     snprintf(buf, sizeof(buf), "位移比 x:y:z = %.4f : %.4f : %.4f", p.x, p.y, p.z);
-    /* 力比例 1:2:-3，位移应该同比例 */
+    /* force ratio 1:2:-3, displacement must share the same ratio */
     check("三轴位移比等于力比", fabs(p.y / p.x - 2.0) < 1e-9 && fabs(p.z / p.x + 3.0) < 1e-9, buf);
     pcore_sdk_destroy_world(w);
 }
 
-/* 有引力源时一致性：μ→0 的源不应改变自由落体（只多了分裂误差） */
+/* Consistency with a source present: a mu -> 0 source must not perturb free fall (only splitting error is left) */
 static void test_source_path_consistency(void)
 {
     const double g = 9.8, dt = 1.0 / 240.0;
     const int steps = 240;
     PCoreWorld *w = mk(g, 0.0);
     int b = pcore_sdk_add_sphere(w, (PCoreVec3){0, 50, 0}, 0.2, 1.0, 0);
-    pcore_sdk_add_gravity_source(w, (PCoreVec3){1000, 0, 0}, 0.0); /* 零引力，只让分裂路径生效 */
+    pcore_sdk_add_gravity_source(w, (PCoreVec3){1000, 0, 0}, 0.0); /* zero gravity: only force the split path on */
     for (int i = 0; i < steps; ++i)
         pcore_sdk_step(w, dt, 1, 1);
     double t = steps * dt;
     double expect = 50.0 - 0.5 * g * t * t;
     double got = pos(w, b).y;
-    /* 匀强重力现在和平方反比引力一起走四阶辛格式，
-       混合场里的自由落体应该和解析抛物线一致，不再有 N·½gΔt² 的截断项 */
+    /* Uniform gravity now shares the 4th-order symplectic scheme with inverse-square gravity,
+       so free fall in a mixed field must match the analytic parabola: no N*0.5*g*dt^2 truncation term left */
     char buf[192];
     snprintf(buf, sizeof(buf), "实测 %.12f 解析 %.12f 差 %.2e", got, expect, fabs(got - expect));
     check("混合引力场下自由落体与解析一致（<1e-12）", fabs(got - expect) < 1e-12, buf);

@@ -1,5 +1,5 @@
-/* 阶段五 步骤二：细粒度剖析 + 60/30/15 FPS 临界点探测
-   编译：见 tests/README.md 的 bench 一节
+/* Phase 5 step 2: fine-grained profiling + 60/30/15 FPS breakpoint probing
+   build: see the bench section of tests/README.md
 */
 #include "pcore_api.h"
 #include "pcore_shape.h"
@@ -11,7 +11,7 @@
 #include <string.h>
 #include <time.h>
 
-#define TERRAIN_GRID 33 /* 32×32×2 = 2048 三角形地形 */
+#define TERRAIN_GRID 33 /* 32x32x2 = 2048 terrain triangles */
 
 static double now_ms(void) { return (double)clock() * 1000.0 / CLOCKS_PER_SEC; }
 
@@ -21,7 +21,7 @@ static PCoreVec3 v3(double x, double y, double z)
     return v;
 }
 
-/* 搭一个"高密度活跃"场景：BVH 地形底座 + 四壁 + 混装堆叠 + 微弱周期扰动 */
+/* Build a "densely active" scene: BVH terrain floor + four walls + mixed pile + weak periodic forcing */
 static PCoreWorld *build_scene(int n_bodies)
 {
     static PCoreVec3 verts[TERRAIN_GRID * TERRAIN_GRID];
@@ -58,17 +58,17 @@ static PCoreWorld *build_scene(int n_bodies)
     int ms = pcore_sdk_create_mesh_shape(w, verts, TERRAIN_GRID * TERRAIN_GRID, indices, ni);
     pcore_sdk_add_body_with_shape(w, ms, v3(0, 0, 0), 0.0, 0);
 
-    /* 四壁：把堆叠限制在中间，避免全都滑散 */
+    /* Four walls: confine the pile to the middle so it does not all slide apart */
     pcore_sdk_add_box(w, v3(0, 4, -3.4), v3(3.4, 4, 0.3), 0.0, 0);
     pcore_sdk_add_box(w, v3(0, 4, 3.4), v3(3.4, 4, 0.3), 0.0, 0);
     pcore_sdk_add_box(w, v3(-3.4, 4, 0), v3(0.3, 4, 3.4), 0.0, 0);
     pcore_sdk_add_box(w, v3(3.4, 4, 0), v3(0.3, 4, 3.4), 0.0, 0);
 
-    /* 混装：方块 / 球 / 胶囊 / 小凸包，多层网格状码放 */
+    /* Mixed shapes: box / sphere / capsule / small hull, laid out as a multi-layer grid */
     PCoreVec3 oct[6] = {{0.28, 0, 0}, {-0.28, 0, 0}, {0, 0.28, 0}, {0, -0.28, 0}, {0, 0, 0.28}, {0, 0, -0.28}};
     int hull = pcore_sdk_create_convex_shape(w, oct, 6);
     int i = 0;
-    const int side = 10;      /* 每层 10×10 = 100 个，密堆 */
+    const int side = 10;      /* 10x10 = 100 per layer, tight packing */
     const double spacing = 0.60;
     int per_layer = side * side;
     while (i < n_bodies)
@@ -112,7 +112,7 @@ static Row run_scale(int n_bodies, int frames)
     PCoreWorld *w = build_scene(n_bodies);
     pcore_sdk_set_step_profiling(w, 1);
 
-    /* 先跑 60 帧让堆叠接触上 */
+    /* run 60 frames first so the pile settles into contact */
     for (int f = 0; f < 60; ++f)
         pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
 
@@ -123,7 +123,7 @@ static Row run_scale(int n_bodies, int frames)
     double t0 = now_ms();
     for (int f = 0; f < frames; ++f)
     {
-        /* 微弱周期扰动：保持绝大多数刚体持续处于接触活跃状态 */
+        /* weak periodic forcing: keep the vast majority of bodies continuously contact-active */
         for (int b = 0; b < n_bodies; b += 7)
             pcore_sdk_apply_force(w, b, v3(0.6 * sin(f * 0.1 + b), 0.0, 0.6 * cos(f * 0.13 + b)), v3(0, 0, 0));
         pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
@@ -147,7 +147,7 @@ static Row run_scale(int n_bodies, int frames)
     r.st.t_pos_solver = sum[5] / frames;
     r.st.t_sleep = sum[6] / frames;
 
-    /* 统计处于接触中的刚体数 */
+    /* count bodies currently in contact */
     int touched[PCORE_MAX_BODIES] = {0};
     int cnt = 0;
     for (int m = 0; m < w->contacts.count; ++m)
@@ -179,13 +179,13 @@ static inline Vec3 iv3(double x, double y, double z)
     return v;
 }
 
-/* 查询基准：同一批射线，DBVT 遍历 vs 暴力全表扫描。
-   跑法：./bench --queries --n 2000 --frames 20000（frames 复用成"射线条数"） */
+/* Query benchmark: same ray batch through DBVT traversal vs brute-force full scan.
+   Usage: ./bench --queries --n 2000 --frames 20000 (frames doubles as the ray count) */
 static void bench_queries(int n_bodies, int n_rays)
 {
     PCoreWorld *w = build_scene(n_bodies);
     for (int s = 0; s < 60; ++s)
-        pcore_sdk_step(w, 1.0 / 120.0, 1, 8); /* 让树建好、刚体静止 */
+        pcore_sdk_step(w, 1.0 / 120.0, 1, 8); /* let the tree build and the bodies settle */
 
     double t0 = now_ms();
     int hits_tree = 0;
@@ -204,7 +204,7 @@ static void bench_queries(int n_bodies, int n_rays)
     }
     double ms_tree = now_ms() - t0;
 
-    /* 暴力参照：同样的射线，逐刚体调形状射线 */
+    /* brute-force reference: same rays, shape raycast per body */
     t0 = now_ms();
     int hits_brute = 0;
     seed = 7u;
@@ -217,8 +217,8 @@ static void bench_queries(int n_bodies, int n_rays)
         Vec3 o = iv3(20.0 * cos(a) * sqrt(1.0 - h * h), 12.0 + 6.0 * h, 20.0 * sin(a) * sqrt(1.0 - h * h));
         Vec3 dv = iv3(-o.x, -o.y, -o.z);
         double dl = sqrt(dv.x * dv.x + dv.y * dv.y + dv.z * dv.z);
-        /* 必须与 pcore_world_raycast 采用**同一种**归一化（乘倒数，不是除），
-           否则射线正好穿过网格三角形棱时，1 ulp 的差别就能让命中翻转。 */
+        /* Must use the SAME normalisation as pcore_world_raycast (multiply by the reciprocal,
+           not divide), otherwise a 1 ulp difference flips the hit when a ray runs along a mesh edge. */
         double inv_dl = 1.0 / dl;
         Vec3 nd = iv3(dv.x * inv_dl, dv.y * inv_dl, dv.z * inv_dl);
         double best = 60.0;
@@ -256,9 +256,9 @@ int main(int argc, char **argv)
     int n_scales = 8;
     int FRAMES = 120;
     int queries_mode = 0;
-    /* 可选参数：--n <规模列表...> --frames <帧数>
-       大规模压测噪声很大（同源码 5 轮能差 20%），做 A/B 对比时
-       最好固定少数几个规模多跑几轮取最小值。 */
+    /* optional args: --n <scale list...> --frames <frame count>
+       Large-N runs are noisy (same source, 5 runs can differ by 20%); for A/B comparison
+       pin a few scales and take the minimum over several runs. */
     for (int a = 1; a < argc; ++a)
     {
         if (!strcmp(argv[a], "--frames") && a + 1 < argc)
@@ -289,7 +289,7 @@ int main(int argc, char **argv)
 
     if (queries_mode)
     {
-        /* --queries：frames 复用成"射线条数"，n 只取第一个规模 */
+        /* --queries: frames doubles as the ray count, only the first scale is used */
         bench_queries(scales[0], FRAMES);
         return 0;
     }
@@ -317,7 +317,7 @@ int main(int argc, char **argv)
                rows[i].st.t_pos_solver, rows[i].st.t_sleep);
     }
 
-    /* 子阶段占比：逐个规模各打一段，不再硬编码 `rows[n_scales - 1]` 还挂着 N=1000 的标题。 */
+    /* Stage share: print one block per scale; no longer hardcodes `rows[n_scales - 1]` under an N=1000 title. */
     const char *stage_names[7] = {"gravity", "integrate", "broadphase", "narrowphase", "vel_solver", "pos_solver", "sleep"};
     for (int i = 0; i < n_scales; ++i)
     {

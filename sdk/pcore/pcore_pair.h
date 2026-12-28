@@ -2,8 +2,9 @@
 #define PCORE_PAIR_H
 #include "pcore_math.h"
 #include "pcore_types.h"
-/* 对称世界逆惯量张量乘向量 / 沿 dir 的角向有效质量倒数。
-   求解器与预计算（world 侧）共用同一份实现，避免两处数学口径漂移。 */
+/* Symmetric world inverse-inertia tensor times a vector / the angular effective-mass
+   reciprocal along dir. Solver and precompute (world side) use this one implementation,
+   so the math convention cannot drift between the two places. */
 static inline Vec3 pcore_inertia_mul(const PCoreSolverInertia *si, Vec3 L)
 {
     return (Vec3){si->ixx * L.x + si->ixy * L.y + si->ixz * L.z,
@@ -21,13 +22,17 @@ bool pcore_pair_detect_plane(const PCoreBody *a, int idx_a, const PCorePlane *pl
                              PCorePairProp prop, PCoreManifold *out_m);
 bool pcore_pair_detect_bodies(const PCoreBody *a, int idx_a, const PCoreBody *b, int idx_b,
                               PCorePairProp prop, PCoreManifold *out_m);
-/* 跨帧热启动：acc_jn/jt 乘 PCORE_WARM_START_FACTOR 后施加，并同步写回累计值 */
+/* Cross-frame warm start: apply acc_jn/jt scaled by PCORE_WARM_START_FACTOR and write the
+   scaled values back into the accumulators */
 void pcore_pair_warm_start(PCoreBody *bodies, PCoreManifold *m);
-/* 4 点剪枝已下沉到 pcore_math.h（纯几何，求解器与窄相共用） */
-/* iner 是 1:1 对应 bodies 的世界逆惯量缓存（见 PCoreSolverInertia）。
-   动量空间求解只读它，不再每轮重算体轴系投影。 */
-/* cc 指向该流形自己的 4 个预计算块（PCoreContactCache[PCORE_MAX_MANIFOLD_POINTS]）。 */
-/* 返回本次调用产生的最大冲量修正绝对值（按岛残差早退用）。 */
+/* 4-point pruning now lives in pcore_math.h (pure geometry, shared by solver and narrow phase) */
+/* iner is the world inverse-inertia cache, 1:1 with bodies (see PCoreSolverInertia).
+   The momentum-space solve only reads it; the body-axis projection is no longer recomputed
+   every iteration. */
+/* cc points at this manifold's own 4 precomputed blocks
+   (PCoreContactCache[PCORE_MAX_MANIFOLD_POINTS]). */
+/* Returns the largest absolute impulse correction produced by this call (used for the
+   island-residual early-out). */
 double pcore_pair_solve_velocity(PCoreBody *bodies, const PCoreSolverInertia *iner, const PCoreContactCache *cc,
                                  PCoreManifold *m, double restitution_slop);
 void pcore_pair_solve_position(PCoreBody *bodies, PCoreManifold *m, double dt);
@@ -35,6 +40,7 @@ double pcore_pair_solve_velocity_shock(PCoreBody *bodies, const PCoreSolverInert
                                        const PCoreContactCache *cc, PCoreManifold *m, double restitution_slop,
                                        bool lock_a, bool lock_b);
 void pcore_pair_solve_position_shock(PCoreBody *bodies, PCoreManifold *m, double dt, bool lock_a, bool lock_b);
-/* 把伪速度积分成位姿（位置 + 指数映射姿态）并把伪速度清零 */
+/* Integrate pseudo velocity into the pose (position + exponential-map orientation) and clear
+   the pseudo velocity */
 void pcore_pair_apply_pseudo(PCoreBody *b, double dt);
 #endif

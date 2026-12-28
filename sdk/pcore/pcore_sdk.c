@@ -11,8 +11,8 @@ PCORE_API PCoreWorld *pcore_sdk_create_world(double gravity, double medium_densi
     return pcore_sdk_create_world_ex(gravity, medium_density, NULL);
 }
 
-/* 带自定义分配器的构造：world 自身也用同一个分配器分配，
-   这样 pcore_sdk_destroy_world 把 allocator 拷到栈上再还它就是自洽的。 */
+/* Construction with a custom allocator: the world itself comes from the same allocator,
+   so pcore_sdk_destroy_world copying the allocator to the stack and freeing it afterwards is self-consistent. */
 PCORE_API PCoreWorld *pcore_sdk_create_world_ex(double gravity, double medium_density,
                                                 const PCoreAllocatorSpec *spec)
 {
@@ -29,10 +29,10 @@ PCORE_API PCoreWorld *pcore_sdk_create_world_ex(double gravity, double medium_de
     PCoreWorld *w = (PCoreWorld *)pcore_allocator_alloc(&alloc, sizeof(PCoreWorld));
     if (!w)
         return NULL;
-    /* 必须整体清零：pcore_world_init 会释放形状表里的指针，赌不得野值 */
+    /* Must be zeroed as a whole: pcore_world_init frees pointers in the shape table - never gamble on garbage */
     memset(w, 0, sizeof(PCoreWorld));
     w->allocator = alloc;
-    w->clock_hook = NULL; /* NULL = 用平台默认时钟 */
+    w->clock_hook = NULL; /* NULL = use the platform default clock */
     w->clock_ctx = NULL;
     pcore_init_tables(w);
     pcore_world_init(w, gravity, medium_density);
@@ -43,8 +43,8 @@ PCORE_API void pcore_sdk_set_clock(PCoreWorld *w, PCoreClockFn now_us, void *ctx
 {
     if (!w)
         return;
-    /* 公开的 PCoreClockFn 与内部的 PCoreClockHook 签名一致（double(void*)），
-       只是 typedef 名字不同（红线 3：公开/内部类型不同名），可以直接赋值。 */
+    /* Public PCoreClockFn matches internal PCoreClockHook in signature (double(void*)),
+       only the typedef names differ (redline 3: public/internal types keep different names), so assign directly. */
     w->clock_hook = now_us;
     w->clock_ctx = ctx;
 }
@@ -172,8 +172,8 @@ PCORE_API void pcore_sdk_set_momentum(PCoreWorld *w, int body_id, PCoreVec3 mom)
         return;
     PCoreBody *b = &w->bodies[body_id];
     Vec3 m = to_v3(mom);
-    /* 给动量就是给速度：非零动量必须把睡着的刚体叫醒，
-       否则"施加了冲量却纹丝不动"会成为最难查的一类 bug。 */
+    /* Setting momentum is setting velocity: non-zero momentum must wake a sleeping body,
+       otherwise "impulse applied but nothing moves" becomes the hardest class of bug to chase. */
     if (m.x != 0.0 || m.y != 0.0 || m.z != 0.0)
     {
         b->sleeping = false;
@@ -239,8 +239,8 @@ PCORE_API bool pcore_sdk_get_body_render_data(const PCoreWorld *w, int body_id, 
     return true;
 }
 
-/* 渲染用的外接尺寸：球给 (r,r,r)，胶囊给 (r,half_h,r)，其余给半长。
-   注意裸球体（add_sphere 建的）没有 shape_asset，half_extents 恒为 0，必须走 radius。 */
+/* Display half-extents for rendering: sphere (r,r,r), capsule (r,half_h,r), otherwise the half extents.
+   Note bare spheres (from add_sphere) have no shape_asset and half_extents is always 0, so radius must be used. */
 static Vec3 display_half_ext(PCoreShape type, double radius, Vec3 half_ext)
 {
     if (type == PCORE_SHAPE_SPHERE)
@@ -250,10 +250,10 @@ static Vec3 display_half_ext(PCoreShape type, double radius, Vec3 half_ext)
     return half_ext;
 }
 
-/* 填一个可绘制部件。提交 3 起**视图棱表彻底离开内核**：
-   这里只交出顶点流（碰撞数据本身），edges / edge_count 恒为 NULL / 0。
-   想画线框的调用方自己用 pcore_debug_build_convex_edges() 往自己的缓冲区里生成。
-   所以本函数是只读的：不再需要为"惰性建缓存"去写世界。 */
+/* Fill one drawable part. Since commit 3 the **view edge table is out of the kernel entirely**:
+   only the vertex stream (the collision data itself) is handed out; edges / edge_count stay NULL / 0.
+   Callers that want wireframes call pcore_debug_build_convex_edges() into their own buffer.
+   So this function is read-only: no more writing to the world just to lazily build caches. */
 static void fill_render_part(PCoreRenderPart *p, PCoreShape type, Vec3 half_ext, Vec3 local_pos,
                              const PCoreShapeAsset *asset)
 {
@@ -267,7 +267,7 @@ static void fill_render_part(PCoreRenderPart *p, PCoreShape type, Vec3 half_ext,
     p->edge_count = 0;
     if (type == PCORE_SHAPE_CONVEX && asset && asset->convex_verts)
     {
-        /* Vec3 就是三个连续的 double，直接交出去给渲染层用（只读，生命周期跟形状资产一致） */
+        /* Vec3 is three consecutive doubles, hand it out for the render layer (read-only, lifetime tied to the shape asset) */
         p->points = (const double *)asset->convex_verts;
         p->point_count = asset->convex_vert_count;
     }
@@ -297,7 +297,7 @@ PCORE_API int pcore_sdk_get_body_render_parts(const PCoreWorld *w, int body_id, 
     }
 
     fill_render_part(&out_parts[0], b->shape, b->half_extents, (Vec3){0.0, 0.0, 0.0}, b->shape_asset);
-    /* 裸形体没有 shape_asset，只能从刚体自己的 radius 拿尺寸 */
+    /* Bare shapes have no shape_asset, so the size has to come from the body's own radius */
     Vec3 disp = display_half_ext(b->shape, b->radius, b->half_extents);
     out_parts[0].half_ext = (PCoreVec3){disp.x, disp.y, disp.z};
     return 1;
@@ -387,10 +387,10 @@ PCORE_API void pcore_sdk_destroy_world(PCoreWorld *w)
 {
     if (!w)
         return;
-    /* 红线 5：先把分配器拷到栈上，再依次销毁形状、调试棱表、最后用**局部分配器**
-       释放 PCoreWorld 自身——那时 w 已经不能访问了。 */
+    /* Redline 5: copy the allocator to the stack first, then destroy shapes and debug edge
+       tables in order, and free PCoreWorld itself with the **local allocator** - w is unusable by then. */
     PCoreAllocator alloc = w->allocator;
-    pcore_world_clear_shapes(w); /* 形状资源 + 惰性调试棱表都在这里回收 */
+    pcore_world_clear_shapes(w); /* shape assets + lazy debug edge tables are reclaimed here */
     pcore_allocator_free(&alloc, w);
 }
 
@@ -448,7 +448,7 @@ PCORE_API int pcore_sdk_create_compound_shape_ex(PCoreWorld *w, const int *child
                                                  const PCoreVec3 *local_positions, const PCoreQuat *local_rotations,
                                                  const double *weights, int child_count)
 {
-    /* PCoreQuat 与内部 Quat 布局一致（w,x,y,z 四个 double），直接交给世界层 */
+    /* PCoreQuat matches the internal Quat layout (four doubles w,x,y,z), hand it to the world layer directly */
     return pcore_world_create_compound_shape_ex(w, child_shape_ids, (const Vec3 *)local_positions,
                                                 (const Quat *)local_rotations, weights, child_count);
 }

@@ -10,14 +10,14 @@
 #include "pcore_world.h"
 
 /* ============================================================================
-   形状子系统
-   对外仍然实现 pcore_world_* 那一套公开签名（声明在 pcore_world.h），
-   对调用方额外提供按策略表分派的 pcore_shape_* 入口。
+   Shape subsystem
+   Still implements the public pcore_world_* signatures (declared in pcore_world.h),
+   plus pcore_shape_* dispatch entry points that route through the policy table.
    ============================================================================ */
 
-/* ---------- 三角网格扁平 BVH ---------- */
+/* ---------- Triangle mesh flat BVH ---------- */
 
-/* 区间内所有三角形的 AABB 并集 */
+/* Union AABB over every triangle in the range */
 static void bvh_range_aabb(const PCoreTriangle *tris, const int *idx, int first, int count, PCoreAABB *out)
 {
     PCoreAABB box = tris[idx[first]].aabb;
@@ -34,7 +34,7 @@ static void bvh_range_aabb(const PCoreTriangle *tris, const int *idx, int first,
     *out = box;
 }
 
-/* 递归建树，返回本节点下标；节点按前序排列，idx 在本函数内被分区 */
+/* Recursive build, returns this node's index; nodes stay in pre-order, idx is partitioned in place */
 static int bvh_build(PCoreBVHNode *nodes, int *node_count,
                      const PCoreTriangle *tris, int *idx, int first, int count, int depth)
 {
@@ -49,7 +49,7 @@ static int bvh_build(PCoreBVHNode *nodes, int *node_count,
     if (count <= PCORE_BVH_LEAF_SIZE || depth >= PCORE_BVH_MAX_DEPTH)
         return node;
 
-    /* 质心包围盒，沿最长轴从中点切（中点分割，代价低且对地形这类均匀网格够好） */
+    /* Centroid bounds, split at the midpoint of the longest axis (cheap, good enough for uniform terrain meshes) */
     Vec3 cmin = {1e300, 1e300, 1e300};
     Vec3 cmax = {-1e300, -1e300, -1e300};
     for (int i = 0; i < count; ++i)
@@ -70,7 +70,7 @@ static int bvh_build(PCoreBVHNode *nodes, int *node_count,
     if (ey > ext) { axis = 1; ext = ey; }
     if (ez > ext) { axis = 2; ext = ez; }
     if (ext <= PCORE_BVH_MIN_EXTENT)
-        return node; /* 质心全重合，切不动，保持叶子 */
+        return node; /* all centroids coincide, nothing to split on, keep as a leaf */
 
     double mid_val = ((axis == 0) ? cmin.x : (axis == 1) ? cmin.y : cmin.z) + 0.5 * ext;
     int i = first, j = first + count - 1;
@@ -94,7 +94,7 @@ static int bvh_build(PCoreBVHNode *nodes, int *node_count,
     }
     int split = i;
     if (split <= first || split >= first + count)
-        split = first + count / 2; /* 退化兜底：对半分 */
+        split = first + count / 2; /* degenerate fallback: split in half */
 
     int l = bvh_build(nodes, node_count, tris, idx, first, split - first, depth + 1);
     int r = bvh_build(nodes, node_count, tris, idx, split, first + count - split, depth + 1);
@@ -104,7 +104,7 @@ static int bvh_build(PCoreBVHNode *nodes, int *node_count,
     return node;
 }
 
-/* 为网格形状构建 BVH；失败就留 NULL，mesh 的三个查询会自动回退到全量扫描 */
+/* Build the BVH for a mesh shape; on failure leave it NULL - the three mesh queries fall back to a full scan */
 static void build_mesh_bvh(PCoreWorld *w, PCoreShapeAsset *s)
 {
     int n = s->triangle_count;
@@ -126,7 +126,7 @@ static void build_mesh_bvh(PCoreWorld *w, PCoreShapeAsset *s)
     int node_count = 0;
     bvh_build(nodes, &node_count, s->triangles, idx, 0, n, 0);
 
-    /* 按 idx 重排三角形，让叶子节点对应一段连续的三角形 */
+    /* Reorder triangles by idx so each leaf owns one contiguous run of triangles */
     memcpy(scratch, s->triangles, sizeof(PCoreTriangle) * (size_t)n);
     for (int i = 0; i < n; ++i)
         s->triangles[i] = scratch[idx[i]];
@@ -137,7 +137,7 @@ static void build_mesh_bvh(PCoreWorld *w, PCoreShapeAsset *s)
     s->bvh_node_count = node_count;
 }
 
-/* ---------- 包围盒：三种实现覆盖六种形状 ---------- */
+/* ---------- AABB: three implementations cover all six shapes ---------- */
 
 static void aabb_sphere(PCoreBody *b)
 {
@@ -171,9 +171,9 @@ static void aabb_oriented(PCoreBody *b)
     b->aabb.max = (Vec3){b->pos.x + ex, b->pos.y + ey, b->pos.z + ez};
 }
 
-/* ---------- 惯量 ---------- */
+/* ---------- Inertia ---------- */
 
-void pcore_shape_update_inertia(PCoreBody *b); /* 复合体分支要递归 */
+void pcore_shape_update_inertia(PCoreBody *b); /* the compound branch recurses */
 
 static void inertia_zero(PCoreBody *b)
 {
@@ -211,7 +211,7 @@ static void inertia_capsule(PCoreBody *b)
     b->inv_inertia_b.z = (ixz > PCORE_EPSILON) ? (1.0 / ixz) : 0.0;
 }
 
-/* 盒 / 凸包 / 无子形状的复合体都用外接盒惯量 */
+/* Box / convex hull / childless compound all use bounding-box inertia */
 static void inertia_boxlike(PCoreBody *b)
 {
     Vec3 h = b->half_extents;
@@ -223,7 +223,7 @@ static void inertia_boxlike(PCoreBody *b)
     b->inv_inertia_b.z = (iz > PCORE_EPSILON) ? (PCORE_BOX_INERTIA_FACTOR / (b->mass * iz)) : 0.0;
 }
 
-/* 平行轴定理合成 */
+/* Compose with the parallel axis theorem */
 static void inertia_compound(PCoreBody *b)
 {
     if (!b->shape_asset || b->shape_asset->child_count <= 0)
@@ -257,10 +257,10 @@ static void inertia_compound(PCoreBody *b)
         double ix = (sub.inv_inertia_b.x > PCORE_EPSILON) ? (1.0 / sub.inv_inertia_b.x) : 0.0;
         double iy = (sub.inv_inertia_b.y > PCORE_EPSILON) ? (1.0 / sub.inv_inertia_b.y) : 0.0;
         double iz = (sub.inv_inertia_b.z > PCORE_EPSILON) ? (1.0 / sub.inv_inertia_b.z) : 0.0;
-        /* 子形状相对父体旋转过的话，它的惯量主轴不再与父轴对齐：
-           I_parent = R * diag(ix,iy,iz) * Rᵀ，再只取对角分量（PCoreBody.inv_inertia_b
-           固定是三分量对角布局，没有非对角项可放）。
-           对角线 = Σ_k R[i][k]² * I_kk，正好是"每个父轴看到的主轴惯量投影"。 */
+        /* If a child is rotated relative to the parent, its principal inertia axes no longer align
+           with the parent axes: I_parent = R * diag(ix,iy,iz) * R^T, then keep the diagonal only
+           (PCoreBody.inv_inertia_b is a fixed 3-component diagonal, there is no off-diagonal slot).
+           Diagonal = sum_k R[i][k]^2 * I_kk, i.e. the principal inertia each parent axis sees. */
         Vec3 rax[3];
         pcore_single_quat_axes(ch->local_rot, rax);
         double rx[3] = {rax[0].x, rax[1].x, rax[2].x};
@@ -284,7 +284,7 @@ static void inertia_compound(PCoreBody *b)
     b->inv_inertia_b.z = (tot_iz > PCORE_EPSILON) ? (1.0 / tot_iz) : 0.0;
 }
 
-/* ---------- 迎风面积 ---------- */
+/* ---------- Frontal area ---------- */
 
 static double area_sphere(const PCoreBody *b, const Vec3 axes[3])
 {
@@ -325,7 +325,7 @@ static double area_boxlike(const PCoreBody *b, const Vec3 axes[3])
     return area_from_ext(b, axes, b->half_extents);
 }
 
-/* 凸包 / 复合体：用形状自己的局部 AABB 推等效包围盒 */
+/* Convex hull / compound: derive an equivalent bounding box from the shape's own local AABB */
 static double area_hull(const PCoreBody *b, const Vec3 axes[3])
 {
     Vec3 ext = b->half_extents;
@@ -339,7 +339,7 @@ static double area_hull(const PCoreBody *b, const Vec3 axes[3])
     return area_from_ext(b, axes, ext);
 }
 
-/* ---------- 射线：三种原语的适配 + 复合体递归 ---------- */
+/* ---------- Ray: adapters for three primitives + compound recursion ---------- */
 
 static bool ray_sphere(Vec3 orig, Vec3 dir, Vec3 center, double radius, double max_dist, double *out_t, Vec3 *out_n)
 {
@@ -497,7 +497,7 @@ static bool ray_body_capsule(const PCoreBody *b, Vec3 orig, Vec3 dir, double max
     return ray_capsule(orig, dir, b, max_dist, out_t, out_n);
 }
 
-/* 复合体：逐子块求交取最近 */
+/* Compound: intersect every child and keep the nearest */
 static bool ray_body_compound(const PCoreBody *b, Vec3 orig, Vec3 dir, double max_dist, double *out_t, Vec3 *out_n)
 {
     if (!b->shape_asset)
@@ -536,7 +536,7 @@ static bool ray_body_compound(const PCoreBody *b, Vec3 orig, Vec3 dir, double ma
     return hit;
 }
 
-/* ---------- 球体重叠 ---------- */
+/* ---------- Sphere overlap ---------- */
 
 static bool overlap_body_sphere(const PCoreBody *b, Vec3 center, double radius)
 {
@@ -593,7 +593,7 @@ static bool overlap_body_compound(const PCoreBody *b, Vec3 center, double radius
     return false;
 }
 
-/* ---------- 静态策略表 ---------- */
+/* ---------- Static policy tables ---------- */
 
 static const PCoreShapeOps g_ops_sphere = {
     aabb_sphere, inertia_sphere, area_sphere, ray_body_sphere, overlap_body_sphere};
@@ -608,7 +608,7 @@ static const PCoreShapeOps g_ops_convex = {
 static const PCoreShapeOps g_ops_compound = {
     aabb_oriented, inertia_compound, area_hull, ray_body_compound, overlap_body_compound};
 
-/* 非法枚举的安全兜底：函数指针全 NULL，调用方一律做空指针检查 */
+/* Safe fallback for invalid enums: all function pointers NULL, every caller null-checks */
 static const PCoreShapeOps g_ops_invalid = {NULL, NULL, NULL, NULL, NULL};
 
 const PCoreShapeOps *pcore_shape_get_ops(PCoreShape type)
@@ -632,7 +632,7 @@ const PCoreShapeOps *pcore_shape_get_ops(PCoreShape type)
     }
 }
 
-/* ---------- 分派入口 ---------- */
+/* ---------- Dispatch entry points ---------- */
 
 void pcore_shape_update_aabb(PCoreBody *b)
 {
@@ -684,7 +684,7 @@ bool pcore_shape_overlap_sphere(const PCoreBody *b, Vec3 center, double radius)
 }
 
 /* ============================================================================
-   形状资源：工厂 / 拓扑 / 生命周期
+   Shape assets: factory / topology / lifetime
    ============================================================================ */
 
 static int alloc_shape_slot(PCoreWorld *w)
@@ -823,16 +823,17 @@ int pcore_world_create_mesh_shape(PCoreWorld *w, const Vec3 *vertices, int verte
         fmax(fabs(min_p.x), fabs(max_p.x)),
         fmax(fabs(min_p.y), fabs(max_p.y)),
         fmax(fabs(min_p.z), fabs(max_p.z))};
-    /* 三角网格必须建 BVH：射线/重叠查询都靠它把 O(n) 降到 O(log n) */
+    /* A mesh must have a BVH: ray/overlap queries rely on it to go from O(n) to O(log n) */
     build_mesh_bvh(w, s);
     return id;
 }
 
-/* 凸包的半空间平面表（Cyrus-Beck 射线裁剪用）：三点定面 + 全点同侧，再按法线去重。
-   平面约定：n_local 指向凸包外部，n_local·x_local <= offset。
-   顶点数超过 PCORE_CONVEX_FACET_MAX_VERTS 时直接放弃（碰撞不受影响，射线走 GJK 回退）。
-   注意：凸包的**棱表**是纯视图数据，由 pcore_debug_build_convex_edges() 在调用方
-   的缓冲区里现算，内核不持有、不分配任何视图拓扑。 */
+/* Half-space plane table of a convex hull (used by Cyrus-Beck ray clipping): take a plane from three
+   points, keep it when every point lies on one side, then dedupe by normal.
+   Plane convention: n_local points out of the hull, n_local . x_local <= offset.
+   Give up when the vertex count exceeds PCORE_CONVEX_FACET_MAX_VERTS (collision is unaffected, rays fall
+   back to GJK). Note: the convex **edge table** is pure view data, computed on demand by
+   pcore_debug_build_convex_edges() in the caller's buffer - the kernel holds no view topology. */
 static void build_convex_planes(PCoreWorld *w, const Vec3 *verts, int n,
                                 PCoreConvexPlane **out_planes, int *out_plane_count)
 {
@@ -870,7 +871,7 @@ static void build_convex_planes(PCoreWorld *w, const Vec3 *verts, int n,
                 Vec3 e2 = {verts[k].x - verts[i].x, verts[k].y - verts[i].y, verts[k].z - verts[i].z};
                 Vec3 nr = {e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x};
                 double nl = sqrt(nr.x * nr.x + nr.y * nr.y + nr.z * nr.z);
-                if (nl <= tol) /* 共线退化三元组 */
+                if (nl <= tol) /* collinear degenerate triple */
                     continue;
                 nr.x /= nl;
                 nr.y /= nl;
@@ -908,7 +909,7 @@ static void build_convex_planes(PCoreWorld *w, const Vec3 *verts, int n,
     if (facet_count == 0)
         return;
 
-    /* 按法线去重 */
+    /* Dedupe by normal */
     PCoreConvexPlane *planes =
         (PCoreConvexPlane *)pcore_allocator_alloc(&w->allocator, sizeof(PCoreConvexPlane) * PCORE_CONVEX_FACET_MAX);
     if (!planes)
@@ -991,7 +992,7 @@ int pcore_world_create_convex_shape(PCoreWorld *w, const Vec3 *vertices, int ver
         fmax(fabs(min_p.x), fabs(max_p.x)),
         fmax(fabs(min_p.y), fabs(max_p.y)),
         fmax(fabs(min_p.z), fabs(max_p.z))};
-    /* 凸包没有三角形，不需要建 BVH（原先这里有一句空转的 build_mesh_bvh） */
+    /* Convex hulls have no triangles, so no BVH is needed (there used to be a no-op build_mesh_bvh here) */
     return id;
 }
 
@@ -1021,18 +1022,18 @@ int pcore_world_create_compound_shape_ex(PCoreWorld *w, const int *child_shape_i
         s->children[i].child_shape_id = child_shape_ids[i];
         s->children[i].child_asset = &w->shapes[child_shape_ids[i]];
         s->children[i].local_pos = local_positions[i];
-        /* 朝向：零/退化四元数一律退回单位四元数（否则后面所有旋转都会变成 NaN） */
+        /* Orientation: zero/degenerate quaternions fall back to identity (otherwise every later rotation turns into NaN) */
         Quat q = local_rotations ? local_rotations[i] : (Quat){1.0, 0.0, 0.0, 0.0};
         double n = sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
         s->children[i].local_rot = (n > PCORE_EPSILON) ? (Quat){q.w / n, q.x / n, q.y / n, q.z / n}
                                                        : (Quat){1.0, 0.0, 0.0, 0.0};
-        /* 直接赋值（原来是 +=，靠形状槽位刚被清零才没出事）。
-           权重必须为正：0 或负数会让 sum_w 退化，整组子形状的质量分配失去意义。 */
+        /* Plain assignment (it used to be +=, only safe because the shape slot had just been zeroed).
+           Weights must be positive: 0 or negative degrades sum_w and the whole child mass split becomes meaningless. */
         s->children[i].mass_weight = (weights && weights[i] > 0.0) ? weights[i] : 1.0;
         w->shapes[child_shape_ids[i]].ref_count++;
     }
-    /* 局部 AABB：子形状 AABB 先按 local_rot 旋转再并起来。
-       不旋转的话，斜着装的子形状会被宽相 SAP 按过小的盒子剔除 -> 漏检。 */
+    /* Local AABB: rotate each child AABB by its local_rot, then merge them.
+       Without the rotation a tilted child is pruned by the SAP broadphase on too-small boxes -> missed contacts. */
     Vec3 min_p = {1e18, 1e18, 1e18};
     Vec3 max_p = {-1e18, -1e18, -1e18};
     for (int i = 0; i < child_count; ++i)
@@ -1065,7 +1066,7 @@ int pcore_world_create_compound_shape_ex(PCoreWorld *w, const int *child_shape_i
 int pcore_world_create_compound_shape(PCoreWorld *w, const int *child_shape_ids, const Vec3 *local_positions,
                                       const double *weights, int child_count)
 {
-    /* 向后兼容入口：全部子形状朝向取单位四元数（与提交 4 之前完全一致） */
+    /* Backward-compatible entry: every child orientation is identity (identical to before commit 4) */
     return pcore_world_create_compound_shape_ex(w, child_shape_ids, local_positions, NULL, weights, child_count);
 }
 
@@ -1099,7 +1100,7 @@ bool pcore_world_destroy_shape(PCoreWorld *w, int shape_id)
     }
     s->convex_vert_count = 0;
     s->convex_plane_count = 0;
-    /* 渲染棱表属于视图层缓存，形状没了它也得跟着走 */
+    /* The render edge table is a view-layer cache; it has to go when the shape does */
     if (s->type == PCORE_SHAPE_COMPOUND)
     {
         for (int c = 0; c < s->child_count && c < PCORE_MAX_COMPOUND_CHILDREN; ++c)
@@ -1147,7 +1148,7 @@ void pcore_world_clear_shapes(PCoreWorld *w)
         memset(w->shapes[i].children, 0, sizeof(w->shapes[i].children));
         w->shapes[i].active = false;
         w->shapes[i].ref_count = 0;
-        /* 视图棱表跟着形状一起走（内存归世界分配器） */
+        /* The view edge table dies with the shape (memory owned by the world allocator) */
     }
 }
 

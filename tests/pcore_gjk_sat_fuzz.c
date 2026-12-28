@@ -1,7 +1,7 @@
-/* 用 OBB-OBB SAT 当参照，验 GJK/EPA 的“是否碰撞”和“穿透深度” */
+/* Reference OBB-OBB SAT; check GJK/EPA booleans and penetration depth against it */
 #include "pcore_types.h"
 #include "pcore_convex.h"
-#include "pcore_math.h"   /* quat_axes / ang_vel 已上提到数学层 */
+#include "pcore_math.h"   /* quat_axes / ang_vel already promoted to the math layer */
 #include "pcore_single.h"
 #include <math.h>
 #include <stdio.h>
@@ -21,7 +21,7 @@ static double rnd(void)
 
 static Quat rnd_quat(void)
 {
-    /* 均匀随机四元数 */
+    /* uniform random quaternion */
     double u1 = rnd(), u2 = rnd() * 6.283185307179586, u3 = rnd() * 6.283185307179586;
     double s1 = sqrt(1.0 - u1), s2 = sqrt(u1);
     return (Quat){s1 * sin(u2), s1 * cos(u2), s2 * sin(u3), s2 * cos(u3)};
@@ -34,7 +34,7 @@ static Vec3 cross(Vec3 a, Vec3 b)
 }
 static double len(Vec3 a) { return sqrt(dot(a, a)); }
 
-/* 参考实现：OBB-OBB SAT，返回最小重叠量与法线 */
+/* reference impl: OBB-OBB SAT, returns minimum overlap and its axis */
 static int sat_obb(const Vec3 ca, const Vec3 ax[3], Vec3 ha, const Vec3 cb, const Vec3 bx[3], Vec3 hb,
                    double *out_pen, Vec3 *out_n)
 {
@@ -72,7 +72,7 @@ static int sat_obb(const Vec3 ca, const Vec3 ax[3], Vec3 ha, const Vec3 cb, cons
             best_axis = (dot(d, a) >= 0.0) ? a : (Vec3){-a.x, -a.y, -a.z};
         }
     }
-    *out_pen = best;              /* 最小平移距离 = 两倍“半个穿透” */
+    *out_pen = best;              /* min translation distance = 2x half-penetration */
     *out_n = best_axis;
     return 1;
 }
@@ -123,11 +123,11 @@ int main(void)
         PCoreManifold m;
         int gjk_hit = pcore_convex_detect_bodies(&a, 0, &b, 1, prop, &m);
 
-        /* 只在“清晰”的情况下比较，避开贴面附近的容差区 */
+        /* compare only unambiguous cases; skip the tolerance band near face contact */
         int sat_clear = sat_hit && sat_pen > 0.01;
         int sep_clear = !sat_hit;
         if (!sat_clear && !sep_clear)
-            continue; /* 贴着的情况跳过 */
+            continue; /* tangential/ambiguous config, skip */
 
         cases++;
         if (sat_hit && !gjk_hit)
@@ -145,13 +145,14 @@ int main(void)
         }
         else if (sat_hit && gjk_hit)
         {
-            /* EPA 报的穿透深度应与 SAT 的最小平移量可比（差常数倍也算错，单点法不同会差 2 倍） */
+            /* EPA depth must be comparable to SAT min-translation (a constant factor is still
+             * a failure; differing single-point conventions give a 2x gap) */
             double err = fabs(m.points[0].penetration - sat_pen);
             sum_pen_err += err;
             pen_cases++;
             if (err > worst_pen_err)
                 worst_pen_err = err;
-            /* 法线夹角 */
+            /* normal angle */
             double c = fabs(dot(m.normal, sat_n));
             if (c > 1.0)
                 c = 1.0;

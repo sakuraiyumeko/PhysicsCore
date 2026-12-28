@@ -4,9 +4,9 @@
 #include <stdbool.h>
 #include <string.h>
 
-/* 本文件**不依赖任何 pcore 内核头**：只用标准 math.h 加一份本地的三点结构。
-   以前它 include pcore_math.h / pcore_types.h（借 Vec3 与几个常量），
-   迁进插件后那些符号就地定义，内核目录里不再有视图代码。 */
+/* This file **depends on no pcore kernel header**: standard math.h plus a local three-double struct only.
+   It used to include pcore_math.h / pcore_types.h (to borrow Vec3 and a few constants);
+   after the move into the plugin those symbols are defined locally, so the kernel directory holds no view code. */
 typedef struct
 {
     double x, y, z;
@@ -14,26 +14,26 @@ typedef struct
 
 enum
 {
-    DD_TRI = 3,               /* 三角形三个顶点下标 */
-    DD_FACET_MAX = 128,       /* 面表容量（与内核 PCORE_CONVEX_FACET_MAX 同量级） */
-    DD_FACET_MAX_VERTS = 24,  /* 超过这个顶点数直接放弃（与内核一致） */
+    DD_TRI = 3,               /* the triangle's three vertex indices */
+    DD_FACET_MAX = 128,       /* facet table capacity (same order as the kernel's PCORE_CONVEX_FACET_MAX) */
+    DD_FACET_MAX_VERTS = 24,  /* beyond this vertex count give up outright (matches the kernel) */
     DD_EDGE_MAX = DD_FACET_MAX * DD_TRI
 };
 
 /* ============================================================================
-   凸包的视图棱表（**纯函数**：顶点流进、索引对出，不碰世界、不分配）
+   The convex hull's view edge table (**pure function**: vertex stream in, index pairs out, no world access, no allocation)
 
-   提交 3 之后这里不再有任何缓存：调用方给缓冲区，函数只负责几何。
+   Nothing here is cached after commit 3: the caller supplies the buffer, the function only does geometry.
 
-   面枚举沿用内核里那份"三点定面 + 全点同侧"的判据（两边都只看几何，
-   但内核那份还要负责半空间平面表，职责不同，所以各自保留一份，
-   不为了少 40 行代码把渲染拓扑塞回资产结构体里）。
-   棱表要去掉三角剖分留下的共面对角线：一对相邻面法线几乎平行时，
-   它们之间的那条边其实是同一个平面的内部对角线，不该画。
+   Face enumeration reuses the kernel's "three points fix a face + all points on one side" criterion (both
+   sides only look at geometry, but the kernel copy also owns the half-space plane table, different duties,
+   so each keeps its own instead of shoving render topology back into the asset struct to save 40 lines).
+   The edge table must drop the coplanar diagonals left by triangulation: when two adjacent face normals
+   are almost parallel, the edge between them is really an interior diagonal of one plane and must not be drawn.
    ============================================================================ */
 
-/* 三点定面 + 全点同侧；返回去重前的三角形面数量，面数据写进调用方给的数组。
-   数组成对使用：n[f] 是法线，d[f] 是偏移，i[f][3] 是三个顶点下标。 */
+/* Three points fix a face + all points on one side; returns the pre-dedup triangle facet count, facet data goes into the caller's arrays.
+   Arrays are consumed in lockstep: n[f] is the normal, d[f] the offset, i[f][3] the three vertex indices. */
 
 static int dd_collect_facets(const DdVec3 *verts, int n, DdVec3 *fn, double *fd, int fi[][DD_TRI])
 {
@@ -66,7 +66,7 @@ static int dd_collect_facets(const DdVec3 *verts, int n, DdVec3 *fn, double *fd,
                 DdVec3 e2 = {verts[k].x - verts[i].x, verts[k].y - verts[i].y, verts[k].z - verts[i].z};
                 DdVec3 nr = {e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x};
                 double nl = sqrt(nr.x * nr.x + nr.y * nr.y + nr.z * nr.z);
-                if (nl <= tol) /* 共线退化三元组 */
+                if (nl <= tol) /* collinear, degenerate triple */
                     continue;
                 nr.x /= nl;
                 nr.y /= nl;
@@ -95,7 +95,7 @@ static int dd_collect_facets(const DdVec3 *verts, int n, DdVec3 *fn, double *fd,
                 }
                 else
                 {
-                    continue; /* 平面把凸包切开了，不是面 */
+                    continue; /* this plane cuts through the hull, so it is not a face */
                 }
                 fi[facet_count][0] = i;
                 fi[facet_count][1] = j;
@@ -107,7 +107,7 @@ static int dd_collect_facets(const DdVec3 *verts, int n, DdVec3 *fn, double *fd,
     return facet_count;
 }
 
-/* 生成棱表并写进调用方缓冲区：返回写入的棱数。 */
+/* Build the edge table into the caller's buffer: returns the number of edges written. */
 static int dd_build_edges(const DdVec3 *verts, int n, int *out_edges, int max_edges)
 {
     if (!out_edges || max_edges <= 0)
@@ -181,8 +181,8 @@ int pcore_debug_build_convex_edges(const double *points_xyz, int point_count, in
     if (!points_xyz || point_count < 4 || point_count > DD_FACET_MAX_VERTS || !out_edge_indices ||
         max_edges <= 0)
         return 0;
-    /* PCoreRenderPart.points 是 3 * count 个 double 的紧凑布局；DdVec3 就是三个 double，
-       所以可以直接原地当 DdVec3 数组用，不需要拷贝。 */
+    /* PCoreRenderPart.points is a packed 3 * count array of doubles; DdVec3 is exactly three doubles,
+       so it can be used in place as a DdVec3 array, no copy needed. */
     const DdVec3 *verts = (const DdVec3 *)points_xyz;
     return dd_build_edges(verts, point_count, out_edge_indices, max_edges);
 }

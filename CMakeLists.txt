@@ -5,8 +5,8 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# pcore_platform.c 在非 Windows 上用 clock_gettime(CLOCK_MONOTONIC)，
-# 严格 -std=c11 下要显式声明 POSIX.1-1993 才会看到声明（否则回退到 timespec_get）。
+# pcore_platform.c uses clock_gettime(CLOCK_MONOTONIC) off Windows; under strict
+# -std=c11 the declaration only shows up with POSIX.1-1993 declared (else it falls back to timespec_get).
 if(NOT WIN32)
     add_compile_definitions(_POSIX_C_SOURCE=199309L)
 endif()
@@ -73,25 +73,25 @@ foreach(PLUGIN_NAME ${PLUGIN_SUBDIRS})
                 target_compile_definitions(${TARGET_NAME} PRIVATE PCORE_USE_DLL)
                 target_link_libraries(${TARGET_NAME} PRIVATE pcore_sdk)
             endif()
-            # 线框棱表生成器（pcore_debug_draw.c）已经迁进 plugins/pcore/ 当插件内部辅助，
-            # 不再编进 pcore 核心库，所以这里不需要额外的内核 include 路径。
+            # The wireframe edge-table builder (pcore_debug_draw.c) moved into plugins/pcore/ as a plugin-internal helper,
+            # it is no longer compiled into the pcore core library, so no extra kernel include path is needed here.
         endif()
     endif()
 endforeach()
 # ---------------------------------------------------------------------------
-# 4. 审计目标（只对 GNU 工具链开放：--wrap 是 ld 的特性，
-#    UBSan 这里用的是 GCC 的免运行时 trap 模式）
+# 4. Audit targets (GNU toolchain only: --wrap is an ld feature,
+#    and UBSan here uses GCC's runtime-free trap mode)
 # ---------------------------------------------------------------------------
 if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
 
-    # UBSan 目标直接调编译器，平台宏要手动补上
+    # The UBSan targets call the compiler directly, so platform macros must be supplied by hand
     set(PCORE_POSIX_DEFINE "")
     if(NOT WIN32)
         set(PCORE_POSIX_DEFINE "-D_POSIX_C_SOURCE=199309L")
     endif()
 
-    # 内存账本版验收套件：把 SDK 源码直接编进可执行文件，
-    # 这样才能用 --wrap 拦到 SDK 自己的 malloc/free（链接 DLL 就拦不到了）
+    # Memory-ledger acceptance suite: compile the SDK sources straight into the executable,
+    # that is the only way --wrap intercepts the SDK's own malloc/free (linking the DLL misses them)
     add_executable(upgrade_test tests/test_analytical_upgrade.c ${PCORE_SDK_SOURCES})
     target_include_directories(upgrade_test PRIVATE include sdk/pcore)
     target_link_libraries(upgrade_test PRIVATE m)
@@ -100,7 +100,7 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     set_target_properties(upgrade_test PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/build")
 
-    # UBSan trap 版全套：逐个编译 + 立刻运行，任何 UB 直接 ud2 退出
+    # Full UBSan trap set: compile each one + run it immediately, any UB exits straight through ud2
     set(PCORE_AUDIT_SUITES
         test_analytical_upgrade
         pcore_shape_probe
@@ -115,7 +115,7 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
         VERBATIM)
 
     foreach(suite ${PCORE_AUDIT_SUITES})
-        # 验收套件带内存账本，UBSan 版也必须一起带 --wrap，否则 __real_* 没有定义
+        # The acceptance suite carries the memory ledger, the UBSan build needs --wrap too, or __real_* stays undefined
         set(SUITE_WRAP "")
         if(suite STREQUAL "test_analytical_upgrade")
             set(SUITE_WRAP -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free)

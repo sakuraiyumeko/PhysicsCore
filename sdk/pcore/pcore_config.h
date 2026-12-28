@@ -1,85 +1,95 @@
 #ifndef PCORE_CONFIG_H
 #define PCORE_CONFIG_H
 
-/* 引擎全局配置：物理阈值 / 积分切换 / 求解器阻尼与容差。
-   各 .c 不再自带魔法数字，调参只改这里。
-   单位：长度 m、质量 kg、时间 s、角度 rad；(无量纲) 表示比例系数。 */
+/* Engine-wide configuration: physical thresholds / integrator switching / solver damping and tolerances.
+   No .c file carries its own magic numbers any more; tune everything here.
+   Units: length m, mass kg, time s, angle rad; (dimensionless) marks a proportion factor. */
 
 #define PCORE_PI 3.14159265358979323846
-#define PCORE_EPSILON 1e-12      /* 通用除法保护（m 或无量纲，视上下文） */
-#define PCORE_GEOM_EPS 1e-12     /* 几何退化判定：长度 m */
-#define PCORE_MATH_EPS 1e-12     /* pcore_math.h 里向量退化判定 */
-#define PCORE_MIN_DIST_EPS 1e-9  /* 距离/方向的最小模长 m */
+#define PCORE_EPSILON 1e-12      /* generic division guard (m or dimensionless, context-dependent) */
+#define PCORE_GEOM_EPS 1e-12     /* geometry degeneracy test: length m */
+#define PCORE_MATH_EPS 1e-12     /* vector degeneracy test in pcore_math.h */
+#define PCORE_MIN_DIST_EPS 1e-9  /* minimum norm of a distance/direction m */
 #define PCORE_INVALID_INDEX (-1)
-#define PCORE_INVALID_PROP (-1.0)  /* 配对表未设置标记 (无量纲) */
+#define PCORE_INVALID_PROP (-1.0)  /* pair table "unset" marker (dimensionless) */
 #define PCORE_ALL_BITS_MASK 0xFFFFFFFFu
 #define PCORE_TRI_INDICES 3
-#define PCORE_AXIS_ALIGN_THRESH 0.7 /* 构造参考轴时的平行判定 (无量纲) */
-#define PCORE_AABB_MARGIN 0.005        /* 包围盒外扩，防漏检 m */
-/* DBVT 的胖包围盒外扩量：刚体真实 AABB 只要还在胖盒里就不重插，
-   静止/微动的刚体因此零树重构开销。太小会频繁重插，太大会让查询多走几层。 */
+#define PCORE_AXIS_ALIGN_THRESH 0.7 /* parallel test when building a reference axis (dimensionless) */
+#define PCORE_AABB_MARGIN 0.005        /* AABB outward margin, prevents missed hits m */
+/* DBVT fat-AABB margin: while the true body AABB stays inside the fat box it is not
+   reinserted, so resting / micro-moving bodies cost zero tree rebuilds.
+   Too small -> constant reinsertion; too large -> queries walk extra levels. */
 #define PCORE_DBVT_FAT_MARGIN 0.05
-#define PCORE_SLEEP_LIN_VEL_THRESH 0.05 /* 入睡线速度阈值 m/s */
-#define PCORE_SLEEP_ANG_VEL_THRESH 0.05 /* 入睡角速度阈值 rad/s */
-#define PCORE_SLEEP_TIME_THRESH 0.5     /* 连续低速多久后入睡 s */
-#define PCORE_FORCE_WAKE_EPS_SQ 1e-8    /* 外力/力矩唤醒阈值 (N)^2 或 (N·m)^2 */
-#define PCORE_MIN_SOLVER_ITERS 1        /* 速度求解最少迭代次数 */
-#define PCORE_CONTACT_POS_SLOP 0.002      /* 位置纠偏死区，避免抖动 m */
-#define PCORE_CONTACT_BAUMGARTE_BETA 0.45 /* 位置纠偏比例 (无量纲) */
-/* 单点曲率接触（球/胶囊/尖角，point_count == 1）的专用死区与增益。
-   为什么不能直接改全局 slop：2 mm 死区是 20 层盒子塔防抖的标定基准（面接触会互锁）；
-   但球-球这种点接触不一样——2.8 mm 残余穿透经球面几何放大后，每对球能横向错开
-   sqrt(2·d·pen) = 4.6 cm 而接触不断，一串球就能当刚性斜杆用（§5.4 的糖葫芦现象）。
-   实测：20 层塔与链条的流形全是 4 点面接触，这条规则对它们一条都不命中。 */
-#define PCORE_CONTACT_POS_SLOP_POINT_REL 0.1 /* 单点接触死区 = 0.1 * 面接触死区 (无量纲) */
+#define PCORE_SLEEP_LIN_VEL_THRESH 0.05 /* sleep-entry linear velocity threshold m/s */
+#define PCORE_SLEEP_ANG_VEL_THRESH 0.05 /* sleep-entry angular velocity threshold rad/s */
+#define PCORE_SLEEP_TIME_THRESH 0.5     /* how long low speed must persist before sleeping s */
+#define PCORE_FORCE_WAKE_EPS_SQ 1e-8    /* force/torque wake threshold (N)^2 or (N·m)^2 */
+#define PCORE_MIN_SOLVER_ITERS 1        /* minimum velocity-solver iterations */
+#define PCORE_CONTACT_POS_SLOP 0.002      /* position-correction dead zone, kills jitter m */
+#define PCORE_CONTACT_BAUMGARTE_BETA 0.45 /* position-correction ratio (dimensionless) */
+/* Dedicated dead zone and gain for single-point curvature contacts (sphere/capsule/sharp corner,
+   point_count == 1).
+   Why not just enlarge the global slop: the 2 mm dead zone is the calibration baseline that keeps a
+   20-layer box tower from jittering (face contacts interlock);
+   but sphere-sphere point contacts differ -- after the 2.8 mm residual penetration is amplified by
+   spherical geometry, each ball pair can shift sideways by
+   sqrt(2·d·pen) = 4.6 cm while staying in contact, so a string of balls acts as a rigid diagonal strut
+   (the §5.4 candied-hawthorn phenomenon).
+   Measured: the manifolds of the 20-layer tower and of the chain are all 4-point face contacts;
+   this rule does not fire on a single one of them. */
+#define PCORE_CONTACT_POS_SLOP_POINT_REL 0.1 /* point-contact dead zone = 0.1 * face-contact dead zone (dimensionless) */
 #define PCORE_CONTACT_POS_SLOP_POINT (PCORE_CONTACT_POS_SLOP * PCORE_CONTACT_POS_SLOP_POINT_REL) /* 0.2 mm */
 #ifndef PCORE_POSITION_BETA_POINT
-#define PCORE_POSITION_BETA_POINT 0.45 /* 单点接触的纠偏增益（收敛更快，仍 < 1 不发散） */
+#define PCORE_POSITION_BETA_POINT 0.45 /* point-contact correction gain (converges faster, still < 1 so it cannot diverge) */
 #endif
-/* 睡眠接地审计：有睡眠体时每隔这么多帧做一次有根支撑巡检（应对底层纯滑脱） */
+/* Sleep grounding audit: while any body is asleep, sweep for rooted support every this many
+   frames (catches pure slip-out of the bottom layer) */
 #ifndef PCORE_SLEEP_AUDIT_INTERVAL
 #define PCORE_SLEEP_AUDIT_INTERVAL 15
 #endif
 #ifndef PCORE_POSITION_ITERATIONS
-#define PCORE_POSITION_ITERATIONS 8       /* Split Impulse 的伪速度迭代轮数 */
+#define PCORE_POSITION_ITERATIONS 8       /* pseudo-velocity iteration count for Split Impulse */
 #endif
 #ifndef PCORE_POSITION_MAX_CORRECTION
-#define PCORE_POSITION_MAX_CORRECTION 0.02 /* 单步最多推开的穿透量，防一次弹飞 m */
+#define PCORE_POSITION_MAX_CORRECTION 0.02 /* max penetration pushed out per step, prevents a single-step launch m */
 #endif
 #ifndef PCORE_POSITION_BETA
-#define PCORE_POSITION_BETA 0.25          /* 伪速度法的纠偏比例 */
+#define PCORE_POSITION_BETA 0.25          /* correction ratio of the pseudo-velocity method */
 #endif
-/* 冲击传播遍数按岛的最大拓扑层数自适应：
-   max_layer <= PCORE_ISLAND_DEEP_LAYER 的浅岛只做 PCORE_SHOCK_PASSES_MIN 遍（保住吞吐），
-   高层堆叠岛提升到 min(PCORE_SHOCK_PASSES_MAX, max_layer / 2) 遍（保住 20 层塔）。 */
+/* Shock-propagation pass count adapts to the island's max topological layer:
+   shallow islands with max_layer <= PCORE_ISLAND_DEEP_LAYER run only PCORE_SHOCK_PASSES_MIN passes (keep throughput),
+   tall stacked islands are raised to min(PCORE_SHOCK_PASSES_MAX, max_layer / 2) passes (keep the 20-layer tower). */
 #ifndef PCORE_SHOCK_PASSES_MAX
-#define PCORE_SHOCK_PASSES_MAX 8 /* 冲击传播遍数上限：实测 20 层塔需要 8 遍 */
+#define PCORE_SHOCK_PASSES_MAX 8 /* shock-propagation pass cap: measured, a 20-layer tower needs 8 */
 #endif
 #ifndef PCORE_SHOCK_PASSES_MIN
-#define PCORE_SHOCK_PASSES_MIN 2 /* 浅岛只做 2 遍（恢复极速吞吐） */
+#define PCORE_SHOCK_PASSES_MIN 2 /* shallow islands run only 2 passes (restores top throughput) */
 #endif
 #ifndef PCORE_ISLAND_DEEP_LAYER
-#define PCORE_ISLAND_DEEP_LAYER 4 /* 超过这个拓扑层数才算高层堆叠岛 */
+#define PCORE_ISLAND_DEEP_LAYER 4 /* island counts as tall-stacked only above this topological layer count */
 #endif
 #ifndef PCORE_ISLAND_SMALL_BODIES
-#define PCORE_ISLAND_SMALL_BODIES 3 /* 刚体数 <= 该值的岛降低速度迭代次数 */
+#define PCORE_ISLAND_SMALL_BODIES 3 /* islands with body count <= this get reduced velocity iterations */
 #endif
 #ifndef PCORE_ISLAND_SMALL_ITERS
-/* 实测：5 次会让 7 号复合体场景（三个旋转哑铃互撞）把哑铃弹到 5.67 m（基线 2.5 m 以内），
-   6 次起与基线行为一致。小岛本来流形就少，6 次已能拿到 25% 的节省，不必担风险。 */
-#define PCORE_ISLAND_SMALL_ITERS 6 /* 小岛使用的速度迭代次数 */
+/* Measured: 5 lets composite scene #7 (three spinning dumbbells colliding) launch a dumbbell to
+   5.67 m (baseline stays within 2.5 m); 6 and up matches baseline behaviour. Small islands have
+   few manifolds to begin with and 6 already buys a 25% saving -- no reason to take the risk. */
+#define PCORE_ISLAND_SMALL_ITERS 6 /* velocity iteration count used by small islands */
 #endif
-/* 窄相分离轴缓存：独立开放寻址表，容量取 2 的幂，键是刚体对（升序） */
+/* Narrow-phase separating-axis cache: standalone open-addressing table, capacity a power of 2,
+   key is the body pair (ascending) */
 #define PCORE_SEP_CACHE_BUCKETS (1u << 14)
-#define PCORE_SEP_CACHE_PROBE 8 /* 线性探测上限，满了就抢最老的槽位 */
-/* ---------- 按岛残差早退（阶段 B） ----------
-   三重门禁：最低轮数 + 连续安静轮数 + 无显著残留穿透。
-   阈值由五场景联合标定（见 HANDOFF 与提交信息），改动前必须重跑那五组。 */
-/* ---------- 法向 2×2 块求解（LCP 4 分支闭式） ----------
-   det(K) = K00·K11 - K01²。下面两条是**相对**判据（无量纲）：
-   - DET_REL：det 相对 K00·K11 的下限，低于它认为两点几乎重合/矩阵奇异；
-   - COND_MAX：条件数保护，K00²（或 K11²）超过 det 的这么多倍就认为病态。
-   两个都过不去就退回逐点 1D PGS，宁可慢一点也不产生 NaN 或破坏冲击传播标定。 */
+#define PCORE_SEP_CACHE_PROBE 8 /* linear probe limit; when full, evict the oldest slot */
+/* ---------- per-island residual early exit (stage B) ----------
+   Triple gate: minimum iteration count + consecutive quiet iterations + no significant residual penetration.
+   Thresholds were co-calibrated on five scenes (see HANDOFF and commit message); rerun those five before changing. */
+/* ---------- normal 2×2 block solve (LCP closed form, 4 branches) ----------
+   det(K) = K00·K11 - K01². The two below are **relative** criteria (dimensionless):
+   - DET_REL: lower bound on det relative to K00·K11; below it the two points are taken to be
+     nearly coincident / the matrix singular;
+   - COND_MAX: condition-number guard; K00² (or K11²) larger than det by this factor means ill-conditioned.
+   If both fail, fall back to per-point 1D PGS: better slow than produce NaN or break the shock-propagation calibration. */
 #ifndef PCORE_BLOCK_LCP_DET_REL
 #define PCORE_BLOCK_LCP_DET_REL 1e-8
 #endif
@@ -88,120 +98,127 @@
 #endif
 
 #ifndef PCORE_SOLVER_EARLY_EXIT_EPS
-/* 单轮冲量修正残差阈值（动量单位 kg·m/s）。五场景联合标定结果：
-   1e-5 / 1e-4：护栏全绿，但几乎不触发（承重接触每轮仍要修正 ~1e-2）；
-   3e-3：链条拉长仍 5.0%、20 层塔 20/20、布娃娃不变 —— 合法上限，取它；
-   1e-2：链条 5.1%（触及 5.0% 红线，弃）；
-   3e-2：链条 8.6%（明显退化，弃）。 */
+/* Per-iteration impulse-correction residual threshold (momentum units kg·m/s). Five-scene co-calibration:
+   1e-5 / 1e-4: all guards green, but it almost never fires (load-bearing contacts still correct ~1e-2 per pass);
+   3e-3: chain stretch still 5.0%, 20-layer tower 20/20, ragdoll unchanged -- the legal upper bound, take it;
+   1e-2: chain 5.1% (touches the 5.0% red line, rejected);
+   3e-2: chain 8.6% (obvious regression, rejected). */
 #define PCORE_SOLVER_EARLY_EXIT_EPS 3e-3
 #endif
 #ifndef PCORE_SOLVER_EARLY_EXIT_MIN_ITER
-#define PCORE_SOLVER_EARLY_EXIT_MIN_ITER 2 /* 至少跑满这么多轮才允许判收敛 */
+#define PCORE_SOLVER_EARLY_EXIT_MIN_ITER 2 /* must run at least this many iterations before convergence may be declared */
 #endif
 #ifndef PCORE_SOLVER_EARLY_EXIT_QUIET
-#define PCORE_SOLVER_EARLY_EXIT_QUIET 2 /* 连续这么多轮安静才算收敛 */
+#define PCORE_SOLVER_EARLY_EXIT_QUIET 2 /* this many consecutive quiet iterations are required to count as converged */
 #endif
 #ifndef PCORE_SOLVER_EARLY_EXIT_PEN_MULT
-/* 残留穿透门禁 = 该系数 * PCORE_CONTACT_POS_SLOP：
-   有深穿透的岛必须先让位置求解有机会动手，不许提前退。 */
+/* Residual-penetration gate = this factor * PCORE_CONTACT_POS_SLOP:
+   an island with deep penetration must first let the position solver act; no early exit allowed. */
 #define PCORE_SOLVER_EARLY_EXIT_PEN_MULT 1.5
 #endif
 #ifndef PCORE_SOLVER_EARLY_EXIT_EPS_DRIVE
-/* 带软弹簧或活跃电机的岛用更严的阈值（驱动约束的残差衰减更慢） */
+/* Islands with soft springs or active motors use a stricter threshold (drive constraints decay slower) */
 #define PCORE_SOLVER_EARLY_EXIT_EPS_DRIVE 0.25
 #endif
-#define PCORE_WARM_START_FACTOR 0.85      /* 跨帧热启动冲量保留比例 (无量纲) */
-#define PCORE_WARM_MATCH_DIST 0.04        /* 热启动接触点匹配距离 m */
-#define PCORE_RESTITUTION_SLOP_G_MULT 2.0 /* 弹性阈值 = 该系数 * |g| * dt m/s */
+#define PCORE_WARM_START_FACTOR 0.85      /* cross-frame warm-start impulse retention ratio (dimensionless) */
+#define PCORE_WARM_MATCH_DIST 0.04        /* warm-start contact-point match distance m */
+#define PCORE_RESTITUTION_SLOP_G_MULT 2.0 /* restitution threshold = this factor * |g| * dt m/s */
 #ifndef PCORE_RESTITUTION_SLOP_MIN
-/* 弹性阈值下限 m/s：gravity == 0（太空 / 纯中心引力场）时上面那项会归零，
-   微小接近速度会一直触发恢复系数，物体在接触面上无限微弹。 */
+/* Restitution threshold floor m/s: with gravity == 0 (space / pure central field) the term above
+   collapses to zero, tiny approach speeds keep firing restitution, and bodies micro-bounce on the
+   contact surface forever. */
 #define PCORE_RESTITUTION_SLOP_MIN 0.05
 #endif
-#define PCORE_MANIFOLD_CAP_MULT 4         /* 流形容量 = 该倍数 * 刚体数 */
-#define PCORE_PERSIST_BREAK_DIST 0.04 /* 接触点失效距离：法向分离或切向滑移超过它 m */
-#define PCORE_PERSIST_MATCH_DIST 0.02 /* 新旧接触点合并的匹配半径 m */
-#define PCORE_MANIFOLD_POOL_MULT 4    /* 持久流形池容量 = 该倍数 * 刚体数 */
-#define PCORE_MANIFOLD_HASH_MULT 2    /* 哈希桶数 = 该倍数 * 池容量（开放寻址需留余量） */
+#define PCORE_MANIFOLD_CAP_MULT 4         /* manifold capacity = this multiple * body count */
+#define PCORE_PERSIST_BREAK_DIST 0.04 /* contact-point death distance: normal separation or tangential slip beyond it m */
+#define PCORE_PERSIST_MATCH_DIST 0.02 /* match radius for merging old and new contact points m */
+#define PCORE_MANIFOLD_POOL_MULT 4    /* persistent manifold pool capacity = this multiple * body count */
+#define PCORE_MANIFOLD_HASH_MULT 2    /* hash buckets = this multiple * pool capacity (open addressing needs slack) */
 #define PCORE_MANIFOLD_POOL_CAP (PCORE_MAX_BODIES * PCORE_MANIFOLD_POOL_MULT)
 #define PCORE_MANIFOLD_HASH_BUCKETS (PCORE_MANIFOLD_POOL_CAP * PCORE_MANIFOLD_HASH_MULT)
 #define PCORE_MAX_MANIFOLD_POINTS_DEFAULT 4
-#define PCORE_SAT_FACE_BIAS 0.995       /* 面轴优先偏置 (无量纲) */
-#define PCORE_BOX_CLIP_DEPTH_SLOP 0.01  /* 裁剪时允许的面外深度容差 m */
-#define PCORE_BOX_CLIP_EXTENT_SLOP 0.02 /* 裁剪时允许的面内范围容差 m */
-#define PCORE_CCD_CONTACT_BIAS 0.01 /* 扫掠钳位留出的接触余量 m */
-#define PCORE_CONVEX_FACET_MAX_VERTS 24 /* 超过此顶点数不建拓扑，射线走 GJK 回退 */
-#define PCORE_CONVEX_FACET_MAX 128      /* 面/棱/平面表容量 */
-#define PCORE_CONVEX_PLANE_DEDUP_DOT 1e-6 /* 半空间平面按法线去重 (无量纲) */
+#define PCORE_SAT_FACE_BIAS 0.995       /* face-axis preference bias (dimensionless) */
+#define PCORE_BOX_CLIP_DEPTH_SLOP 0.01  /* out-of-plane depth tolerance allowed while clipping m */
+#define PCORE_BOX_CLIP_EXTENT_SLOP 0.02 /* in-plane extent tolerance allowed while clipping m */
+#define PCORE_CCD_CONTACT_BIAS 0.01 /* contact margin left by the sweep clamp m */
+#define PCORE_CONVEX_FACET_MAX_VERTS 24 /* above this vertex count no topology is built; ray casts fall back to GJK */
+#define PCORE_CONVEX_FACET_MAX 128      /* face/edge/plane table capacity */
+#define PCORE_CONVEX_PLANE_DEDUP_DOT 1e-6 /* half-space plane dedup by normal (dimensionless) */
 #define PCORE_GJK_MAX_ITERS 48
 #define PCORE_EPA_MAX_ITERS 48
 #define PCORE_EPA_MAX_FACES 128
-#define PCORE_EPA_TOLERANCE_MIN 1e-9     /* EPA 收敛容差下限 m */
-#define PCORE_EPA_TOLERANCE_REL 1e-6     /* EPA 相对容差 = 系数 * 特征尺度 (无量纲) */
-#define PCORE_EPA_PEN_FLOOR_REL 0.01     /* 退化穿透下限 = 系数 * 特征尺度 (无量纲) */
-#define PCORE_EPA_PEN_FLOOR_MAX 1e-3     /* 退化穿透下限封顶 m */
-/* EPA 内部的两个去重阈值原来写死成长度平方的绝对值（1e-6 / 1e-8），
-   等价于"1 mm / 0.1 mm 以内算同一点"——这对毫米级几何体是灾难（会把整个单形判成重复点），
-   对 10 m 大物体又偏紧。改成按特征尺度缩放，单位：无量纲（乘 char_scale 后才是 m）。 */
-#define PCORE_EPA_DUP_REL 1e-3  /* 单形重复顶点距离 = 系数 * 特征尺度 */
-#define PCORE_EPA_EDGE_REL 1e-4 /* 松散边配对距离 = 系数 * 特征尺度 */
-/* 退化回退法线的候选轴预算：世界六轴 + 质心连线 + 两侧的凸包面法线 */
+#define PCORE_EPA_TOLERANCE_MIN 1e-9     /* EPA convergence tolerance floor m */
+#define PCORE_EPA_TOLERANCE_REL 1e-6     /* EPA relative tolerance = factor * characteristic scale (dimensionless) */
+#define PCORE_EPA_PEN_FLOOR_REL 0.01     /* degenerate penetration floor = factor * characteristic scale (dimensionless) */
+#define PCORE_EPA_PEN_FLOOR_MAX 1e-3     /* degenerate penetration floor cap m */
+/* EPA's two internal dedup thresholds used to be hard-coded absolute squared lengths (1e-6 / 1e-8),
+   i.e. "anything within 1 mm / 0.1 mm is the same point" -- catastrophic for millimetre-scale
+   geometry (the whole simplex gets judged duplicated) and too tight for 10 m bodies.
+   Now scaled by the characteristic scale; unit: dimensionless (becomes m only after multiplying char_scale). */
+#define PCORE_EPA_DUP_REL 1e-3  /* simplex duplicate-vertex distance = factor * characteristic scale */
+#define PCORE_EPA_EDGE_REL 1e-4 /* loose-edge pairing distance = factor * characteristic scale */
+/* Candidate-axis budget for degenerate fallback normals: six world axes + centroid line + hull face normals of both sides */
 #define PCORE_EPA_FALLBACK_MAX_AXES 64
-#define PCORE_CHAR_SCALE_MIN 1e-6        /* 特征尺度下限 m */
+#define PCORE_CHAR_SCALE_MIN 1e-6        /* characteristic scale floor m */
 #define PCORE_HULL_RAY_MARCH_STEPS 32
 #define PCORE_HULL_RAY_BISECT_STEPS 20
-#define PCORE_HULL_RAY_FD_REL 1e-3 /* 横向差分步长 = 系数 * AABB 对角线 (无量纲) */
-/* 薄片凸包的 AABB 弦长可以远大于板厚（一片 2 m × 2 m × 2 mm 的板转 45°，
-   竖直射线的 AABB 弦长 1.42 m，壳层却只有 2.8 mm）。固定 32 步会把壳层整段跳过去，
-   所以采样步数按"弦长 / 局部最小半尺寸（板厚）"自适应：至少 STEPS 步，最多 MAX 步。 */
+#define PCORE_HULL_RAY_FD_REL 1e-3 /* transverse finite-difference step = factor * AABB diagonal (dimensionless) */
+/* A thin-slab hull's AABB chord can be far longer than the plate is thick (a 2 m × 2 m × 2 mm
+   plate rotated 45° gives a vertical-ray AABB chord of 1.42 m while the shell layer is only 2.8 mm).
+   A fixed 32 steps jumps straight over the shell layer, so the sample count adapts to
+   "chord / local minimum half-extent (plate thickness)": at least STEPS, at most MAX. */
 #ifndef PCORE_HULL_RAY_MARCH_FEATURE_FRAC
-#define PCORE_HULL_RAY_MARCH_FEATURE_FRAC 0.5  /* 采样间距上限 = 系数 * 局部最小半尺寸 (无量纲) */
-#define PCORE_HULL_RAY_MARCH_STEPS_MAX 1024   /* 自适应采样步数上限（防病态输入爆时间） */
+#define PCORE_HULL_RAY_MARCH_FEATURE_FRAC 0.5  /* sample spacing cap = factor * local minimum half-extent (dimensionless) */
+#define PCORE_HULL_RAY_MARCH_STEPS_MAX 1024   /* adaptive sample-count cap (keeps pathological input from blowing up the time budget) */
 #endif /* PCORE_HULL_RAY_MARCH_FEATURE_FRAC */
-/* 二分终止：固定 20 次迭代时精度天花板 = 弦长/2^20（2 m 弦长只到 2 µm），
-   达不到"解析分支对齐到 1e-9"的验收要求，所以改成"迭代上限 + 长度容差提前退出"。 */
+/* Bisection termination: with a fixed 20 iterations the precision ceiling is chord/2^20 (a 2 m chord
+   only reaches 2 µm), which misses the "analytic branch aligned to 1e-9" acceptance bar, so it is now
+   "iteration cap + early exit on length tolerance". */
 #ifndef PCORE_HULL_RAY_BISECT_TOL
-#define PCORE_HULL_RAY_BISECT_TOL 1e-10 /* 二分区间终止宽度 m */
+#define PCORE_HULL_RAY_BISECT_TOL 1e-10 /* bisection interval termination width m */
 #define PCORE_HULL_RAY_BISECT_STEPS_MAX 128
 #endif /* PCORE_HULL_RAY_BISECT_TOL */
-#define PCORE_QUAT_TINY_SQ 1e-16 /* 旋转矢量转四元数的泰勒分支阈值 rad^2 */
-#define PCORE_QUAT_TAYLOR_Y2 8.0 /* cos 展开系数：1 - θ²/8 */
-#define PCORE_QUAT_TAYLOR_S2 48.0 /* sin/θ 展开系数：1/2 - θ²/48 */
-#define PCORE_MIN_DRAG_COEFF 1e-8 /* 阻力系数夹底；低于此值走无阻力精确分支 */
-/* 二次风阻闭式解的两个判据（单位见注释）：
-   - MIN_DRAG_EPS：动量/外力的"可忽略"阈值，低于它就不必算方向（kg·m/s）
-   - QUAD_DRAG_LINEAR_REL：cd1 相对 cd2·|v| 的可用上限，超过它说明线性项不可忽略，
-     闭式解不再适用，退回瞬时 k_eff 的指数解（无量纲） */
+#define PCORE_QUAT_TINY_SQ 1e-16 /* Taylor-branch threshold for rotation vector -> quaternion rad^2 */
+#define PCORE_QUAT_TAYLOR_Y2 8.0 /* cos expansion coefficient: 1 - θ²/8 */
+#define PCORE_QUAT_TAYLOR_S2 48.0 /* sin/θ expansion coefficient: 1/2 - θ²/48 */
+#define PCORE_MIN_DRAG_COEFF 1e-8 /* drag coefficient floor; below it the exact drag-free branch is taken */
+/* The two criteria of the quadratic-drag closed form (units in the comments):
+   - MIN_DRAG_EPS: the "negligible" threshold for momentum/force; below it no direction has to be computed (kg·m/s)
+   - QUAD_DRAG_LINEAR_REL: usable upper bound of cd1 relative to cd2·|v|; above it the linear term is
+     not negligible, the closed form no longer applies and we fall back to the instantaneous k_eff
+     exponential solution (dimensionless) */
 #define PCORE_MIN_DRAG_EPS 1e-12
 #define PCORE_QUAD_DRAG_LINEAR_REL 1e-6
-#define PCORE_SPHERE_INERTIA_FACTOR 0.4    /* 实心球 I = 2/5 m r² */
-#define PCORE_SPHERE_INV_FACTOR 2.5        /* 逆惯量 = 2.5 / (m r²) */
-#define PCORE_BOX_INERTIA_FACTOR 3.0       /* 盒 I = m(h²+h²)/3 */
-#define PCORE_CAPSULE_HEMI_VOL 1.3333333333333333 /* 半球体积系数 4/3 */
-#define PCORE_CAPSULE_CYL_AXIAL 0.5        /* 圆柱轴向惯量系数 1/2 */
-#define PCORE_CAPSULE_SPH_FACTOR 0.4       /* 球/半球惯量系数 2/5 */
+#define PCORE_SPHERE_INERTIA_FACTOR 0.4    /* solid sphere I = 2/5 m r² */
+#define PCORE_SPHERE_INV_FACTOR 2.5        /* inverse inertia = 2.5 / (m r²) */
+#define PCORE_BOX_INERTIA_FACTOR 3.0       /* box I = m(h²+h²)/3 */
+#define PCORE_CAPSULE_HEMI_VOL 1.3333333333333333 /* hemisphere volume factor 4/3 */
+#define PCORE_CAPSULE_CYL_AXIAL 0.5        /* cylinder axial inertia factor 1/2 */
+#define PCORE_CAPSULE_SPH_FACTOR 0.4       /* sphere/hemisphere inertia factor 2/5 */
 #define PCORE_CAPSULE_CYL_TRANS_R 3.0
 #define PCORE_CAPSULE_CYL_TRANS_H 4.0
 #define PCORE_CAPSULE_CYL_TRANS_DENOM 12.0
-#define PCORE_CAPSULE_HEMI_COM 0.75        /* 半球质心偏移系数 3/4 */
-#define PCORE_JOINT_POS_BETA 0.35        /* 平移/轴向纠偏比例 (无量纲) */
-#define PCORE_JOINT_SLIDER_ROT_BETA 0.25 /* 滑块双体旋转纠偏比例 (无量纲) */
-#define PCORE_JOINT_MIN_DT 1e-12         /* 关节求解的最小步长 s */
-/* 关节求解器里"有效质量倒数/惯量项太小 -> 该方向约束没意义"的统一判据。
-   单位：(kg^-1) 或 (kg·m²)^-1，看上下文；它们都只是除法保护，不是物理阈值。 */
+#define PCORE_CAPSULE_HEMI_COM 0.75        /* hemisphere centre-of-mass offset factor 3/4 */
+#define PCORE_JOINT_POS_BETA 0.35        /* translation/axial correction ratio (dimensionless) */
+#define PCORE_JOINT_SLIDER_ROT_BETA 0.25 /* slider two-body rotation correction ratio (dimensionless) */
+#define PCORE_JOINT_MIN_DT 1e-12         /* minimum step for joint solving s */
+/* Unified criterion in the joint solver: "inverse effective mass / inertia term too small ->
+   that direction's constraint is meaningless".
+   Units: (kg^-1) or (kg·m²)^-1, depending on context; these are division guards only, not physical thresholds. */
 #define PCORE_JOINT_INV_MASS_EPS 1e-12
-/* 关节轴/参考轴退化判定（无量纲）：叉乘长度低于它就认为两轴共线 */
+/* Joint axis / reference axis degeneracy test (dimensionless): cross length below it means collinear */
 #define PCORE_JOINT_AXIS_EPS 1e-9
-/* 关节限位的温和偏置（Baumgarte on velocity level）：
-   越界深度超过死区后才给一个**单向**回推速度，避免"高速撞限位 -> 硬掰 -> 弹回 -> 再撞"
-   的极限环。死区吃掉数值抖动，系数 < 1 保证不把限位当墙弹。 */
-#define PCORE_JOINT_LIMIT_SLOP 0.002   /* 限位死区：线性 m / 角度 rad */
-#define PCORE_JOINT_LIMIT_BETA 0.2     /* 限位回推比例 (无量纲，< 1) */
-#define PCORE_MESH_TRI_PAD 0.01 /* 网格包围盒/三角形 AABB 外扩 m */
-#define PCORE_BVH_LEAF_SIZE 4      /* 叶子最多容纳的三角形数 */
-#define PCORE_BVH_MAX_DEPTH 32     /* 建树深度上限，防病态输入退化成链表 */
-#define PCORE_BVH_MIN_EXTENT 1e-9  /* 质心跨度低于此值不再切分 m */
-#define PCORE_BVH_STACK_SIZE 64    /* 遍历用的固定栈深度，零动态分配 */
-#define PCORE_FORCE_EPS_SQ 1e-8 /* 施力唤醒阈值 (N)^2 */
+/* Gentle bias for joint limits (Baumgarte on velocity level):
+   only once the overshoot exceeds the dead zone is a **one-way** push-back velocity applied, avoiding the
+   "hit the limit at speed -> hard clamp -> bounce back -> hit again" limit cycle.
+   The dead zone swallows numerical jitter; factor < 1 keeps the limit from behaving like a wall. */
+#define PCORE_JOINT_LIMIT_SLOP 0.002   /* limit dead zone: linear m / angular rad */
+#define PCORE_JOINT_LIMIT_BETA 0.2     /* limit push-back ratio (dimensionless, < 1) */
+#define PCORE_MESH_TRI_PAD 0.01 /* mesh AABB / triangle AABB outward margin m */
+#define PCORE_BVH_LEAF_SIZE 4      /* max triangles per leaf */
+#define PCORE_BVH_MAX_DEPTH 32     /* build-depth cap; keeps pathological input from degenerating into a linked list */
+#define PCORE_BVH_MIN_EXTENT 1e-9  /* stop splitting once the centroid extent drops below this m */
+#define PCORE_BVH_STACK_SIZE 64    /* fixed traversal stack depth, zero dynamic allocation */
+#define PCORE_FORCE_EPS_SQ 1e-8 /* force-application wake threshold (N)^2 */
 
 #endif

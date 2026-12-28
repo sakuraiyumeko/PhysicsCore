@@ -7,19 +7,22 @@
 #include "pcore_math.h"
 #include "pcore_world.h"
 
-/* ---- 平方反比引力子系统：引力源管理 + Yoshida 四阶辛积分 ------------------
-   一阶版把引力当外力累加进 b->force，再由半隐式欧拉推进，积分器只有一阶，
-   长轨道会明显甩出去。这里改成算子分裂：先单独把光滑引力场用四阶辛格式推 dt，
-   再交给 pcore_single_step 处理匀强重力 / 外部持续力 / 阻尼 / 碰撞约束。
+/* ---- Inverse-square gravity subsystem: source management + Yoshida 4th-order symplectic -----
+   The 1st-order version added gravity as an external force into b->force and advanced with
+   semi-implicit Euler, so the integrator was only 1st order and long orbits visibly drifted away.
+   Split the operators instead: advance the smooth gravity field alone by dt with the 4th-order
+   symplectic scheme, then hand off to pcore_single_step for uniform gravity / persistent external
+   forces / damping / contact constraints.
 
-   对称组合（Forest-Ruth / Yoshida）：
+   Symmetric composition (Forest-Ruth / Yoshida):
        D(c1) K(d1) D(c2) K(d2) D(c3) K(d3) D(c4)
    c = { w1/2, (w1+w0)/2, (w1+w0)/2, w1/2 }
    d = { w1, w0, w1 }
    w1 = 1/(2 - 2^(1/3)),  w0 = -2^(1/3) / (2 - 2^(1/3))
-   两组常数各自求和都是 1，整体时间步长守恒；d 中出现负系数是四阶格式的固有代价。 */
+   Both constant sets sum to 1, so the overall time step is preserved; the negative coefficients
+   in d are the inherent price of a 4th-order scheme. */
 
-/* 在当前位置重新评估所有激活引力源的平方反比加速度（不含自作用） */
+/* Re-evaluate the inverse-square acceleration of all active sources at the current position (no self-term) */
 static void gravity_accel(const PCoreWorld *w, int body_idx, const PCoreBody *b, Vec3 *out_acc)
 {
     out_acc->x = 0.0;
@@ -27,8 +30,8 @@ static void gravity_accel(const PCoreWorld *w, int body_idx, const PCoreBody *b,
     out_acc->z = 0.0;
     if (w->gravity_source_count <= 0)
         return;
-    /* 匀强重力也一起进四阶辛格式：这样"中心天体 + 地面重力"的混合场里
-       自由落体不会有每步 ½gΔt² 的位置截断误差 */
+    /* Uniform gravity joins the 4th-order symplectic scheme too: in a mixed field (central body +
+       ground gravity) free fall then carries no O(g*dt^2) position truncation per step */
     double eps2 = w->gravity_softening * w->gravity_softening;
     out_acc->y -= w->gravity;
     for (int s = 0; s < w->gravity_source_count; ++s)
@@ -37,10 +40,10 @@ static void gravity_accel(const PCoreWorld *w, int body_idx, const PCoreBody *b,
         if (!g->active || g->mu == 0.0)
             continue;
         if (g->body_id == body_idx)
-            continue; /* 不自己吸自己 */
+            continue; /* never attract itself */
         Vec3 src = g->pos;
         if (g->body_id >= 0 && g->body_id < w->body_count && w->bodies[g->body_id].active)
-            src = w->bodies[g->body_id].pos; /* 跟随刚体的源 */
+            src = w->bodies[g->body_id].pos; /* source rides on its body */
         Vec3 d = v3_sub(src, b->pos);
         double r2 = v3_dot(d, d) + eps2;
         if (r2 < 1e-12)
@@ -52,7 +55,7 @@ static void gravity_accel(const PCoreWorld *w, int body_idx, const PCoreBody *b,
     }
 }
 
-/* 位置漂移：x += p/m * h */
+/* Position drift: x += p/m * h */
 static void gravity_drift(PCoreWorld *w, double h)
 {
     for (int i = 0; i < w->body_count; ++i)
@@ -67,8 +70,8 @@ static void gravity_drift(PCoreWorld *w, double h)
     }
 }
 
-/* 速度踢动：p += F(x) * h，先把所有加速度算完再统一更新，
-   这样 N 体模式下每个刚体看到的都是同一时刻的邻居位置（不是 Gauss-Seidel 顺序） */
+/* Velocity kick: p += F(x) * h. Evaluate every acceleration first, then update them together,
+   so in N-body mode each body sees its neighbours at the same instant (not a Gauss-Seidel order) */
 static void gravity_kick(PCoreWorld *w, double h)
 {
     Vec3 acc[PCORE_MAX_BODIES];
@@ -91,7 +94,7 @@ static void gravity_kick(PCoreWorld *w, double h)
     }
 }
 
-/* 对一个子步 dt 施加四阶辛引力推进（没有引力源时直接返回） */
+/* Apply one 4th-order symplectic gravity advance over sub-step dt (returns at once with no sources) */
 void pcore_gravity_yoshida_step(PCoreWorld *w, double dt)
 {
     if (!w || w->gravity_source_count <= 0 || dt <= 0.0)
@@ -117,13 +120,13 @@ int pcore_world_add_gravity_source(PCoreWorld *w, Vec3 pos, double mu)
     w->gravity_sources[id].pos = pos;
     w->gravity_sources[id].mu = mu;
     w->gravity_sources[id].body_id = -1;
-    /* 有引力源就不该让刚体“睡着”，否则轨道会突然冻住 */
+    /* With gravity sources bodies must not "fall asleep", otherwise orbits freeze abruptly */
     for (int i = 0; i < w->body_count; ++i)
     {
         w->bodies[i].sleeping = false;
         w->bodies[i].sleep_timer = 0.0;
     }
-    /* 引力子系统负责切换积分器策略：主循环不再特判 gravity_source_count */
+    /* Gravity owns the integrator policy switch: the main loop no longer special-cases gravity_source_count */
     pcore_integrator_select(w);
     return id;
 }
@@ -178,7 +181,7 @@ void pcore_world_set_gravity_softening(PCoreWorld *w, double softening)
     w->gravity_softening = (softening > 0.0) ? softening : 0.0;
 }
 
-/* 把刚体摆成以某个源为中心的圆轨道：v = sqrt(mu / r)，方向沿切向 */
+/* Put a body on a circular orbit around a source: v = sqrt(mu / r), along the tangent */
 void pcore_world_set_circular_orbit(PCoreWorld *w, int body_id, int source_idx)
 {
     if (!w || body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
@@ -198,7 +201,7 @@ void pcore_world_set_circular_orbit(PCoreWorld *w, int body_id, int source_idx)
     Vec3 tangent = v3_cross(r, up);
     if (v3_len_sq(tangent) < 1e-12)
     {
-        /* 半径和 Y 轴共线时换一个参考轴 */
+        /* Radius collinear with the Y axis: use another reference axis */
         Vec3 fallback = {1.0, 0.0, 0.0};
         tangent = v3_cross(r, fallback);
     }
@@ -212,7 +215,7 @@ void pcore_world_set_circular_orbit(PCoreWorld *w, int body_id, int source_idx)
     b->sleep_timer = 0.0;
 }
 
-/* 世界重置时把引力子系统也清空（world_init 调用） */
+/* Clear the gravity subsystem on world reset (called by world_init) */
 void pcore_gravity_reset(PCoreWorld *w)
 {
     if (!w)

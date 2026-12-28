@@ -4,7 +4,7 @@
 #include "pcore_math.h"
 
 
-// 空间点到三角形最近点（Ericson Voronoi 区域法）
+// Closest point from a spatial point to a triangle (Ericson Voronoi region method)
 static Vec3 closest_pt_on_triangle(Vec3 p, Vec3 a, Vec3 b, Vec3 c)
 {
     Vec3 ab = v3_sub(b, a);
@@ -97,9 +97,9 @@ static void add_contact_unique(PCoreManifold *m, Vec3 pt, double pen)
     }
 }
 
-/* ---------- BVH 遍历辅助：固定栈，零动态分配 ---------- */
+/* ---------- BVH traversal helpers: fixed stack, zero dynamic allocation ---------- */
 
-/* 射线与 AABB 的 slab 相交（dir 为单位向量），返回进入距离 */
+/* Ray vs AABB slab intersection (dir is a unit vector), returns the entry distance */
 static bool ray_aabb_local(const Vec3 orig, const Vec3 dir, const PCoreAABB *box, double max_t, double *out_t)
 {
     double t0 = 0.0;
@@ -138,9 +138,10 @@ static bool ray_aabb_local(const Vec3 orig, const Vec3 dir, const PCoreAABB *box
     return true;
 }
 
-/* 单三角形 ray 求交（局部空间，Möller–Trumbore）。
-   BVH 遍历与"没有 BVH 的全量扫描"共用这一份 —— 以前两段几乎逐行重复，
-   改一处忘一处就会让 BVH 与暴力路径给出不同结果（那条断言测过一次就掉 86x 加速）。 */
+/* Single-triangle ray intersection (local space, Moller-Trumbore).
+   BVH traversal and the "no-BVH full scan" share this one copy -- the two blocks used to be
+   near line-by-line duplicates, and fixing one while forgetting the other made BVH and brute force
+   disagree (that assertion, exercised once, cost the 86x speedup). */
 static inline bool ray_triangle_local(const PCoreTriangle *tri, Vec3 o_loc, Vec3 d_loc, double *out_t,
                                      bool *out_front_facing, double *out_denom)
 {
@@ -176,7 +177,7 @@ bool pcore_mesh_detect_body(const PCoreBody *mesh_body, int mesh_idx,
     Vec3 m_axes[3];
     pcore_single_quat_axes(mesh_body->rot, m_axes);
 
-    // 将 other_body 变换到 mesh_body 局部坐标系下进行高效批量三角检测
+    // Transform other_body into mesh_body local space for efficient batched triangle tests
     Vec3 o_pos_loc = world_to_local(mesh_body, m_axes, other_body->pos);
 
     double bound_r = other_body->radius + PCORE_MESH_TRI_PAD;
@@ -256,7 +257,8 @@ bool pcore_mesh_detect_body(const PCoreBody *mesh_body, int mesh_idx,
                     Vec3 seg_a = v3_sub(o_pos_loc, v3_scale(o_axes_loc[1], h));
                     Vec3 seg_b = v3_add(o_pos_loc, v3_scale(o_axes_loc[1], h));
 
-                    // 沿胶囊体轴线采样 5 个球心与三角形求最近点，覆盖端盖与侧壁
+                    // Sample 5 sphere centres along the capsule axis and take closest points on the triangle,
+                    // covering both caps and the side wall
                     const int samples = 5;
                     for (int s = 0; s < samples; ++s)
                     {
@@ -282,7 +284,8 @@ bool pcore_mesh_detect_body(const PCoreBody *mesh_body, int mesh_idx,
                 }
                 else if (other_body->shape == PCORE_SHAPE_BOX)
                 {
-                    // 对 OBB 8 个角点及面中心/棱中点（共 14 个采样点）向三角形投影求穿透
+                    // Project the OBB's 8 corners plus face centres / edge midpoints (14 sample points in total)
+                    // onto the triangle to get penetration
                     Vec3 he = other_body->half_extents;
                     Vec3 pts[14];
                     int idx = 0;
@@ -310,7 +313,8 @@ bool pcore_mesh_detect_body(const PCoreBody *mesh_body, int mesh_idx,
                     {
                         Vec3 q = pts[p];
                         double signed_dist = v3_dot(v3_sub(q, tri->v0), tri->normal);
-                        // 仅处理穿透在单侧表面厚度的点（防背面误吸）
+                        // Only handle points penetrating no deeper than one-sided surface thickness
+                        // (prevents suction from the back face)
                         if (signed_dist <= 0.0 && signed_dist >= -0.35)
                         {
                             Vec3 proj = v3_sub(q, v3_scale(tri->normal, signed_dist));
@@ -371,7 +375,8 @@ bool pcore_mesh_detect_body(const PCoreBody *mesh_body, int mesh_idx,
                 Vec3 seg_a = v3_sub(o_pos_loc, v3_scale(o_axes_loc[1], h));
                 Vec3 seg_b = v3_add(o_pos_loc, v3_scale(o_axes_loc[1], h));
 
-                // 沿胶囊体轴线采样 5 个球心与三角形求最近点，覆盖端盖与侧壁
+                // Sample 5 sphere centres along the capsule axis and take closest points on the triangle,
+                // covering both caps and the side wall
                 const int samples = 5;
                 for (int s = 0; s < samples; ++s)
                 {
@@ -397,7 +402,8 @@ bool pcore_mesh_detect_body(const PCoreBody *mesh_body, int mesh_idx,
             }
             else if (other_body->shape == PCORE_SHAPE_BOX)
             {
-                // 对 OBB 8 个角点及面中心/棱中点（共 14 个采样点）向三角形投影求穿透
+                // Project the OBB's 8 corners plus face centres / edge midpoints (14 sample points in total)
+                // onto the triangle to get penetration
                 Vec3 he = other_body->half_extents;
                 Vec3 pts[14];
                 int idx = 0;
@@ -425,7 +431,8 @@ bool pcore_mesh_detect_body(const PCoreBody *mesh_body, int mesh_idx,
                 {
                     Vec3 q = pts[p];
                     double signed_dist = v3_dot(v3_sub(q, tri->v0), tri->normal);
-                    // 仅处理穿透在单侧表面厚度的点（防背面误吸）
+                    // Only handle points penetrating no deeper than one-sided surface thickness
+                    // (prevents suction from the back face)
                     if (signed_dist <= 0.0 && signed_dist >= -0.35)
                     {
                         Vec3 proj = v3_sub(q, v3_scale(tri->normal, signed_dist));
@@ -450,7 +457,7 @@ bool pcore_mesh_detect_body(const PCoreBody *mesh_body, int mesh_idx,
     Vec3 n_from_mesh_to_other = (nl > PCORE_GEOM_EPS)
                                     ? dir_local_to_world(m_axes, v3_scale(avg_n_loc, 1.0 / nl))
                                     : (Vec3){0.0, 1.0, 0.0};
-    // out_m->normal 约定严格从 body_a 指向 body_b
+    // out_m->normal convention is strictly body_a -> body_b
     out_m->normal = mesh_is_a ? n_from_mesh_to_other : v3_scale(n_from_mesh_to_other, -1.0);
     build_tangent_basis(out_m->normal, &out_m->tangent1, &out_m->tangent2);
     return true;
@@ -461,8 +468,9 @@ bool pcore_mesh_raycast(const PCoreBody *mesh_body, Vec3 orig, Vec3 dir, double 
     const PCoreShapeAsset *asset = mesh_body->shape_asset;
     if (!asset || !asset->triangles || asset->triangle_count <= 0)
         return false;
-    /* 与 pcore_convex_raycast 统一口径：dir 允许非单位长度，但 max_dist 与 out_t
-       一律是世界空间距离。原来直接把 dir 当单位向量用，非单位 dir 会让 t 缩放出错。 */
+    /* Same convention as pcore_convex_raycast: dir may be non-unit length, but max_dist and
+       out_t are always world-space distances. The code used to treat dir as a unit vector, so a
+       non-unit dir made t scale wrongly. */
     double dir_len = v3_len(dir);
     if (dir_len <= PCORE_GEOM_EPS)
         return false;
@@ -513,7 +521,7 @@ bool pcore_mesh_raycast(const PCoreBody *mesh_body, Vec3 orig, Vec3 dir, double 
     }
     else
     {
-        /* 没有 BVH（构建失败或非网格）：回退全量扫描 */
+        /* No BVH (build failed or not a mesh): fall back to a full scan */
         for (int i = 0; i < asset->triangle_count; ++i)
         {
             const PCoreTriangle *tri = &asset->triangles[i];
@@ -537,7 +545,8 @@ bool pcore_mesh_raycast(const PCoreBody *mesh_body, Vec3 orig, Vec3 dir, double 
     }
     return hit;
 }
-/* 单三角形球重叠：AABB 粗筛 + 最近点距离。BVH 与暴力两条路径共用。 */
+/* Single-triangle sphere overlap: AABB prefilter + closest-point distance. Shared by the BVH
+   and brute-force paths. */
 static inline bool sphere_triangle_overlap(const PCoreTriangle *tri, const PCoreAABB *qbox, Vec3 c_loc, double r2)
 {
     if (!tri_aabb_overlap(qbox, &tri->aabb))

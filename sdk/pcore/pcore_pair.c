@@ -5,7 +5,7 @@
 #include <string.h>
 #include "pcore_math.h"
 
-/* 接触求解与 SAT 里用到的标定常数（原来是散落的字面量） */
+/* Calibration constants used by the contact solver and SAT (they used to be scattered literals) */
 
 
 static void make_child_world_body(const PCoreBody *parent, const PCoreCompoundChild *ch,
@@ -20,8 +20,9 @@ static void make_child_world_body(const PCoreBody *parent, const PCoreCompoundCh
     out_child->radius = ch_asset->radius;
     out_child->half_extents = ch_asset->half_extents;
     out_child->pos = local_to_world(parent, axes, ch->local_pos);
-    /* 子形状的朝向也必须合成：R_child = R_parent * R_local（以前只有平移，
-       斜装的子形状会被当成轴对齐的，SAT/GJK 全错）。 */
+    /* The child orientation must be composed as well: R_child = R_parent * R_local (previously only
+       the translation was composed, so a tilted child shape was treated as axis-aligned and SAT/GJK
+       were completely wrong). */
     out_child->rot = pcore_quat_mul(parent->rot, ch->local_rot);
 }
 
@@ -105,9 +106,10 @@ static void closest_pts_segments(Vec3 p1, Vec3 q1, Vec3 p2, Vec3 q2, Vec3 *c1, V
     *c2 = v3_add(p2, v3_scale(d2, t));
 }
 
-/* 4 点剪枝：保留最深点，其余按"拉开距离/面积"贪心挑三个，
-   保证支撑多边形尽可能大（高层堆叠抗倾覆靠这个）。
-   直接在候选数组上工作并返回保留数量，结果写回 pts[0..ret)。 */
+/* 4-point pruning: keep the deepest point, then greedily pick three more by "spread / area" so the
+   support polygon stays as large as possible (anti-toppling of tall stacks depends on this).
+   Works in place on the candidate array and returns the kept count; the result is written back to
+   pts[0..ret). */
 int pcore_pair_select_points(const PCoreContactPoint *pts, int count, int *out_keep)
 {
     if (count <= 0)
@@ -121,14 +123,14 @@ int pcore_pair_select_points(const PCoreContactPoint *pts, int count, int *out_k
     int *keep = out_keep;
     int keep_n = 0;
 
-    /* 1) 最深点 */
+    /* 1) deepest point */
     int deepest = 0;
     for (int i = 1; i < count; ++i)
         if (pts[i].penetration > pts[deepest].penetration)
             deepest = i;
     keep[keep_n++] = deepest;
 
-    /* 2) 距最深点最远 */
+    /* 2) farthest from the deepest point */
     int far_idx = -1;
     double far_d2 = -1.0;
     for (int i = 0; i < count; ++i)
@@ -145,7 +147,7 @@ int pcore_pair_select_points(const PCoreContactPoint *pts, int count, int *out_k
     if (far_idx >= 0)
         keep[keep_n++] = far_idx;
 
-    /* 3) 离两点连线最远 */
+    /* 3) farthest from the line through those two points */
     if (keep_n == 2)
     {
         Vec3 e = v3_sub(pts[keep[1]].world_pt, pts[keep[0]].world_pt);
@@ -167,7 +169,7 @@ int pcore_pair_select_points(const PCoreContactPoint *pts, int count, int *out_k
             keep[keep_n++] = pick;
     }
 
-    /* 4) 与已知三角形成四边形面积最大的那个 */
+    /* 4) largest quad area with the known triangle */
     if (keep_n == 3)
     {
         Vec3 p0 = pts[keep[0]].world_pt;
@@ -196,7 +198,7 @@ int pcore_pair_select_points(const PCoreContactPoint *pts, int count, int *out_k
     return keep_n;
 }
 
-/* 原地压缩版：只要热数据时用（窄相检测函数）。 */
+/* In-place compact version: for when only the hot data is needed (narrow-phase detect functions). */
 int pcore_pair_prune_points(PCoreContactPoint *pts, int count)
 {
     if (count <= PCORE_MAX_MANIFOLD_POINTS)
@@ -223,12 +225,13 @@ bool pcore_pair_detect_plane(const PCoreBody *b, int body_idx, const PCorePlane 
         out_m->body_b = -1;
         out_m->plane_idx = plane_idx;
         out_m->prop = prop;
-        // 流形法线约定：从 body_a 指向 body_b（平面在 -1，所以朝下）
+        // Manifold normal convention: from body_a to body_b (the plane is -1, so it points down)
         out_m->normal = v3_scale(pl->normal, -1.0);
         build_tangent_basis(out_m->normal, &out_m->tangent1, &out_m->tangent2);
-        /* 子形状的接触点先全部收进候选缓冲区，最后统一按支撑面积剪到 4 个。
-           以前是"凑够 4 个就停"，等于按子形状遍历顺序截断——重心偏在一侧时
-           留下的四点是歪的，位置求解会把物体往错误方向掰（倾覆偏斜）。 */
+        /* Collect every child's contact points into the candidate buffer first, then prune to 4 by
+           support area in one pass. It used to "stop as soon as 4 were gathered", which truncates in
+           child-traversal order -- with the centre of mass off to one side the four leftovers are
+           skewed and the position solve bends the body the wrong way (toppling bias). */
         PCoreContactPoint cand[64];
         int cand_n = 0;
         for (int c = 0; c < b->shape_asset->child_count && cand_n < 64; ++c)
@@ -440,22 +443,26 @@ static bool detect_capsule_capsule(const PCoreBody *a, int idx_a, const PCoreBod
     add_pt(m, cp, pen);
     return true;
 }
-/* 线段 [pa,pb] 到轴对齐盒 [-h,+h] 的**精确**最近点（盒局部系）。
-   精确含义：返回的是全局最近距离最优点，不是采样近似。
+/* **Exact** closest point from segment [pa,pb] to the axis-aligned box [-h,+h] (box-local frame).
+   "Exact" means: returns the global minimum of the distance, not a sampled approximation.
 
-   做法：把 dist²(t) 看成 t∈[0,1] 的函数。每根轴上的"越界距离"分量是
-   c_i(t) = max(0, |s_i(t)| - h_i)，而 |s_i(t)| 是分段线性的（在 s_i=0 处折一次，
-   max(0,·) 又在 s_i=±h_i 处各折一次），所以 dist²(t) 是**分段凸二次**函数：
-   在每一段里 c_i(t) 都是一次函数，dist² 是标准二次型，极小点有闭式解。
+   Method: treat dist^2(t) as a function of t in [0,1]. The per-axis "out-of-bounds distance"
+   component is c_i(t) = max(0, |s_i(t)| - h_i), and |s_i(t)| is piecewise linear (one kink at
+   s_i = 0, and max(0,.) adds another kink at each of s_i = +/-h_i), so dist^2(t) is a **piecewise
+   convex quadratic** function: inside every piece c_i(t) is affine, dist^2 is a plain quadratic
+   form, and the minimizer has a closed form.
 
-   实现就是"枚举全部折点 -> 逐段解二次 -> 取全局最小"。折点最多 3 轴 × 3 个 = 9 个，
-   段数因此有硬上界（≤ 7 段 + 端点），整个函数是 O(1)、零迭代的常数时间，
-   与"按 Voronoi 区域分类"给出的是同一个精确解，但不需要手写 26 个区域分支。
+   The implementation is literally "enumerate every breakpoint -> solve the quadratic per piece ->
+   take the global minimum". There are at most 3 axes x 3 breakpoints = 9 breakpoints, so the piece
+   count has a hard upper bound (<= 7 pieces + endpoints); the whole function is O(1) constant time
+   with zero iterations, gives the same exact answer as Voronoi-region classification, and needs no
+   26 hand-written region branches.
 
-   三种退化都在闭式里自然处理：
-   - 线段完全在盒内：dist²≡0，取 t=0（与改造前 best_seg 停在该点的语义一致）；
-   - 线段与盒面平行：对应轴的 c_i 是常数，不产生折点；
-   - 线段退化成点（d≈0）：只有一个候选 t=0。 */
+   All three degeneracies fall out of the closed form:
+   - segment entirely inside the box: dist^2 === 0, take t = 0 (same semantics as the old best_seg
+     stopping at that point);
+   - segment parallel to a box face: that axis' c_i is constant and produces no breakpoint;
+   - segment degenerated to a point (d ~ 0): a single candidate, t = 0. */
 static double seg_box_closest_t(Vec3 pa, Vec3 d, Vec3 h)
 {
     double cand[11];
@@ -469,8 +476,8 @@ static double seg_box_closest_t(Vec3 pa, Vec3 d, Vec3 h)
     {
         double p0 = *p[axis], dv = *dd[axis], hv = *hh[axis];
         if (fabs(dv) <= PCORE_GEOM_EPS)
-            continue; /* 该轴恒定，不产生折点 */
-        /* s_i(t) = p0 + t*dv 与 -hv / 0 / +hv 的交点（只收 (0,1) 内的） */
+            continue; /* axis is constant, no breakpoint */
+        /* Intersections of s_i(t) = p0 + t*dv with -hv / 0 / +hv (keep only those inside (0,1)) */
         const double targets[3] = {-hv, 0.0, hv};
         for (int k = 0; k < 3; ++k)
         {
@@ -480,9 +487,10 @@ static double seg_box_closest_t(Vec3 pa, Vec3 d, Vec3 h)
         }
     }
 
-    /* 内联求值：距离平方 = Σ max(0,|s_i|-h_i)² */
-    /* 折点是按轴顺序追加的，必须先排序；不排序就等于把 [0,1] 切成乱的区间，
-       会漏掉真正的最优段（曾经因此把"线段穿过盒子"判成不相交）。 */
+    /* Inline evaluation: squared distance = sum of max(0,|s_i|-h_i)^2 */
+    /* Breakpoints are appended in axis order, so they must be sorted first; without sorting, [0,1]
+       is cut into scrambled intervals and the truly optimal piece is missed (this once reported
+       "segment passes through the box" as disjoint). */
     for (int a = 1; a < nc; ++a)
     {
         double key = cand[a];
@@ -509,14 +517,14 @@ static double seg_box_closest_t(Vec3 pa, Vec3 d, Vec3 h)
         if (tb - ta <= 0.0)
             continue;
         double mid = 0.5 * (ta + tb);
-        /* 在段内定出每根轴的线性形式 c_i(t) = a_i t + b_i（或恒 0） */
+        /* Fix each axis' affine form inside the piece: c_i(t) = a_i t + b_i (or identically 0) */
         double A = 0.0, B = 0.0, C = 0.0;
         for (int axis = 0; axis < 3; ++axis)
         {
             double p0 = *p[axis], dv = *dd[axis], hv = *hh[axis];
             double sm = p0 + mid * dv;
             if (fabs(sm) <= hv)
-                continue; /* 段内该轴在盒内 -> 贡献恒 0 */
+                continue; /* this axis sits inside the box over the piece -> contributes 0 */
             double sigma = (sm > 0.0) ? 1.0 : -1.0;
             double a = sigma * dv;
             double b = sigma * p0 - hv;
@@ -544,7 +552,7 @@ static double seg_box_closest_t(Vec3 pa, Vec3 d, Vec3 h)
                 d2 += dy * dy;
             if (dz > 0.0)
                 d2 += dz * dz;
-            /* 严格更小才换：完全在盒内时所有候选都是 0，于是保留 t=0 */
+            /* Swap only on a strictly smaller value: everything is 0 when fully inside the box, so t = 0 survives */
             if (best_d2 < 0.0 || d2 < best_d2)
             {
                 best_d2 = d2;
@@ -565,8 +573,9 @@ static bool detect_capsule_box(const PCoreBody *cap, int idx_cap, const PCoreBod
     Vec3 pb = world_to_local(box, axes, pb_w);
     Vec3 h = box->half_extents;
     Vec3 seg_d = v3_sub(pb, pa);
-    /* 精确闭式：一次算出最近点参数（原来这里是 8 步均匀采样 + 4 轮交替投影，
-       采样步长 1/8 会整段跳过"细胶囊斜擦棱角"那种又薄又偏的交集）。 */
+    /* Exact closed form: get the closest-point parameter in one shot (this used to be 8 uniform
+       sample steps + 4 alternating-projection rounds; the 1/8 step skipped whole spans of thin,
+       off-centre intersections such as "a slender capsule grazing a corner obliquely"). */
     double t_best = seg_box_closest_t(pa, seg_d, h);
     Vec3 best_seg = v3_add(pa, v3_scale(seg_d, t_best));
     Vec3 best_box = (Vec3){clamp_d(best_seg.x, -h.x, h.x), clamp_d(best_seg.y, -h.y, h.y),
@@ -580,14 +589,15 @@ static bool detect_capsule_box(const PCoreBody *cap, int idx_cap, const PCoreBod
     double pen;
     if (dist > 1e-12)
     {
-        /* 常规情形：法线沿"盒表面最近点 -> 线段最近点" */
+        /* Regular case: the normal runs from the closest box-surface point to the closest segment point */
         n_local = v3_scale(diff, 1.0 / dist);
         pen = cap->radius - dist;
     }
     else
     {
-        /* 线段已经穿进盒内：退回"最小推出面"。
-           此时 dist=0，没有方向可用，只能取三条轴里离面最近的那一面对外推。 */
+        /* Segment punched into the box: fall back to the "minimum push-out face".
+           dist = 0 here, so there is no direction to use -- take the face whose axis is nearest and
+           push out along it. */
         double dx = h.x - fabs(best_seg.x), dy = h.y - fabs(best_seg.y), dz = h.z - fabs(best_seg.z);
         if (dx <= dy && dx <= dz)
         {
@@ -680,8 +690,9 @@ static bool detect_box_box(const PCoreBody *a, int idx_a, const PCoreBody *b, in
         int face_ax = best_idx % 3;
         double ref_h = (face_ax == 0) ? ref->half_extents.x : ((face_ax == 1) ? ref->half_extents.y : ref->half_extents.z);
         Vec3 hi = inc->half_extents;
-        /* 面裁剪最多能产出 8 个候选点（入射盒 8 个角），先全收进临时缓冲区，
-           超过 4 个再按支撑面积剪枝——直接截前 4 个会让支撑面退化成一条边。 */
+        /* Face clipping yields at most 8 candidates (the incident box's 8 corners); collect them all
+           into the temp buffer first and prune by support area beyond 4 -- taking the first 4 outright
+           degenerates the support face into a single edge. */
         PCoreContactPoint cand[8];
         int cand_n = 0;
         for (int sx = -1; sx <= 1; sx += 2)
@@ -763,7 +774,7 @@ bool pcore_pair_detect_bodies(const PCoreBody *a, int idx_a, const PCoreBody *b,
                 }
             }
         }
-        /* 各子形状的点全收齐，再按支撑面积剪枝到 4 个 */
+        /* Gather every child's points, then prune to 4 by support area */
         if (cand_n == 0)
             return false;
         {
@@ -828,7 +839,7 @@ bool pcore_pair_detect_bodies(const PCoreBody *a, int idx_a, const PCoreBody *b,
     return detect_box_box(a, idx_a, b, idx_b, prop, out_m);
 }
 
-/* 只算动量空间下的相对速度投影；分母已经由 contact_cache 预计算好了。 */
+/* Compute only the momentum-space relative velocity projection; the denominator is already precomputed by contact_cache. */
 static inline double eval_prel(const PCoreBody *a, const PCoreBody *b, const PCoreSolverInertia *si_a,
                                const PCoreSolverInertia *si_b, Vec3 r_a, Vec3 r_b, Vec3 dir)
 {
@@ -861,8 +872,9 @@ void pcore_pair_warm_start(PCoreBody *bodies, PCoreManifold *m)
         PCoreContactPoint *cp = &m->points[i];
         if (cp->acc_jn <= 0.0 && cp->acc_jt1 == 0.0 && cp->acc_jt2 == 0.0)
             continue;
-        /* 衰减后再施加，并把缩放后的值写回累计量：后续 clamp(acc≥0) 与摩擦上限
-           mu*acc_jn 必须和真正施加出去的初值一致，否则第一轮就解出错误增量。 */
+        /* Decay first, then apply, and write the scaled values back into the accumulators: the later
+           clamp(acc >= 0) and the friction bound mu*acc_jn must agree with the initial value actually
+           applied, otherwise the very first iteration solves for a wrong increment. */
         cp->acc_jn *= PCORE_WARM_START_FACTOR;
         cp->acc_jt1 *= PCORE_WARM_START_FACTOR;
         cp->acc_jt2 *= PCORE_WARM_START_FACTOR;
@@ -883,8 +895,9 @@ void pcore_pair_warm_start(PCoreBody *bodies, PCoreManifold *m)
         }
     }
 }
-/* 两点交叉角向耦合：(r0×n)·I⁻¹(r1×n)。I⁻¹ 是对称张量，所以这个量对 (r0,r1) 对称，
-   与对角元共用同一份 pcore_inertia_mul，口径不会漂。 */
+/* Two-point cross angular coupling: (r0 x n) . I^-1 (r1 x n). I^-1 is a symmetric tensor, so this
+   quantity is symmetric in (r0,r1); it shares pcore_inertia_mul with the diagonal terms, so the
+   convention cannot drift. */
 static inline double cross_rot_term(const PCoreSolverInertia *si, Vec3 r0, Vec3 r1, Vec3 n)
 {
     Vec3 c0 = v3_cross(r0, n);
@@ -892,22 +905,25 @@ static inline double cross_rot_term(const PCoreSolverInertia *si, Vec3 r0, Vec3 
     return v3_dot(c0, pcore_inertia_mul(si, c1));
 }
 
-/* 接触法向的 2×2 块求解（LCP 4 分支闭式）。
+/* 2x2 block solve for the contact normal (closed-form LCP, 4 branches).
    ---------------------------------------------------------------------------
-   符号口径（与 eval_prel 严格一致，别照搬速度空间的公式）：
-     prel_n > 0 = 正在靠近；施加正的法向冲量 j≥0 会让 prel_n **减少** K·j。
-     累计冲量 j_new ≥ 0 为变量，目标右端
-        b_i = (1+eff_e_i)·prel_i + Σ_k K_ik j_old_k
-     互补问题： w = K j_new - b ≥ 0,  j_new ≥ 0,  j_newᵀ w = 0。
-   验证与 1D 路径一致：单点时 j_new = b/K 等价于 j_old + (1+e)prel/K（现有代码就是这么写的）。
+   Sign convention (strictly consistent with eval_prel, do not copy velocity-space formulas here):
+     prel_n > 0 = approaching; applying a positive normal impulse j >= 0 makes prel_n **decrease**
+     by K*j. The unknowns are the accumulated impulses j_new >= 0, with right-hand side
+        b_i = (1+eff_e_i)*prel_i + sum_k K_ik*j_old_k
+     complementarity problem: w = K*j_new - b >= 0,  j_new >= 0,  j_new^T*w = 0.
+   Sanity check against the 1D path: for a single point j_new = b/K is equivalent to
+   j_old + (1+e)*prel/K (which is exactly how the existing code writes it).
 
-   K 的构造（两种动态性口径，与 build_contact_cache 的分母**逐字对齐**）：
-     双动态： K_ii = denom_free_n_i（缓存），K_01 = (m_a+m_b) + m_a m_b·(rotA+rotB)
-     单动态： K_ii = denom_free_n_i（缓存），K_01 = 1 + m·rot
-   （缓存里 diag 已经是这个尺度，所以交叉项必须乘同样的质量因子。）
+   Construction of K (two dynamicity cases, **character-for-character aligned** with the
+   build_contact_cache denominators):
+     both dynamic: K_ii = denom_free_n_i (cached), K_01 = (m_a+m_b) + m_a*m_b*(rotA+rotB)
+     one dynamic:  K_ii = denom_free_n_i (cached), K_01 = 1 + m*rot
+   (the cached diag is already on this scale, so the cross term must carry the same mass factors.)
 
-   只在自由模式（非冲击传播锁定）、点数 ≥2、两点都不触发恢复系数时启用；
-   病态（det 相对太小 / 条件数差）或四分支都不成立时返回 false，调用方退回 1D PGS。 */
+   Enabled only in free mode (not shock-propagation locked), with >= 2 points, and when neither
+   point triggers restitution; returns false when ill-conditioned (det relatively too small / bad
+   condition number) or when none of the four branches holds, and the caller falls back to 1D PGS. */
 static bool solve_normal_block2(const PCoreBody *a, const PCoreBody *b, const PCoreSolverInertia *si_a,
                                 const PCoreSolverInertia *si_b, bool a_dyn, bool b_dyn, double base_m,
                                 PCoreManifold *m, const PCoreContactCache *cc, double restitution_slop,
@@ -923,7 +939,7 @@ static bool solve_normal_block2(const PCoreBody *a, const PCoreBody *b, const PC
     double prel0 = eval_prel(a, b, si_a, si_b, ra0, rb0, m->normal);
     double prel1 = eval_prel(a, b, si_a, si_b, ra1, rb1, m->normal);
 
-    /* 恢复系数：与 1D 路径完全同一个判据；只要有一点会弹，整块退回 PGS */
+    /* Restitution: exactly the same criterion as the 1D path; if either point bounces, drop the whole block back to PGS */
     double rel_vn0 = prel0 / base_m;
     double rel_vn1 = prel1 / base_m;
     double inv_pc = 1.0 / (double)m->point_count;
@@ -946,8 +962,9 @@ static bool solve_normal_block2(const PCoreBody *a, const PCoreBody *b, const PC
         K01 = 1.0 + (a_dyn ? a->mass : b->mass) * rot_cross;
 
     double det = K00 * K11 - K01 * K01;
-    /* 病态保护：行列式相对太小、或者条件数差（K00² 远大于 det）都不要用块解。
-       两点几乎重合时 K01→K00，det→0，正好被这条挡住。 */
+    /* Ill-conditioning guard: do not use the block solve when the determinant is relatively too
+       small, or when conditioning is bad (K00^2 far larger than det). Two nearly coincident points
+       give K01 -> K00 and det -> 0, which is exactly what this rejects. */
     if (!(K00 > PCORE_JOINT_INV_MASS_EPS) || !(K11 > PCORE_JOINT_INV_MASS_EPS))
         return false;
     if (det <= PCORE_BLOCK_LCP_DET_REL * K00 * K11)
@@ -963,7 +980,7 @@ static bool solve_normal_block2(const PCoreBody *a, const PCoreBody *b, const PC
         return false;
 
     double inv_det = 1.0 / det;
-    /* 分支 1：双点接触（K 可逆） */
+    /* Branch 1: both points in contact (K invertible) */
     double j0 = (K11 * b0 - K01 * b1) * inv_det;
     double j1 = (K00 * b1 - K01 * b0) * inv_det;
     if (j0 >= 0.0 && j1 >= 0.0)
@@ -972,7 +989,7 @@ static bool solve_normal_block2(const PCoreBody *a, const PCoreBody *b, const PC
         *out_j1 = j1;
         return true;
     }
-    /* 分支 2：点 0 接触、点 1 分离 */
+    /* Branch 2: point 0 in contact, point 1 separating */
     j0 = b0 / K00;
     if (j0 >= 0.0 && (K01 * j0 - b1) >= 0.0)
     {
@@ -980,7 +997,7 @@ static bool solve_normal_block2(const PCoreBody *a, const PCoreBody *b, const PC
         *out_j1 = 0.0;
         return true;
     }
-    /* 分支 3：点 1 接触、点 0 分离 */
+    /* Branch 3: point 1 in contact, point 0 separating */
     j1 = b1 / K11;
     if (j1 >= 0.0 && (K01 * j1 - b0) >= 0.0)
     {
@@ -988,14 +1005,14 @@ static bool solve_normal_block2(const PCoreBody *a, const PCoreBody *b, const PC
         *out_j1 = j1;
         return true;
     }
-    /* 分支 4：双点分离（w = -b ≥ 0 即 b ≤ 0 才成立） */
+    /* Branch 4: both points separating (w = -b >= 0, i.e. only when b <= 0) */
     if (b0 <= 0.0 && b1 <= 0.0)
     {
         *out_j0 = 0.0;
         *out_j1 = 0.0;
         return true;
     }
-    return false; /* 浮点边界情况：退回 1D PGS */
+    return false; /* floating-point edge case: fall back to 1D PGS */
 }
 
 static double solve_velocity_impl(PCoreBody *bodies, const PCoreSolverInertia *iner, const PCoreContactCache *cc,
@@ -1003,28 +1020,36 @@ static double solve_velocity_impl(PCoreBody *bodies, const PCoreSolverInertia *i
 {
     PCoreBody *a = &bodies[m->body_a];
     PCoreBody *b = (m->body_b >= 0) ? &bodies[m->body_b] : NULL;
-    /* lock_* 用于冲击传播：把下层刚体临时当成静态支撑，只把冲量单向传给上层 */
+    /* lock_* is for shock propagation: treat the lower body as a temporary static support and pass
+       the impulse one way only, to the upper body */
     bool a_dyn = (a && a->mass > 0.0 && !lock_a);
     bool b_dyn = (b && b->mass > 0.0 && !lock_b);
     if (!a_dyn && !b_dyn)
         return 0.0;
-    /* 本调用产生的最大冲量修正，供按岛残差早退统计 */
+    /* Largest impulse correction produced by this call, for the island-residual early-out statistic */
     double max_d = 0.0;
-    /* 世界逆惯量从缓存取（1:1 下标），不再每轮调 pcore_single_quat_axes。
-       注意这里的取值条件是"是否为动态体"，**不含 lock**：锁定只决定冲量施加给谁，
-       不改变 denom 的双体口径（锁定侧在 denom 里仍然按动态算，这是原有行为，
-       8 遍冲击传播就是靠这个口径收敛的）。无限平面 body_b == -1 时 b_dyn 已为 false。 */
+    /* World inverse inertia comes from the cache (1:1 indices) instead of calling
+       pcore_single_quat_axes every iteration.
+       Note the condition here is "is a dynamic body", **not** the lock flag: locking only decides who
+       receives the impulse, it does not change the two-body denominator convention (a locked side
+       still counts as dynamic inside denom -- that is the pre-existing behaviour, and the 8
+       shock-propagation passes converge precisely because of it). For an infinite plane
+       (body_b == -1) b_dyn is already false. */
     const PCoreSolverInertia *si_a = (a && a->mass > 0.0) ? &iner[m->body_a] : NULL;
     const PCoreSolverInertia *si_b = (b && b->mass > 0.0) ? &iner[m->body_b] : NULL;
     double base_m = (a_dyn && b_dyn) ? (a->mass + b->mass) : (a_dyn ? a->mass : b->mass);
-    /* ---- 两点法向走 2×2 块求解（LCP 4 分支闭式）----
-       启用条件是**恰好两点**，不是"前两点"，这是按实测收益定的（见提交信息）：
-         · 4 点面接触（平躺的盒子/塔）里块求解和 PGS 抢着分配冲量，反而更差：
-           零重力微弹残余 9.23e-4 → 1.04e-3（越了标定线）、塔 |x| 0.0013 → 0.0026；
-         · 真正的两点接触（盒子用**一条棱**压在平面上、长木板偏载倾倒）里块求解
-           才是有意义的：木板倾角 3.578° → 0.884°，板心回到正确高度 0.0255。
-       其余条件：非冲击传播锁定、两点都不触发恢复系数、矩阵良态。
-       任何一条不满足就 pgs_start 保持 0，整条流形照旧逐点 PGS。 */
+    /* ---- The two-point normal goes through the 2x2 block solve (closed-form LCP, 4 branches) ----
+       The enable condition is **exactly two points**, not "the first two points"; this was decided by
+       measured benefit (see the commit message):
+         . in 4-point face contacts (a box or a tower lying flat) the block solve fights PGS over the
+           impulse split and is actually worse: zero-gravity micro-bounce residual 9.23e-4 -> 1.04e-3
+           (past the calibration line), tower |x| 0.0013 -> 0.0026;
+         . in genuine two-point contacts (a box resting on the plane along **one edge**, a long plank
+           tipping under off-centre load) the block solve is what makes sense: plank tilt
+           3.578 deg -> 0.884 deg, plank centre back to the correct height 0.0255.
+       Remaining conditions: not shock-propagation locked, neither point triggers restitution, matrix
+       well conditioned. If any one fails, pgs_start stays 0 and the whole manifold goes point by
+       point through PGS as before. */
     int pgs_start = 0;
     if (!lock_a && !lock_b && m->point_count == 2)
     {
@@ -1059,7 +1084,7 @@ static double solve_velocity_impl(PCoreBody *bodies, const PCoreSolverInertia *i
             pgs_start = 2;
         }
     }
-    /* 锁定模式的力臂为 0（和 4d1a1d6 完全一致），所以这里按 lock 选值而不是重算叉乘 */
+    /* Lever arms are zero in locked mode (identical to 4d1a1d6), so pick the value by lock instead of recomputing the cross product */
     for (int i = pgs_start; i < m->point_count; ++i)
     {
         PCoreContactPoint *cp = &m->points[i];
@@ -1132,15 +1157,18 @@ static double solve_velocity_impl(PCoreBody *bodies, const PCoreSolverInertia *i
     }
     return max_d;
 }
-/* Split Impulse（伪速度法）位置求解。
-   不再直接改 pos 注入位置能量，而是把穿透深度转成"法向伪速度目标"，
-   按和速度求解器一致的雅可比分配到两个刚体的 pseudo_vel 上；
-   冲量累计做非负钳位，避免多点互相过纠偏。
-   真正的位姿积分在 pcore_pair_apply_pseudo 里统一做一次。
+/* Split Impulse (pseudo-velocity) position solve.
+   No longer writes pos directly (which injects positional energy); instead the penetration depth is
+   turned into a "normal pseudo-velocity target" and distributed onto the two bodies' pseudo_vel
+   through the same Jacobian the velocity solver uses. The accumulated impulse is clamped
+   non-negative so multiple points cannot over-correct against each other.
+   The actual pose integration happens once, in pcore_pair_apply_pseudo.
 
-   伪冲量只作用在平动上（曾经试过 PCORE_SPLIT_IMPULSE_ANGULAR：让伪冲量也带动
-   pseudo_ang_vel，四角接触会解出非零净角速度，盒子被推歪，5 层塔 300 步内就倒；
-   只走平动时同一座塔 1500 步竖向变化只有 0.04）。那条实验分支已经删除。 */
+   Pseudo impulses act on translation only (PCORE_SPLIT_IMPULSE_ANGULAR was tried once: letting the
+   pseudo impulse drive pseudo_ang_vel as well produced a non-zero net angular velocity in
+   four-corner contacts, the box got pushed askew, and a 5-layer tower fell within 300 steps; with
+   translation only, the same tower drifts 0.04 vertically over 1500 steps). That experimental
+   branch has been deleted. */
 static void solve_position_impl(PCoreBody *bodies, PCoreManifold *m, double dt,
                                bool lock_a, bool lock_b)
 {
@@ -1151,14 +1179,16 @@ static void solve_position_impl(PCoreBody *bodies, PCoreManifold *m, double dt,
     if (!a_dyn && !b_dyn)
         return;
 
-    /* 目标法向伪速度：负值表示"应该互相分离"（单位 m/s，下面还要乘 dt） */
+    /* Target normal pseudo velocity: a negative value means "these two should separate" (unit m/s; dt is applied further down) */
     Vec3 n = m->normal;
 
-    /* 单点流形 = 曲率接触（球/胶囊/尖角）。它的残余穿透会被球面几何放大：
-       两个半径 r 的球拉开 d 后，中心距 sqrt(d² + 横向²)，只要还 < 2r 接触就不算断，
-       所以穿透 pen 直接换来 sqrt(2·(2r)·pen) 的横向"套筒"余量：
-       pen = 2.8 mm、r = 0.2 m 时是 4.6 cm，一串球就能当刚性斜杆用（糖葫芦）。
-       面接触（多点）没有这个放大，依旧用 2 mm 死区保 20 层塔的防抖标定。 */
+    /* A single-point manifold means curvature contact (sphere / capsule / sharp corner). Its residual
+       penetration is amplified by the spherical geometry: two spheres of radius r pulled apart by d
+       have centre distance sqrt(d^2 + lateral^2), and the contact is not broken as long as that is
+       still < 2r, so a penetration pen directly buys sqrt(2*(2r)*pen) of lateral "sleeve" slack: at
+       pen = 2.8 mm and r = 0.2 m that is 4.6 cm, so a string of spheres works as a rigid diagonal rod
+       (candied haws on a stick). Face contacts (multi-point) get no such amplification and keep the
+       2 mm dead zone that holds the 20-layer tower anti-jitter calibration. */
     const double pos_slop = (m->point_count == 1) ? PCORE_CONTACT_POS_SLOP_POINT : PCORE_CONTACT_POS_SLOP;
     const double pos_beta = (m->point_count == 1) ? PCORE_POSITION_BETA_POINT : PCORE_POSITION_BETA;
 
@@ -1171,22 +1201,22 @@ static void solve_position_impl(PCoreBody *bodies, PCoreManifold *m, double dt,
             cp->acc_push = 0.0;
             continue;
         }
-        /* 法线 n 由 A 指向 B，分离意味着 A 沿 -n、B 沿 +n 运动，
-           即"B 相对 A 沿 n 的速度"为正。所以目标伪速度取正值：
-           本步要消掉 beta*pen 的穿透量，换算成速度就是 beta*pen/dt。 */
+        /* Normal n points from A to B, so separation means A moves along -n and B along +n, i.e. the
+           velocity of B relative to A along n is positive. Hence the target pseudo velocity is
+           positive: this step removes beta*pen of penetration, which as a velocity is beta*pen/dt. */
         double corr = pos_beta * pen;
         if (corr > PCORE_POSITION_MAX_CORRECTION)
             corr = PCORE_POSITION_MAX_CORRECTION;
         double target = corr / dt;
 
-        /* 当前接触点的相对法向伪速度 */
+        /* Current relative normal pseudo velocity at this contact point */
         double vn = 0.0;
         if (a_dyn)
             vn -= v3_dot(a->pseudo_vel, n);
         if (b_dyn)
             vn += v3_dot(b->pseudo_vel, n);
 
-        /* 有效质量（沿法线，只算平动项） */
+        /* Effective mass (along the normal, translation terms only) */
         double denom = 0.0;
         if (a_dyn)
             denom += 1.0 / a->mass;
@@ -1213,7 +1243,7 @@ static void solve_position_impl(PCoreBody *bodies, PCoreManifold *m, double dt,
     }
 }
 
-/* 把伪速度积分成位姿，然后清零。伪速度的单位是 m/s，所以乘 dt 正好是位移。 */
+/* Integrate pseudo velocity into the pose, then clear it. Pseudo velocity is in m/s, so multiplying by dt gives displacement. */
 void pcore_pair_apply_pseudo(PCoreBody *b, double dt)
 {
     if (!b)
@@ -1229,7 +1259,7 @@ double pcore_pair_solve_velocity(PCoreBody *bodies, const PCoreSolverInertia *in
     return solve_velocity_impl(bodies, iner, cc, m, restitution_slop, false, false);
 }
 
-/* 冲击传播用：把某一侧临时视作静态支撑 */
+/* For shock propagation: treat one side as a temporary static support */
 double pcore_pair_solve_velocity_shock(PCoreBody *bodies, const PCoreSolverInertia *iner,
                                        const PCoreContactCache *cc, PCoreManifold *m, double restitution_slop,
                                        bool lock_a, bool lock_b)
@@ -1242,7 +1272,7 @@ void pcore_pair_solve_position(PCoreBody *bodies, PCoreManifold *m, double dt)
     solve_position_impl(bodies, m, dt, false, false);
 }
 
-/* 冲击传播用：位置层同样可以单向推开 */
+/* For shock propagation: the position layer can also push one-sidedly */
 void pcore_pair_solve_position_shock(PCoreBody *bodies, PCoreManifold *m, double dt, bool lock_a, bool lock_b)
 {
     solve_position_impl(bodies, m, dt, lock_a, lock_b);

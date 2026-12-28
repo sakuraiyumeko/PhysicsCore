@@ -15,8 +15,9 @@ bool pcore_convex_detect_plane(const PCoreBody *b, int body_idx,
 bool pcore_convex_raycast(const PCoreBody *b, Vec3 orig, Vec3 dir, double max_dist,
                           double *out_t, Vec3 *out_n);
 
-/* EPA 退化时的保守回退（MTV 候选轴）。单独导出只为能直测这条路径：
-   实际场景里很难造出"EPA 必失败"的退化用例，不导出就永远测不到。 */
+/* Conservative fallback for degenerate EPA (MTV candidate axes). Exported separately only so
+   this path can be tested directly: a degenerate case where "EPA must fail" is hard to construct
+   in practice, so without exporting it the path would never be covered. */
 void pcore_convex_fallback_contact(const PCoreBody *a, const Vec3 ax_a[3], const PCoreBody *b,
                                    const Vec3 ax_b[3], Vec3 *out_normal, double *out_pen,
                                    Vec3 *out_contact);
