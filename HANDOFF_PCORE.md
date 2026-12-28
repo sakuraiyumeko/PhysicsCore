@@ -1,6 +1,6 @@
 # PCORE 交接文档（Handoff）
 
-> **最终基线：本轮扩展（解析地形 + 自定义力场 + 状态接口）**。再往前：`6fc8f35` 三连发收尾
+> **最终基线：本轮「一核四翼」目录归位 + 准静态电磁翼 + 光学翼**。再往前：`6fc8f35` 三连发收尾
 > （`80e2698` 提交5 收口 → `39fd5f3` 收官纯化 → `06b7d99` 提交A 闭式解析快路径 →
 > `a1968a6` 提交B 2×2 块求解 → `6fc8f35` 提交C DBVT）→
 > `6b5729a` 轨迹探针 → `6132f27` 提交1 射线语义 → `5a74af7` 列场景 →
@@ -84,7 +84,7 @@ A/B：N=1000 −2.5%，N=2000 −3.9%，N=4000 +4.0% —— 在本密集场景�
 ### 1.4 当前审计状态
 
 ```
-七套测试 -O2：      test_analytical_upgrade 102 项全绿；pcore_surface_field 56 项全绿；其余五套 0 失败
+九套测试 -O2：      test_analytical_upgrade 102、pcore_surface_field 56、pcore_wings 25；其余六套 0 失败
 -O3 -march=native： 七套同样全绿、零告警（审计目标显式 -fno-fast-math -ffp-contract=off）
 两档条件编译：      PCORE_ENABLE_SURFACE/FIELD 全开 / 全关，均零告警（真编译 -c，不是 -fsyntax-only）
 内存账本（--wrap）：alloc == free，净字节 0，未知释放 0；扩展热路径增量 0 块 / 0 次
@@ -94,6 +94,78 @@ UBSan trap 全套：   8/8 exit=0（**命令必须带 -Wl,--wrap=...**，见 §5
 20 层塔：           1000 步 / 14 迭代 / 20-20 入睡（轨迹与 6132f27 逐位一致）
 物理轨迹：          1601 行逐位零漂移（本轮新增两个模块后仍然 0 行不同）
 ```
+
+### 1.6 本轮（一核四翼）：目录归位 + em 翼 + optics 翼
+
+**布局**（源码树只搬不改，物理管线一字未动）：
+
+```
+core/                 微内核：刚体/形状/解析地形/关节/查询/通用力场钩子 + pcore_api.h
+addons/gravity/       引力翼：Yoshida 四阶辛 + 7 个公开接口（pcore_gravity_api.h）
+addons/em/            电磁翼：准静态电磁 + 一阶感应（纯 pcore_api.h）
+addons/optics/        光学翼：3D 几何/波动光学（纯 pcore_api.h）
+base/ plugins/        宿主 shell 与渲染插件（不属于物理库）
+```
+
+**单向依赖怎么证明**（不是靠自觉，靠机器）：
+
+| 检查 | 命令 | 结果 |
+|---|---|---|
+| core 不含 addons 头 | `grep -rn '#include.*addons' core/` | 空 |
+| core 无 `../addons` 硬路径 | `grep -rn '\.\./addons' core/` | 空 |
+| core 只经搜索路径拿引力头 | `grep -c '#include "pcore_gravity.h"' core/pcore_world.c` | 1（`-Iaddons/gravity`） |
+| 翼只认公开 API | `gcc -fsyntax-only -Icore addons/em/*.c` | 通过（不给 `-Iaddons/gravity` 也行） |
+| 翼不引用内核符号 | `nm -u em.o \| grep -v '^pcore_sdk_'` | 只剩 libc |
+
+**为什么 em/optics 能只靠 7 个公开函数干活**：`add_force_field`（平动）、`apply_torque`（磁矩）、
+`apply_impulse`（光压）、`get_transform` / `get_velocity`（快照）、`get_body_count`、
+`raycast` + 新增的 `get_body_material` / `get_plane_material`（光学材质查询）。内核不认识电磁或光学。
+
+**新增内核接口（2 个，纯只读，不进步进管线）**：
+`pcore_sdk_get_body_material` / `pcore_sdk_get_plane_material`，无效 id 返回 -1。
+
+**无双重叠加**：平动**只**由力场回调返回的等效力产生，转动**只**由 `pcore_em_step` 里的
+`apply_torque` 产生。`pcore_em_step(em, sub_dt)` 必须在每个物理子步前调用一次——测过：一步匀强
+电场下 `dv = qE dt/m` 精确成立（若重复施力会翻倍）。
+
+**Boris 作为等效力**：回调内部做标准 Boris（半步 E → 磁场旋转 → 半步 E）得到步末动量，
+返回 `F_eff = (p_Boris - p_0)/dt`，内核闭式积分器再把它当恒力推进——动量恰好等于 Boris 结果，
+所以纯磁场 2000 步动能相对漂移 **2.4e-15**，回旋半径 **< 1e-12**（梯形位置律在该场景下只到 O(θ⁴)），
+转角精确等于 `2·atan(θ/2)`。
+
+**踩到并修掉的三件事**：
+
+1. **内核闭合形状从内部打射线返回 `t = 0`**（凸包用质心外推法线，盒用类似回退）。这条语义被现有
+   验收项「ray origin inside the hull: distance 0」钉死，不能改（改了就是漂移）。所以折射光线进
+   介质后拿不到出射面。光学翼用公开 API 自己解：取命中刚体的 AABB，解析求出射线离开该 AABB 的
+   `t_box`，从 `p + d·(t_box+margin)` 反向打一条射线——第一个命中就是远面，法线正好是出射面外法线。
+   早期版本用「2 倍对角线」当探测距离，**被第二块偏振片挡住**（反向射线先撞到它），
+   改成紧贴自身 AABB 后解决。
+2. **`max_bounces` 没接线**：`bounces` 算出来却只用于 `if (bounces < 0)`，递归上限一直是
+   `PCORE_OPTICS_MAX_BOUNCES(32)`。TIR 测试因此跑满了 16 段才发现。已把它放进 trace state。
+3. **只挂电荷源、自身无电荷的刚体不快照**：`em_step` 只快照「有属性」的刚体，于是宿主速度为 0，
+   毕奥-萨伐尔项恒为 0（测试显示 `dv_z = 0`）。加了 `tracked` 标志（有属性**或**被源绑定）。
+   同时 FMA 抽风也提醒了：`-Wunused-but-set-variable` 抓不到「被读但没用于正事」的变量。
+
+**实测（本机 MinGW gcc 15.2，`-O2`，5 轮交叉中位数）**：
+
+| 项 | 数字 |
+|---|---|
+| 主套件 / 地形力场 / 四翼专项 | **102 / 56 / 25** 全绿 |
+| 轨迹基线 | **1601 行，ZERO-DRIFT（0 行不同）** |
+| UBSan trap | **9/9 exit=0**（含轨迹 `--check`） |
+| 两档 `-Wpedantic`（开关全开 / 全关） | **0 告警** |
+| 翼热路径分配 | `pcore_em_step` + 2000 束光线 **0 块 / 0 次** |
+| `bench --wings`（500 带电/磁矩刚体 + 200 束多弹射激光） | em 1.95 ms + kernel 6.40 ms + optics 3.25 ms = **11.75 ms/帧**（840 流形，5.79 段/束）；kernel 内 `integrate` 占 57%（电磁 N² 回调就在里面），`narrowphase` 14% |
+
+**已知模型边界（别当 bug 修）**：
+
+- 电磁是**准静态一阶**：没有推迟、没有自旋磁矩的进动方程、磁偶极子互作用用力学点偶极子公式
+  （`3μ/4πr⁴[...]`），没有 `∇(m·B)` 的高阶项。
+- 光学把偏振片当**面**处理：体状滤光片会被「穿透到远面」再衰减一次，不会在内部来回衰减。
+- 光压用 `I·Δt/c`，`Δt` 由调用方给（默认关）。
+
+---
 
 ### 1.5 本轮（扩展轮）：解析地形 + 自定义力场 + 状态接口
 

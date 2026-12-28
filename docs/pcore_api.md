@@ -1,6 +1,6 @@
 # PCore SDK 开发手册
 
-> 面向外部调用者（不是引擎内部改动）。对应 `include/pcore_api.h` 的全部导出函数。
+> 面向外部调用者。对应 `core/pcore_api.h`（微内核）与 `addons/*/pcore_*_api.h`（三翼）的导出函数。
 > 编译期只需要这一个头文件 + `libpcore_sdk.dll.a`（或 MSVC 的 `.lib`），运行时需要 `libpcore_sdk.dll`。
 
 ---
@@ -251,7 +251,11 @@ void pcore_sdk_set_ccd(PCoreWorld* w, int body_id, double motion_threshold);
 
 ---
 
-## 8. 平方反比引力
+## 8. 平方反比引力（`addons/gravity`）
+
+> 这七个接口已经搬出微内核，声明在 `addons/gravity/pcore_gravity_api.h`。
+> 只用核心的宿主不需要它；用到引力源就要额外 `#include "pcore_gravity_api.h"` 并链接同一个库
+> （构建时把 `addons/gravity` 加进头文件搜索路径即可，源码里不要写相对路径）。
 
 ```c
 int  pcore_sdk_add_gravity_source(PCoreWorld* w, PCoreVec3 pos, double mu);
@@ -460,6 +464,64 @@ bool pcore_sdk_get_contact(const PCoreWorld* w, int index, PCoreContactInfo* out
 
 ---
 
+## 11.5 电磁翼（`addons/em`）
+
+准静态电磁 + 一阶感应。只用公开 API（力场钩子 / 状态查询 / 力矩 / 冲量），内核不认识电磁。
+
+```c
+#include "pcore_em_api.h"
+
+PCoreEMContext *em = pcore_em_create(NULL, NULL, NULL);   /* 定长池，一次分配 */
+pcore_em_bind_world(em, w);                               /* 绑定即注册力场钩子 */
+pcore_em_set_constants(em, 1.0, 1.0, 1e-3);               /* ke, mu0/4pi, 软化半径 */
+pcore_em_set_uniform_field(em, E0, B0, r0);               /* 匀强场 + 磁轴中心 */
+pcore_em_set_b_dot(em, Bdot, false);                      /* false = 用给定的显式值 */
+pcore_em_add_charge_source_for_body(em, star, +1.0);      /* 跟随刚体的点电荷源 */
+pcore_em_set_body_charge(em, probe, -1.0);
+pcore_em_set_body_current(em, coil, IL_local);            /* 局部电流元 I·L */
+pcore_em_set_body_magnetic_moment(em, magnet, m0_local);  /* 局部磁矩 */
+
+for (...) {
+    pcore_em_step(em, sub_dt);            /* 每个物理子步前一次 */
+    pcore_sdk_step(w, sub_dt, 1, iters);  /* 必须 1 个子步，见下 */
+}
+```
+
+- **必须一个物理子步配一次 `pcore_em_step`**：`sub_dt` 与 Boris 半步严格绑定；如果你要
+  `pcore_sdk_step(w, dt, 4, iters)`，就自己循环 4 次 `em_step(dt/4)` + `step(dt/4, 1, iters)`。
+- **不双重施力**：平动只来自力场回调（返回 Boris 等效力 + 安培力），转动只来自 `apply_torque`。
+- 模型：`E = E0 + Σ ke q r/(r²+ε²)^{3/2} + (-½ Ḃ×(x-r0))`；
+  `B = B0 + Σ μ0/4π [q v×r + I L×r]/(r²+ε²)^{3/2} + Σ μ0/4π [3(m·r)r/r² - m]/(r²+ε²)^{3/2}`。
+  偶极子之间额外有点偶极子力 `3μ/4πr⁴[(m₁·m₂)r̂ + ...]`，否则两块磁铁只会转不会吸/斥。
+- 自作用一律跳过（源或刚体 id == 当前刚体）。
+
+## 11.6 光学翼（`addons/optics`）
+
+3D 几何/波动光学，建在 `pcore_sdk_raycast` + 材质查询之上。
+
+```c
+#include "pcore_optics_api.h"
+
+PCoreOpticsContext *o = pcore_optics_create(NULL, NULL, NULL);
+pcore_optics_set_environment(o, 1.0);                          /* 环境折射率 */
+pcore_optics_set_material(o, mat_mirror, OPTICS_MAT_MIRROR, 0.98, 1.0, 0.0, axis);
+pcore_optics_set_material(o, mat_glass,  OPTICS_MAT_DIELECTRIC, 0.0, 1.5, 0.004, axis);
+pcore_optics_set_material(o, mat_pol,    OPTICS_MAT_POLARIZER, 0.0, 1.0, 0.0, axis);
+pcore_optics_set_radiation_pressure(o, true, 1.0 / 60.0);      /* 可选：光压 */
+
+PCoreOpticsRaySeg segs[64];
+int n = pcore_optics_trace_beam(o, w, origin, dir, 550.0, 1.0, pol_dir, 8, segs, 64);
+int m = pcore_optics_trace_polychromatic(o, w, origin, dir, wavelengths, 3, 1.0, pol_dir, 8, segs, 64);
+```
+
+- `mat_id` 就是世界里 `register_material` 用的那个 id（`pcore_sdk_get_body_material` /
+  `_plane_material` 查出来）。没过描述的一律当不透明。
+- 内外介质由 `d·n` 符号判定；TIR 判定 + Schlick 菲涅尔**劈成两支**（先透射后反射，深度优先写进
+  调用方的段数组），强度低于 `PCORE_OPTICS_INTENSITY_FLOOR` 的支路丢弃。
+- 每次出射沿新方向偏移 **1e-6 m** 防自交。介质内部靠「命中体 AABB + 反向探测」找回远面
+  （内核闭合形状从内部打射线返回 `t=0`，这是既有语义，不改）。
+- 偏振片按**面**处理（穿过后沿轴向重新偏振，强度乘马吕斯因子）；体状滤光片会穿透到远面再衰减一次。
+
 ## 12. 渲染桥
 
 ```c
@@ -510,6 +572,8 @@ typedef struct {
 | `PCORE_MAX_COMPOUND_CHILDREN` | 16 | 复合体子形状数 |
 | `PCORE_MAX_MANIFOLD_POINTS` | 4 | 单个流形的接触点上限 |
 | `PCORE_MAX_CUSTOM_FIELDS` | 16 | 自定义三维力场槽位（`pcore_config.h`） |
+| `PCORE_EM_MAX_BODIES` / `PCORE_EM_MAX_SOURCES` | 1024 / 64 | 电磁翼的刚体属性表与点电荷池（`addons/em`） |
+| `PCORE_OPTICS_MAX_MATERIALS` / `_MAX_BOUNCES` | 32 / 32 | 光学材质表与递归上限（`addons/optics`） |
 | `PCORE_ENABLE_SURFACE` / `PCORE_ENABLE_FIELD` | 1 | 两个可选扩展的条件编译开关（0 = 整个模块不进二进制） |
 
 槽位不够时创建函数返回 `-1`，不会崩。`world_init` 会回收形状槽位；刚体槽位靠 `remove_body` 回收。
@@ -552,6 +616,9 @@ typedef struct {
 | 驱动 | `apply_{impulse,force,torque}` `set_{momentum,angular_momentum,mass,rotation,position}` |
 | 读取 | `get_mass` `get_body_count` `get_transform` `get_body_aabb` `get_velocity` `get_contact{_count}` |
 | 力场 | `add_force_field` `remove_force_field` `clear_force_fields` |
+| 引力翼 | `pcore_gravity_api.h`：`add_gravity_source{,_for_body}` `clear_gravity_sources` `set_gravity_source_{pos,mu}` `set_gravity_softening` `set_circular_orbit` |
+| 电磁翼 | `pcore_em_api.h`：`create/destroy/bind_world` `set_constants` `set_uniform_field` `set_b_dot` `add_charge_source{,_for_body}` `clear_sources` `set_body_{charge,current,magnetic_moment}` `step` |
+| 光学翼 | `pcore_optics_api.h`：`create/destroy` `set_environment` `set_material` `set_radiation_pressure` `trace_beam` `trace_polychromatic` |
 | 查询 | `raycast` `overlap_{sphere,aabb}` |
 | 引力 | `add_gravity_source{,_for_body}` `clear_gravity_sources` `set_gravity_source_{pos,mu}` `set_gravity_softening` `set_circular_orbit` |
 | 渲染 | `get_body_render_data` `get_body_render_parts` |
@@ -604,15 +671,15 @@ typedef struct {
 ## 16. 改 SDK 时跑什么
 
 ```bash
-gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Iinclude -Isdk/pcore     tests/pcore_shape_probe.c  sdk/pcore/*.c -lm -o build/probe.exe  && ./build/probe.exe
-gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Iinclude -Isdk/pcore     tests/pcore_gjk_sat_fuzz.c sdk/pcore/*.c -lm -o build/fuzz.exe   && ./build/fuzz.exe
-gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Iinclude -Isdk/pcore -Iplugins/pcore     tests/pcore_scene_smoke.c  sdk/pcore/*.c plugins/pcore/pcore_debug_draw.c -lm     -o build/smoke.exe && ./build/smoke.exe
-gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Iinclude -Isdk/pcore     tests/pcore_gravity.c      sdk/pcore/*.c -lm -o build/grav.exe   && ./build/grav.exe
-gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Iinclude -Isdk/pcore     tests/pcore_integrator.c   sdk/pcore/*.c -lm -o build/inter.exe  && ./build/inter.exe
-gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Iinclude -Isdk/pcore     tests/test_analytical_upgrade.c sdk/pcore/*.c -lm     -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free     -o build/upgrade_test.exe && ./build/upgrade_test.exe
-gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Iinclude -Isdk/pcore     tests/pcore_surface_field.c sdk/pcore/*.c -lm     -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free     -o build/surface_field.exe && ./build/surface_field.exe
+gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Iinclude -Icore -Iaddons/gravity     tests/pcore_shape_probe.c  core/*.c addons/gravity/*.c -lm -o build/probe.exe  && ./build/probe.exe
+gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Iinclude -Icore -Iaddons/gravity     tests/pcore_gjk_sat_fuzz.c core/*.c addons/gravity/*.c -lm -o build/fuzz.exe   && ./build/fuzz.exe
+gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Iinclude -Icore -Iaddons/gravity -Iplugins/pcore     tests/pcore_scene_smoke.c  core/*.c addons/gravity/*.c plugins/pcore/pcore_debug_draw.c -lm     -o build/smoke.exe && ./build/smoke.exe
+gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Iinclude -Icore -Iaddons/gravity     tests/pcore_gravity.c      core/*.c addons/gravity/*.c -lm -o build/grav.exe   && ./build/grav.exe
+gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Iinclude -Icore -Iaddons/gravity     tests/pcore_integrator.c   core/*.c addons/gravity/*.c -lm -o build/inter.exe  && ./build/inter.exe
+gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Iinclude -Icore -Iaddons/gravity     tests/test_analytical_upgrade.c core/*.c addons/gravity/*.c -lm     -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free     -o build/upgrade_test.exe && ./build/upgrade_test.exe
+gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Iinclude -Icore -Iaddons/gravity     tests/pcore_surface_field.c core/*.c addons/gravity/*.c -lm     -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free     -o build/surface_field.exe && ./build/surface_field.exe
 # 物理不许漂移（纯重构/新增可选模块后的硬门）
-gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Iinclude -Isdk/pcore     tests/pcore_trajectory.c sdk/pcore/*.c -lm -o build/traj.exe     && ./build/traj.exe --check tests/baselines/trajectory_baseline.txt
+gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Iinclude -Icore -Iaddons/gravity     tests/pcore_trajectory.c core/*.c addons/gravity/*.c -lm -o build/traj.exe     && ./build/traj.exe --check tests/baselines/trajectory_baseline.txt
 ```
 
 全绿 = 现有行为没退化（主套件 102 项、扩展专项 56 项、轨迹 1601 行 `ZERO-DRIFT`）。

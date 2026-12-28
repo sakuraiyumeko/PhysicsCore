@@ -11,6 +11,7 @@
    Exit code 0 when everything is green.
    ============================================================================ */
 #include "pcore_api.h"
+#include "pcore_gravity_api.h" /* gravity wing: the seven source entry points moved out of the microkernel */
 #include "pcore_convex.h" /* ray branch parity / direct EPA degenerate-fallback test */
 #include "pcore_pair.h"    /* compound-plane detect_plane direct test (bypasses merge's second pruner) */
 #include "pcore_math.h"   /* vector helpers such as v3_add/v3_len (the internal API uses Vec3) */

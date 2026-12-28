@@ -18,7 +18,18 @@ elseif(MSVC)
     set(CMAKE_C_FLAGS_RELEASE "/O2 /DNDEBUG /fp:fast")
 endif()
 
+# "One kernel, four wings": the microkernel lives in core/, the extensions in addons/<wing>/.
+# Core sources reach an addon header only through these include paths (never through a hardcoded
+# ../addons/ relative include). addons/em and addons/optics only ever see core/pcore_api.h.
+set(PCORE_CORE_DIR "${CMAKE_SOURCE_DIR}/core")
+set(PCORE_ADDON_DIR "${CMAKE_SOURCE_DIR}/addons")
+set(PCORE_WINGS gravity em optics)
+
 include_directories(include)
+include_directories(${PCORE_CORE_DIR})
+foreach(wing ${PCORE_WINGS})
+    include_directories(${PCORE_ADDON_DIR}/${wing})
+endforeach()
 
 function(apply_static_mingw target)
     if(MINGW)
@@ -26,19 +37,27 @@ function(apply_static_mingw target)
     endif()
 endfunction()
 
-# 1. Pure Standalone Physics SDK (pcore_sdk.dll + libpcore_sdk.dll.a + pcore_api.h)
-file(GLOB PCORE_SDK_SOURCES CONFIGURE_DEPENDS "sdk/pcore/*.c")
+# 1. Pure Standalone Physics SDK (pcore_sdk.dll + libpcore_sdk.dll.a + public headers)
+#    Core and every wing are statically compiled into one target: zero cross-library overhead,
+#    and the wing sources are still only allowed to use the public core API.
+file(GLOB PCORE_CORE_SOURCES CONFIGURE_DEPENDS "core/*.c")
+file(GLOB PCORE_WING_SOURCES CONFIGURE_DEPENDS "addons/*/*.c")
+set(PCORE_SDK_SOURCES ${PCORE_CORE_SOURCES} ${PCORE_WING_SOURCES})
 add_library(pcore_sdk SHARED ${PCORE_SDK_SOURCES})
-target_include_directories(pcore_sdk PRIVATE "sdk/pcore")
+target_include_directories(pcore_sdk PRIVATE ${PCORE_CORE_DIR} ${PCORE_ADDON_DIR}/gravity)
 target_compile_definitions(pcore_sdk PRIVATE PCORE_BUILD_DLL)
 apply_static_mingw(pcore_sdk)
 set_target_properties(pcore_sdk PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/bin"
     ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/bin/sdk/lib"
 )
+# Ship every public header of the kernel + wings (a host that uses gravity/em/optics needs them)
 add_custom_command(TARGET pcore_sdk POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_SOURCE_DIR}/bin/sdk/include"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/include/pcore_api.h" "${CMAKE_SOURCE_DIR}/bin/sdk/include/pcore_api.h"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/core/pcore_api.h" "${CMAKE_SOURCE_DIR}/bin/sdk/include/pcore_api.h"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/addons/gravity/pcore_gravity_api.h" "${CMAKE_SOURCE_DIR}/bin/sdk/include/pcore_gravity_api.h"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/addons/em/pcore_em_api.h" "${CMAKE_SOURCE_DIR}/bin/sdk/include/pcore_em_api.h"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/addons/optics/pcore_optics_api.h" "${CMAKE_SOURCE_DIR}/bin/sdk/include/pcore_optics_api.h"
 )
 
 # 2. Bootloader executable
@@ -72,6 +91,8 @@ foreach(PLUGIN_NAME ${PLUGIN_SUBDIRS})
             if(PLUGIN_NAME STREQUAL "pcore" OR PLUGIN_NAME STREQUAL "demo")
                 target_compile_definitions(${TARGET_NAME} PRIVATE PCORE_USE_DLL)
                 target_link_libraries(${TARGET_NAME} PRIVATE pcore_sdk)
+                # The demo scene drives the gravity wing through its public header
+                target_include_directories(${TARGET_NAME} PRIVATE "${PCORE_ADDON_DIR}")
             endif()
             # The wireframe edge-table builder (pcore_debug_draw.c) moved into plugins/pcore/ as a plugin-internal helper,
             # it is no longer compiled into the pcore core library, so no extra kernel include path is needed here.
@@ -93,7 +114,7 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     # Memory-ledger acceptance suite: compile the SDK sources straight into the executable,
     # that is the only way --wrap intercepts the SDK's own malloc/free (linking the DLL misses them)
     add_executable(upgrade_test tests/test_analytical_upgrade.c ${PCORE_SDK_SOURCES})
-    target_include_directories(upgrade_test PRIVATE include sdk/pcore)
+    target_include_directories(upgrade_test PRIVATE include ${PCORE_CORE_DIR} ${PCORE_ADDON_DIR}/gravity)
     target_link_libraries(upgrade_test PRIVATE m)
     # The acceptance thresholds were co-calibrated on IEEE double arithmetic at -O2. The shipping
     # Release flags carry -ffast-math (deliberate for the SDK); -std=gnu11 additionally leaves FMA
@@ -110,7 +131,17 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     # Same --wrap ledger: it asserts that the whole hot path (surface collision, force fields,
     # 20k ray queries) allocates nothing at all.
     add_executable(surface_field_test tests/pcore_surface_field.c ${PCORE_SDK_SOURCES})
-    target_include_directories(surface_field_test PRIVATE include sdk/pcore)
+    target_include_directories(surface_field_test PRIVATE include ${PCORE_CORE_DIR} ${PCORE_ADDON_DIR}/gravity)
+
+    # One-kernel-four-wings acceptance suite (gravity split + em + optics)
+    add_executable(wings_test tests/pcore_wings.c ${PCORE_SDK_SOURCES})
+    target_include_directories(wings_test PRIVATE include ${PCORE_CORE_DIR} ${PCORE_ADDON_DIR}/gravity)
+    target_link_libraries(wings_test PRIVATE m)
+    target_link_options(wings_test PRIVATE
+        -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free)
+    target_compile_options(wings_test PRIVATE -O2 -fno-fast-math -ffp-contract=off)
+    set_target_properties(wings_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/build")
     target_link_libraries(surface_field_test PRIVATE m)
     target_compile_options(surface_field_test PRIVATE -O2 -fno-fast-math -ffp-contract=off)
     target_link_options(surface_field_test PRIVATE
@@ -122,6 +153,7 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     set(PCORE_AUDIT_SUITES
         test_analytical_upgrade
         pcore_surface_field
+        pcore_wings
         pcore_shape_probe
         pcore_gjk_sat_fuzz
         pcore_scene_smoke
@@ -137,7 +169,7 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     foreach(suite ${PCORE_AUDIT_SUITES})
         # The two ledger suites need --wrap too, otherwise __real_* stays undefined
         set(SUITE_WRAP "")
-        if(suite STREQUAL "test_analytical_upgrade" OR suite STREQUAL "pcore_surface_field")
+        if(suite STREQUAL "test_analytical_upgrade" OR suite STREQUAL "pcore_surface_field" OR suite STREQUAL "pcore_wings")
             set(SUITE_WRAP -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free)
         endif()
         # pcore_scene_smoke pulls the debug-draw helper out of the pcore plugin, so it needs that path
@@ -157,8 +189,9 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
                     -O1 -g -std=c11 -fsanitize=undefined
                     -fsanitize-undefined-trap-on-error -fno-omit-frame-pointer
                     ${PCORE_POSIX_DEFINE}
-                    -I${CMAKE_SOURCE_DIR}/include -I${CMAKE_SOURCE_DIR}/sdk/pcore ${SUITE_INCLUDES}
+                    -I${CMAKE_SOURCE_DIR}/include -I${PCORE_CORE_DIR} -I${PCORE_ADDON_DIR}/gravity -I${PCORE_ADDON_DIR}/em -I${PCORE_ADDON_DIR}/optics ${SUITE_INCLUDES}
                     ${CMAKE_SOURCE_DIR}/tests/${suite}.c ${PCORE_SDK_SOURCES} ${SUITE_EXTRA_SOURCES}
+                    -ffp-contract=off
                     -lm ${SUITE_WRAP} -o "${CMAKE_SOURCE_DIR}/build/ubsan/${suite}.exe"
             COMMAND "${CMAKE_SOURCE_DIR}/build/ubsan/${suite}.exe" ${SUITE_ARGS}
             COMMENT "UBSan: ${suite}"

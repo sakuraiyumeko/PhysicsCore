@@ -6,11 +6,11 @@
 在仓库根目录执行：
 
 ```bash
-gcc -std=c11 -O2 tests/pcore_shape_probe.c sdk/pcore/*.c -Iinclude -Isdk/pcore -lm -o build/probe.exe && ./build/probe.exe
-gcc -std=c11 -O2 tests/pcore_gjk_sat_fuzz.c  sdk/pcore/*.c -Iinclude -Isdk/pcore -lm -o build/fuzz.exe  && ./build/fuzz.exe
-gcc -std=c11 -O2 tests/pcore_scene_smoke.c  sdk/pcore/*.c plugins/pcore/pcore_debug_draw.c -Iinclude -Isdk/pcore -Iplugins/pcore -lm -o build/smoke.exe && ./build/smoke.exe
-gcc -std=c11 -O2 tests/pcore_gravity.c      sdk/pcore/*.c -Iinclude -Isdk/pcore -lm -o build/grav.exe  && ./build/grav.exe
-gcc -std=c11 -O2 tests/pcore_integrator.c   sdk/pcore/*.c -Iinclude -Isdk/pcore -lm -o build/inter.exe && ./build/inter.exe
+gcc -std=c11 -O2 tests/pcore_shape_probe.c core/*.c addons/gravity/*.c -Iinclude -Icore -Iaddons/gravity -lm -o build/probe.exe && ./build/probe.exe
+gcc -std=c11 -O2 tests/pcore_gjk_sat_fuzz.c  core/*.c addons/gravity/*.c -Iinclude -Icore -Iaddons/gravity -lm -o build/fuzz.exe  && ./build/fuzz.exe
+gcc -std=c11 -O2 tests/pcore_scene_smoke.c  core/*.c addons/gravity/*.c plugins/pcore/pcore_debug_draw.c -Iinclude -Icore -Iaddons/gravity -Iplugins/pcore -lm -o build/smoke.exe && ./build/smoke.exe
+gcc -std=c11 -O2 tests/pcore_gravity.c      core/*.c addons/gravity/*.c -Iinclude -Icore -Iaddons/gravity -lm -o build/grav.exe  && ./build/grav.exe
+gcc -std=c11 -O2 tests/pcore_integrator.c   core/*.c addons/gravity/*.c -Iinclude -Icore -Iaddons/gravity -lm -o build/inter.exe && ./build/inter.exe
 ```
 
 - `pcore_shape_probe.c`：凸包 / 复合形状的端到端行为断言（静止高度、解析惯量、
@@ -24,11 +24,31 @@ gcc -std=c11 -O2 tests/pcore_integrator.c   sdk/pcore/*.c -Iinclude -Isdk/pcore 
 - `pcore_scene_smoke.c`：demo 里 `[6]` 凸包斜坡与 `[7]` 复合体两个场景的无头版，
   外加渲染部件数据（顶点/棱/复合拆分/裸形体尺寸）与形状槽位回收。
 
+## 一核四翼（`pcore_wings.c`，25 项）
+
+```bash
+gcc -O2 -std=c11 -Wall -Wextra -Wpedantic -ffp-contract=off     -Iinclude -Icore -Iaddons/gravity -Iaddons/em -Iaddons/optics     tests/pcore_wings.c core/*.c addons/gravity/*.c addons/em/*.c addons/optics/*.c -lm     -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free     -o build/wings.exe && ./build/wings.exe
+```
+
+| 组 | 断言 |
+|---|---|
+| 内核纯洁性 | 只读材质查询（刚体/平面/无效 id）、查询是纯读 |
+| Boris | 2000 步动能相对漂移 2.4e-15；回旋半径 < 1e-12；转角 = 2·atan(θ/2) |
+| 法拉第 | 静止电荷受 `a = -½ Ḃ×r`（1e-9），只切向；0.42 s 后速度按 a₀t 增长 |
+| 毕奥-萨伐尔 | 运动电荷使第二个运动电荷 `dv = qv×B·dt`（1e-9），反向源翻转符号 |
+| 磁偶极子 | 同向相斥 / 反向相吸，力 = `3μ m²/(4πr⁴)`（1e-6）；匀强场中只转不移 |
+| E×B | 速度选择器直线穿过，横向偏离 **0.0 m**（判据 1e-10） |
+| 无双重施力 | 一步匀强电场 `dv = qE dt/m`（1e-12） |
+| 光学 | 平面镜反射方向（1e-16）；抛物面解析地形聚光到焦点（2e-11 m）；棱镜色散对独立 2D Snell 参考（1e-6，红蓝劈开 2.34°）；TIR 强度 100%；正交偏振片出射归零；光压 `2IΔt/c`（相对 1e-9）；多波长展开 |
+| 分配 | 两个上下文共 2 次分配；`em_step` × 200 + 2000 束光线 **0 块 / 0 次** |
+
+`--wings` 压测：500 带电/磁矩刚体 + 200 束多弹射激光，见下文基准段。
+
 ## 解析函数地形 + 自定义力场专项（`pcore_surface_field.c`）
 
 ```bash
-gcc -O2 -std=c11 -Wall -Wextra -Wpedantic -Iinclude -Isdk/pcore \
-    tests/pcore_surface_field.c sdk/pcore/*.c -lm \
+gcc -O2 -std=c11 -Wall -Wextra -Wpedantic -Iinclude -Icore -Iaddons/gravity \
+    tests/pcore_surface_field.c core/*.c addons/gravity/*.c -lm \
     -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free \
     -o build/surface_field.exe && ./build/surface_field.exe
 ```
@@ -59,7 +79,7 @@ gcc -O2 -std=c11 -Wall -Wextra -Wpedantic -Iinclude -Isdk/pcore \
 用静态指针登记表统计"活块/活字节"，结束时断言 分配次数 == 释放次数 且 净字节 == 0。
 
 ```bash
-gcc -O2 -std=c11 -Wall -Wextra -Iinclude -Isdk/pcore     tests/test_analytical_upgrade.c sdk/pcore/*.c -lm     -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free     -o build/upgrade_test && ./build/upgrade_test
+gcc -O2 -std=c11 -Wall -Wextra -Iinclude -Icore -Iaddons/gravity     tests/test_analytical_upgrade.c core/*.c addons/gravity/*.c -lm     -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free     -o build/upgrade_test && ./build/upgrade_test
 ```
 
 `--wrap` 只作用于我们目标文件里的引用，msvcrt 内部调用拦不到——正好，只算引擎的账。
@@ -71,7 +91,7 @@ UBSan：这套 MinGW **不带 libubsan 运行时**（`-lubsan` 不存在，clang
 `__ubsan_handle_*`：
 
 ```bash
-gcc -O1 -g -std=c11 -fsanitize=undefined -fsanitize-undefined-trap-on-error     -fno-omit-frame-pointer -Iinclude -Isdk/pcore     tests/<任意一个测试>.c sdk/pcore/*.c -lm -o build/ub_test && ./build/ub_test
+gcc -O1 -g -std=c11 -fsanitize=undefined -fsanitize-undefined-trap-on-error     -fno-omit-frame-pointer -Iinclude -Icore -Iaddons/gravity     tests/<任意一个测试>.c core/*.c addons/gravity/*.c -lm -o build/ub_test && ./build/ub_test
 ```
 
 退出码 0 = 全流程无未定义行为；任何 UB（有符号溢出、越界、除零、空指针、对齐、
@@ -83,13 +103,16 @@ gcc -O1 -g -std=c11 -fsanitize=undefined -fsanitize-undefined-trap-on-error     
 
 ```bash
 # 默认容量（1024 刚体）
-gcc -O2 -std=c11 -Iinclude -Isdk/pcore tests/pcore_bench.c sdk/pcore/*.c -lm -o build/bench && ./build/bench
+gcc -O2 -std=c11 -Iinclude -Icore -Iaddons/gravity tests/pcore_bench.c core/*.c addons/gravity/*.c -lm -o build/bench && ./build/bench
 
 # 把容量调到 4096 才能摸到 60/30/15 FPS 临界点（只影响这次编译）
-gcc -O2 -std=c11 -DPCORE_MAX_BODIES=4096 -Iinclude -Isdk/pcore tests/pcore_bench.c sdk/pcore/*.c -lm -o build/bench && ./build/bench
+gcc -O2 -std=c11 -DPCORE_MAX_BODIES=4096 -Iinclude -Icore -Iaddons/gravity tests/pcore_bench.c core/*.c addons/gravity/*.c -lm -o build/bench && ./build/bench
 
 # 扩展 A/B：原基准场景 vs 同规模重负载（解析地形 + 4 个力场 + 20000 条射线/帧）
 ./build/bench --ext --n 2000 --frames 60 --rays 20000
+
+# 一核四翼综合压测：500 带电/磁矩刚体（em）+ 200 束多弹射激光（optics）
+gcc -O2 -std=c11 -DPCORE_MAX_BODIES=4096 -Iinclude -Icore     -Iaddons/gravity -Iaddons/em -Iaddons/optics     tests/pcore_bench.c core/*.c addons/gravity/*.c addons/em/*.c addons/optics/*.c -lm     -o build/bench && ./build/bench --wings --n 500 --frames 20 --beams 200
 ```
 
 `--ext` 输出三段：
@@ -110,8 +133,8 @@ gcc -O2 -std=c11 -DPCORE_MAX_BODIES=4096 -Iinclude -Isdk/pcore tests/pcore_bench
 去重）的验收标准是**逐位一致**，而逐位一致必须拿刚体状态本身比——所以有了这个探针。
 
 ```bash
-gcc -O2 -std=c11 -Wall -Wextra tests/pcore_trajectory.c sdk/pcore/*.c \
-    -Iinclude -Isdk/pcore -lm -o build/traj.exe
+gcc -O2 -std=c11 -Wall -Wextra tests/pcore_trajectory.c core/*.c addons/gravity/*.c \
+    -Iinclude -Icore -Iaddons/gravity -lm -o build/traj.exe
 
 ./build/traj.exe                                                      # 人眼视图
 ./build/traj.exe --dump > /tmp/t.txt                                  # 全精度快照（%.17g）

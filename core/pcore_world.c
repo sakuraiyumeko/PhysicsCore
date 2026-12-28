@@ -1290,18 +1290,9 @@ bool pcore_world_remove_body(PCoreWorld *w, int body_id)
     /* entries in the separation-axis cache that involve this body must be invalidated too */
     sep_cache_clear_body(w, body_id);
     /* A gravity source following this body must be disabled immediately: after slot reuse it
-       becomes "ghost gravity" and drags a completely unrelated new body away. Disabling it means
-       re-selecting the integrator policy (which may restore sleep permission). */
-    for (int gs = 0; gs < w->gravity_source_count; ++gs)
-    {
-        if (w->gravity_sources[gs].active && w->gravity_sources[gs].body_id == body_id)
-        {
-            w->gravity_sources[gs].active = false;
-            w->gravity_sources[gs].mu = 0.0;
-            w->gravity_sources[gs].body_id = -1;
-        }
-    }
-    pcore_integrator_select(w);
+       becomes "ghost gravity" and drags a completely unrelated new body away. The wing owns that
+       logic (it also re-selects the integrator policy, which may restore sleep permission). */
+    pcore_gravity_on_remove_body(w, body_id);
     b->active = false;
     b->shape_asset = NULL;
     w->free_bodies[w->free_body_count++] = body_id;

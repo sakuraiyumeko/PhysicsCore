@@ -2,6 +2,8 @@
    build: see the bench section of tests/README.md
 */
 #include "pcore_api.h"
+#include "pcore_em_api.h"
+#include "pcore_optics_api.h"
 #include "pcore_shape.h"
 #include "pcore_world.h"
 #include "pcore_world.h"
@@ -593,6 +595,203 @@ static void bench_ext(int n_bodies, int frames, int n_rays)
            100.0 * b.ray_ms / (b.avg_ms > 1e-9 ? b.avg_ms : 1e-9));
 }
 
+
+/* ============================================================================
+   "One kernel, four wings" combined stress: N charged / magnetic bodies driven
+   by addons/em, plus 200 multi-bounce beams traced through addons/optics.
+   Usage: ./bench --wings [--n 500] [--frames 60] [--beams 200]
+   ============================================================================ */
+
+typedef struct
+{
+    int n_bodies;
+    int n_beams;
+    double em_step_ms;   /* pcore_em_step only */
+    double kernel_ms;    /* pcore_sdk_step only */
+    double optics_ms;    /* the beam batch only */
+    double total_ms;
+    PCoreStepStatsInfo st;
+    int manifolds;
+    long segments;
+    int charges;
+    int magnets;
+} WingsRow;
+
+/* A damped centripetal well, so 500 mutually repelling charges stay inside the arena */
+static PCoreVec3 wings_em_confine(int id, PCoreVec3 p, PCoreVec3 v, double m, double t, void *ctx)
+{
+    (void)id;
+    (void)v;
+    (void)t;
+    (void)ctx;
+    double k = 1.2 * m;
+    return (PCoreVec3){-k * p.x, -k * (p.y - 3.0), -k * p.z};
+}
+
+static WingsRow run_wings(int n_bodies, int frames, int n_beams)
+{
+    WingsRow r;
+    memset(&r, 0, sizeof(r));
+    r.n_bodies = 0;
+    r.n_beams = n_beams;
+
+    PCoreWorld *w = pcore_sdk_create_world(0.0, 0.0);
+    pcore_sdk_init_tables(w);
+    pcore_sdk_register_material(w, 0, 0.0, 0.35, 0.0, 0.0, 0.02);
+
+    /* One glass slab and one mirror plane as optical furniture */
+    pcore_sdk_register_material(w, 1, 0.0, 0.0, 0.0, 0.0, 0.0); /* mirror */
+    pcore_sdk_register_material(w, 2, 0.0, 0.0, 0.0, 0.0, 0.0); /* glass   */
+    pcore_sdk_add_plane(w, v3(0, 9, 0), v3(0, -1, 0), 1);
+    PCoreVec3 prismv[6] = {{-2, 7.6, -2}, {2, 7.6, -2}, {0, 8.6, -2}, {-2, 7.6, 2}, {2, 7.6, 2}, {0, 8.6, 2}};
+    int pshape = pcore_sdk_create_convex_shape(w, prismv, 6);
+    pcore_sdk_add_body_with_shape(w, pshape, v3(0, 0, 0), 0.0, 2);
+
+    /* The body swarm: alternating charges and magnets, in a shell of radius 5 */
+    int maxn = n_bodies;
+    if (maxn > PCORE_MAX_BODIES - 2)
+        maxn = PCORE_MAX_BODIES - 2;
+    for (int i = 0; i < maxn; ++i)
+    {
+        double a = 2.399963229728653 * (double)i; /* golden angle spiral */
+        double rad = 2.6 * sqrt(((double)i + 0.5) / (double)maxn);
+        PCoreVec3 p = v3(rad * cos(a), 2.2 + 0.8 * ((double)(i % 5) / 5.0), rad * sin(a));
+        int kind = i % 4;
+        int id;
+        if (kind == 0)
+            id = pcore_sdk_add_box(w, p, v3(0.22, 0.22, 0.22), 1.0, 0);
+        else if (kind == 1)
+            id = pcore_sdk_add_sphere(w, p, 0.22, 1.0, 0);
+        else if (kind == 2)
+            id = pcore_sdk_add_capsule(w, p, 0.15, 0.18, 1.0, 0);
+        else
+            id = pcore_sdk_add_sphere(w, p, 0.2, 1.0, 0);
+        if (id < 0)
+            continue;
+        r.n_bodies++;
+    }
+
+    PCoreEMContext *em = pcore_em_create(NULL, NULL, NULL);
+    pcore_em_bind_world(em, w);
+    pcore_em_set_constants(em, 40.0, 20.0, 0.15);
+    pcore_em_set_uniform_field(em, v3(0, 0, 0), v3(0, 0, 40.0), v3(0, 3, 0));
+    pcore_em_set_b_dot(em, v3(0, 0, 0), false);
+    for (int i = 0; i < r.n_bodies; ++i)
+    {
+        if (i % 3 == 0)
+        {
+            pcore_em_set_body_charge(em, i, (i % 2) ? 0.05 : -0.05);
+            r.charges++;
+        }
+        else if (i % 3 == 1)
+        {
+            pcore_em_set_body_magnetic_moment(em, i, v3(0, 0.02 * ((i % 2) ? 1.0 : -1.0), 0));
+            r.magnets++;
+        }
+        else
+        {
+            pcore_em_set_body_current(em, i, v3(0.02, 0.0, 0.0));
+        }
+    }
+    /* one extra field so the lazy-skip gate has more than one entry to walk */
+    pcore_sdk_add_force_field(w, wings_em_confine, NULL, 0xFFFFFFFFu);
+    pcore_sdk_set_step_profiling(w, 1);
+
+    PCoreOpticsContext *op = pcore_optics_create(NULL, NULL, NULL);
+    pcore_optics_set_material(op, 1, OPTICS_MAT_MIRROR, 0.95, 1.0, 0.0, v3(0, 0, 0));
+    pcore_optics_set_material(op, 2, OPTICS_MAT_DIELECTRIC, 0.0, 1.52, 0.004, v3(0, 0, 0));
+
+    for (int f = 0; f < 20; ++f)
+    {
+        pcore_em_step(em, 1.0 / 120.0);
+        pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
+    }
+
+    double sum[7];
+    for (int i = 0; i < 7; ++i)
+        sum[i] = 0.0;
+    double t_em = 0.0, t_kernel = 0.0, t_opt = 0.0;
+    PCoreOpticsRaySeg segbuf[64];
+    unsigned int seed = 2024u;
+    for (int f = 0; f < frames; ++f)
+    {
+        double t0 = now_ms();
+        pcore_em_step(em, 1.0 / 120.0);
+        double t1 = now_ms();
+        pcore_sdk_step(w, 1.0 / 120.0, 1, 8);
+        double t2 = now_ms();
+        pcore_sdk_get_step_stats(w, &r.st);
+        sum[0] += r.st.t_gravity;
+        sum[1] += r.st.t_integrate;
+        sum[2] += r.st.t_broadphase;
+        sum[3] += r.st.t_narrowphase;
+        sum[4] += r.st.t_vel_solver;
+        sum[5] += r.st.t_pos_solver;
+        sum[6] += r.st.t_sleep;
+
+        for (int k = 0; k < n_beams; ++k)
+        {
+            seed = seed * 1664525u + 1013904223u;
+            double x = ((double)((seed >> 8) & 0xFFFF) / 65535.0) * 8.0 - 4.0;
+            seed = seed * 1664525u + 1013904223u;
+            double z = ((double)((seed >> 8) & 0xFFFF) / 65535.0) * 8.0 - 4.0;
+            r.segments += pcore_optics_trace_beam(op, w, v3(x, 12.0, z), v3(0.05, -1.0, 0.03), 550.0, 1.0,
+                                                  v3(1, 0, 0), 8, segbuf, 64);
+        }
+        double t3 = now_ms();
+        t_em += t1 - t0;
+        t_kernel += t2 - t1;
+        t_opt += t3 - t2;
+    }
+    r.em_step_ms = t_em / (double)frames;
+    r.kernel_ms = t_kernel / (double)frames;
+    r.optics_ms = t_opt / (double)frames;
+    r.total_ms = (t_em + t_kernel + t_opt) / (double)frames;
+    r.st.t_gravity = sum[0] / frames;
+    r.st.t_integrate = sum[1] / frames;
+    r.st.t_broadphase = sum[2] / frames;
+    r.st.t_narrowphase = sum[3] / frames;
+    r.st.t_vel_solver = sum[4] / frames;
+    r.st.t_pos_solver = sum[5] / frames;
+    r.st.t_sleep = sum[6] / frames;
+    r.manifolds = w->contacts.count;
+
+    pcore_optics_destroy(op);
+    pcore_em_destroy(em);
+    pcore_sdk_destroy_world(w);
+    return r;
+}
+
+static void bench_wings(int n_bodies, int frames, int n_beams)
+{
+    printf("==== one kernel, four wings: combined stress (%d frames, dt = 1/120, 8 solver iterations) ====\n\n", frames);
+    WingsRow r = run_wings(n_bodies, frames, n_beams);
+
+    printf("%-42s %12s\n", "component", "ms/frame");
+    printf("%-42s %12.3f\n", "addons/em  pcore_em_step (N^2 field snapshot + torque)", r.em_step_ms);
+    printf("%-42s %12.3f\n", "core       pcore_sdk_step (incl. em force callback)", r.kernel_ms);
+    printf("%-42s %12.3f\n", "addons/optics  beam batch", r.optics_ms);
+    printf("%-42s %12.3f\n", "total", r.total_ms);
+    printf("\n%-42s %12d\n", "bodies", r.n_bodies);
+    printf("%-42s %12d / %d\n", "charged / magnetic", r.charges, r.magnets);
+    printf("%-42s %12d\n", "beams per frame", r.n_beams);
+    printf("%-42s %12.1f (%.2f per beam per frame)\n", "segments per frame",
+           (double)r.segments / (double)(frames > 0 ? frames : 1),
+           (double)r.segments / (double)((frames > 0 ? frames : 1) * (r.n_beams > 0 ? r.n_beams : 1)));
+    printf("%-42s %12d\n", "manifolds", r.manifolds);
+
+    ExtRow fake;
+    memset(&fake, 0, sizeof(fake));
+    fake.n = r.n_bodies;
+    fake.st = r.st;
+    fake.manifolds = r.manifolds;
+    fake.step_ms = r.kernel_ms;
+    print_stage_table("(wings) kernel step only; em and optics run outside it", &fake);
+    printf("\n[note] pcore_em_step and the beam batch run outside pcore_world_step, so the seven stages\n"
+           "       above account for the kernel step alone (%.2f of %.2f ms).\n",
+           r.kernel_ms, r.total_ms);
+}
+
 int main(int argc, char **argv)
 {
     int scales[16] = {100, 200, 500, 1000, 1500, 2000, 3000, 4000};
@@ -600,6 +799,8 @@ int main(int argc, char **argv)
     int FRAMES = 120;
     int queries_mode = 0;
     int ext_mode = 0;
+    int wings_mode = 0;
+    int n_beams = 200;
     int n_rays = 20000;
     /* optional args: --n <scale list...> --frames <frame count>
        Large-N runs are noisy (same source, 5 runs can differ by 20%); for A/B comparison
@@ -616,6 +817,14 @@ int main(int argc, char **argv)
             queries_mode = 1;
         else if (!strcmp(argv[a], "--ext"))
             ext_mode = 1;
+        else if (!strcmp(argv[a], "--wings"))
+            wings_mode = 1;
+        else if (!strcmp(argv[a], "--beams") && a + 1 < argc)
+        {
+            n_beams = atoi(argv[++a]);
+            if (n_beams < 0)
+                n_beams = 0;
+        }
         else if (!strcmp(argv[a], "--rays") && a + 1 < argc)
         {
             n_rays = atoi(argv[++a]);
@@ -635,9 +844,16 @@ int main(int argc, char **argv)
         }
         else
         {
-            printf("usage: %s [--n 1000 1500 ...] [--frames 120] [--queries] [--ext [--rays 20000]]\n", argv[0]);
+            printf("usage: %s [--n 1000 1500 ...] [--frames 120] [--queries] [--ext [--rays 20000]]\n"
+                   "       %s [--wings [--beams 200]]\n", argv[0], argv[0]);
             return 1;
         }
+    }
+
+    if (wings_mode)
+    {
+        bench_wings(scales[0], FRAMES, n_beams);
+        return 0;
     }
 
     if (ext_mode)

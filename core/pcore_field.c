@@ -98,3 +98,9 @@ void pcore_field_apply_all(PCoreWorld *w)
 }
 
 #endif /* PCORE_ENABLE_FIELD */
+
+/* ISO C forbids an empty translation unit: with the switch at 0 everything above is
+   compiled out, and -Wpedantic then reports "ISO C forbids an empty translation unit". This
+   typedef is always compiled and costs nothing. */
+typedef int pcore_field_empty_unit_guard;
+

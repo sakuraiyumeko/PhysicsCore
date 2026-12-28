@@ -1,5 +1,6 @@
 /* Integrator spot checks: does the closed-form exponential solution actually solve it? */
 #include "pcore_api.h"
+#include "pcore_gravity_api.h" /* gravity wing: the seven source entry points moved out of the microkernel */
 #include <math.h>
 #include <stdio.h>
 

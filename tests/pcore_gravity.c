@@ -1,5 +1,6 @@
 /* Inverse-square gravity: circular orbit, Kepler's third law, ellipse, figure-eight 3-body */
 #include "pcore_api.h"
+#include "pcore_gravity_api.h" /* gravity wing: the seven source entry points moved out of the microkernel */
 #include <math.h>
 #include <stdio.h>
 

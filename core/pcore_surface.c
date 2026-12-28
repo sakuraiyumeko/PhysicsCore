@@ -523,3 +523,9 @@ int pcore_surface_create_shape(PCoreWorld *w, PCoreSurfaceHeightHook height, PCo
 }
 
 #endif /* PCORE_ENABLE_SURFACE */
+
+/* ISO C forbids an empty translation unit: with the switch at 0 everything above is
+   compiled out, and -Wpedantic then reports "ISO C forbids an empty translation unit". This
+   typedef is always compiled and costs nothing. */
+typedef int pcore_surface_empty_unit_guard;
+

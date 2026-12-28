@@ -216,6 +216,23 @@ void pcore_world_set_circular_orbit(PCoreWorld *w, int body_id, int source_idx)
 }
 
 /* Clear the gravity subsystem on world reset (called by world_init) */
+/* Body removed: disable and zero every source that was following it, then re-select the integrator
+   policy. Moved verbatim out of pcore_world_remove_body (the statement order is preserved) so the
+   microkernel no longer touches gravity sources at all. */
+void pcore_gravity_on_remove_body(PCoreWorld *w, int body_id)
+{
+    for (int gs = 0; gs < w->gravity_source_count; ++gs)
+    {
+        if (w->gravity_sources[gs].active && w->gravity_sources[gs].body_id == body_id)
+        {
+            w->gravity_sources[gs].active = false;
+            w->gravity_sources[gs].mu = 0.0;
+            w->gravity_sources[gs].body_id = -1;
+        }
+    }
+    pcore_integrator_select(w);
+}
+
 void pcore_gravity_reset(PCoreWorld *w)
 {
     if (!w)

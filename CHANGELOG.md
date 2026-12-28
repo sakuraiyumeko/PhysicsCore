@@ -18,6 +18,35 @@
 
 ---
 
+## 一核四翼轮 · 目录归位 + 准静态电磁翼 + 光学翼 —— **新增特性 / 架构重构**
+
+**目录**：`core/`（微内核）+ `addons/{gravity,em,optics}`（三翼）+ `base/` `plugins/`（宿主 shell）。
+源码只是搬家，物理管线一字未动：**1601 行轨迹 0 行不同，102 + 56 项原测试全绿**。
+
+**单向依赖用机器验证**（`build/verify_wings.sh`）：core 里没有 `#include "addons/..."`、没有
+`../addons` 硬路径；`addons/em|optics` 只给 `-Icore` 就能编译，`nm -u` 只剩 `pcore_sdk_*` 与 libc。
+
+**`addons/gravity`（皮拆骨不拆）**：`pcore_gravity.c/.h` 整体迁入，新增公开头
+`pcore_gravity_api.h` 导出原来那 7 个 `pcore_sdk_*gravity*` 接口（实现搬到
+`pcore_gravity_api.c`）；`pcore_world.h` / `pcore_api.h` 里的引力声明全部删除。核对逻辑
+（`remove_body` 停用跟随源 + 重选积分器策略）抽成 `pcore_gravity_on_remove_body()`，语句顺序不变。
+
+**`addons/em`**：`PCoreEMContext` 一次分配（1024 刚体表 + 64 点电荷源，全部定长），热路径零分配。
+E = E0 + 库仑 + 法拉第（`-½ Ḃ×(x-r0)`）；B = B0 + 毕奥-萨伐尔（运动电荷 + 电流元）+ 软化的点偶极子场。
+带电体的洛伦兹力用**标准 Boris**（保体积）算到步末动量，再以等效力交还内核，故纯磁场回旋
+2000 步动能相对漂移 2.4e-15；偶极力用点偶极子解析式，力矩在 `pcore_em_step` 里用 `apply_torque`。
+
+**`addons/optics`**：按 `mat_id` 索引 32 个光学材质（不透明/镜面/介质 Cauchy/偏振片）。
+`trace_beam` 递归追踪折反射，内外介质由 `d·n` 符号判定，TIR 判定 + Schlick 菲涅尔劈开两支，
+每次出射沿新方向偏移 1e-6 m 防自交；马吕斯定律更新偏振；可选光压 `Δp = IΔt/c (d_in - R d_out)`。
+
+**两处必须绕开的既有语义**（都在翼内解决，不碰内核）：
+内核闭合形状「从内部打射线」返回 `t=0`（被现有测试钉死），光学翼用「命中体 AABB 解析出射 +
+紧贴 AABB 反向探测」找回远面；`max_bounces` 之前没真正接进递归，已修。
+
+**验收**：102 + 56 + 25 全绿；轨迹零漂移；UBSan 9/9；两档 `-Wpedantic` 零告警；
+热路径 0 分配。`bench --wings`（500 电磁刚体 + 200 束激光）11.75 ms/帧。
+
 ## 扩展轮 · 解析函数地形 + 自定义三维力场 + 状态接口 —— **新增特性**
 
 ### `pcore_surface.h/.c`：`y = f(x, z)` 解析高度场地形

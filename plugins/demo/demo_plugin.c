@@ -6,6 +6,7 @@
 #include <math.h>
 #include "base_api.h"
 #include "pcore_api.h"
+#include "pcore_gravity_api.h" /* gravity wing: the seven source entry points moved out of the microkernel */
 
 #define DEMO_MAX_MATS 32
 #define DEMO_NAME_LEN 32

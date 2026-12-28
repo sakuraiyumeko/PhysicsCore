@@ -1,7 +1,7 @@
 # pcore · 纯物理内核
 
 一个**单头文件接入、零外部依赖**的 3D 刚体物理库。C11 实现，只依赖 `libm`。
-核心目录就是 `sdk/pcore/`，公开 ABI 只有 `include/pcore_api.h` 一个头文件。
+核心目录就是 `core/`（一核四翼里的「核」），公开 ABI 是 `core/pcore_api.h`。引力源已迁到 `addons/gravity`（`pcore_gravity_api.h`），电磁与光学是两个纯公开 API 的翼。
 
 这份文档写**已经实现并在回归里测过**的东西。没有的特性不写。
 
@@ -32,7 +32,7 @@
 ## 2. 七阶段单步管线
 
 `pcore_sdk_step(world, dt, sub_steps, iterations)` 内部是 `pcore_world_step()`，
-按职责拆成 7 个 `static` 子函数（`sdk/pcore/pcore_world.c`）：
+按职责拆成 7 个 `static` 子函数（`core/pcore_world.c`）：
 
 ```
 step_integrate       阶段 A 光滑保守力场（Yoshida 四阶辛，算子分裂）
@@ -94,7 +94,7 @@ step_update_sleep    支撑图 -> 睡眠门禁 -> 整岛入睡 -> 清外力
                   pcore_types.h  ← 全部内部 POD 结构 + 常量来自 pcore_config.h
 ```
 
-各模块职责（都是 `sdk/pcore/` 下的文件）：
+各模块职责（都是 `core/` 下的文件）：
 
 | 模块 | 职责 |
 |---|---|
@@ -282,7 +282,7 @@ pcore_sdk_set_clock(w, my_now_us, my_ctx);                    /* 剖析器用，
 ```bash
 # 推荐
 gcc -O3 -fno-math-errno -std=c11 -Wall -Wextra -Wpedantic \
-    -Iinclude -Isdk/pcore  your_game.c  sdk/pcore/*.c  -lm
+    -Iinclude -Icore -Iaddons/gravity  your_game.c  core/*.c addons/gravity/*.c  -lm
 ```
 
 **红线**：`-ffast-math` **禁用**（破坏 `isnan` 语义与泰勒极小量保护）。
@@ -314,7 +314,7 @@ pcore 渲染桥 / demo 场景），**都不属于内核**。
 - **逐位可复现**：1601 行轨迹基线，同一二进制同输入 bit 级一致；102 项断言里有一批专抓 1 ulp 偏差。
   这一条很多商业引擎不保证（跨平台 SIMD/多线程通常会打散它）。
 - **热路径零分配**：世界单块分配；"渲染查询 100 次分配 0 块"是断言，不是承诺。
-- **小体积**：一个公开头 + `sdk/pcore` 约 1.1 万行 + `libm`，无第三方依赖。
+- **小体积**：一个公开头 + `core/` 约 1.1 万行 + `libm`，无第三方依赖。
 - **可审计性**：每个修复都有"撤掉必须变红"的反向验证；两处 REV 未变红的改动在 CHANGELOG 里如实标注。
 
 ### 结构性限制（是设计取舍，不是没做完）
@@ -349,7 +349,7 @@ for t in test_analytical_upgrade pcore_surface_field pcore_shape_probe pcore_gjk
   W=""; case "$t" in test_analytical_upgrade|pcore_surface_field)
     W="-Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free";; esac
   I=""; [ "$t" = "pcore_scene_smoke" ] && I="-Iplugins/pcore plugins/pcore/pcore_debug_draw.c"
-  gcc -O2 -std=c11 -Wall -Wextra -Wpedantic tests/$t.c sdk/pcore/*.c $I -Iinclude -Isdk/pcore -lm $W \
+  gcc -O2 -std=c11 -Wall -Wextra -Wpedantic tests/$t.c core/*.c addons/gravity/*.c $I -Iinclude -Icore -Iaddons/gravity -lm $W \
       -o build/$t.exe && ./build/$t.exe | tail -2
 done
 ```
@@ -366,8 +366,8 @@ done
 每帧打印 `pos / 四元数 / mom / ang_mom / 睡眠 / 流形数`，全精度 `%.17g` 存成基线：
 
 ```bash
-gcc -O2 -std=c11 -Wall -Wextra tests/pcore_trajectory.c sdk/pcore/*.c \
-    -Iinclude -Isdk/pcore -lm -o build/traj.exe
+gcc -O2 -std=c11 -Wall -Wextra tests/pcore_trajectory.c core/*.c addons/gravity/*.c \
+    -Iinclude -Icore -Iaddons/gravity -lm -o build/traj.exe
 ./build/traj.exe                                   # 人眼视图（含 KE/PE/E 与接触冲量）
 ./build/traj.exe --check tests/baselines/trajectory_baseline.txt
 # 期望：ZERO-DRIFT PASS（逐位一致），基线 1601 行
@@ -379,14 +379,14 @@ gcc -O2 -std=c11 -Wall -Wextra tests/pcore_trajectory.c sdk/pcore/*.c \
 
 ```bash
 gcc -O1 -g -std=c11 -fsanitize=undefined -fsanitize-undefined-trap-on-error \
-    -Iinclude -Isdk/pcore tests/<suite>.c sdk/pcore/*.c -lm $W -o build/ub.exe && ./build/ub.exe
+    -Iinclude -Icore -Iaddons/gravity tests/<suite>.c core/*.c addons/gravity/*.c -lm $W -o build/ub.exe && ./build/ub.exe
 ```
 
 ### 6.4 性能
 
 ```bash
-gcc -O2 -std=c11 -DPCORE_MAX_BODIES=4096 tests/pcore_bench.c sdk/pcore/*.c \
-    -Iinclude -Isdk/pcore -lm -o build/bench.exe
+gcc -O2 -std=c11 -DPCORE_MAX_BODIES=4096 tests/pcore_bench.c core/*.c addons/gravity/*.c \
+    -Iinclude -Icore -Iaddons/gravity -lm -o build/bench.exe
 ./build/bench.exe --n 1000 1500 2000 3000 4000 --frames 200
 ```
 

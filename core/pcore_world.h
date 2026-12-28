@@ -255,14 +255,9 @@ void pcore_world_apply_force(PCoreWorld *w, int body_id, Vec3 force, Vec3 contac
 void pcore_world_apply_torque(PCoreWorld *w, int body_id, Vec3 torque);
 void pcore_world_clear_forces(PCoreWorld *w);
 
-// Inverse-square gravity
-int  pcore_world_add_gravity_source(PCoreWorld *w, Vec3 pos, double mu);
-int  pcore_world_add_gravity_source_for_body(PCoreWorld *w, int body_id, double mu);
-void pcore_world_clear_gravity_sources(PCoreWorld *w);
-void pcore_world_set_gravity_source_pos(PCoreWorld *w, int idx, Vec3 pos);
-void pcore_world_set_gravity_source_mu(PCoreWorld *w, int idx, double mu);
-void pcore_world_set_gravity_softening(PCoreWorld *w, double softening);
-void pcore_world_set_circular_orbit(PCoreWorld *w, int body_id, int source_idx);
+// Inverse-square gravity source management now lives in addons/gravity/pcore_gravity.h
+// (declarations only: the value-embedded source array stays in PCoreWorld -- "peel the skin,
+// keep the bones"). The microkernel no longer carries these prototypes.
 
 // Dynamic bounding volume tree (serves spatial queries only, takes no part in broadphase pairing)
 void pcore_world_dbvt_reset(PCoreWorld *w);
