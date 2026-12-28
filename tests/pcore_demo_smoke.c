@@ -147,10 +147,15 @@ static bool g_keys[256];
 static int g_step_calls = 0;
 static CameraView g_cam;
 
+static int g_verbose = 0;
 static void host_log(const char *tag, const char *msg)
 {
-    (void)tag;
-    (void)msg; /* quiet: the demo logs a lot; flip this to printf when debugging */
+    /* quiet by default; DEMO_VERBOSE=1 prints everything (CHK/PERF/WING), 2 prints only the checks */
+    if (g_verbose >= 2 && strstr(msg, "CHK") == NULL && strstr(tag, "CHK") == NULL)
+        return;
+    if (g_verbose)
+        printf("  [%s] %s\n", tag, msg);
+    (void)msg;
 }
 
 static void fake_step(double dt) { (void)dt; g_step_calls++; }
@@ -227,6 +232,10 @@ static bool world_finite(PCoreWorld *w)
 int main(void)
 {
     printf("======== demo plugin smoke (headless) ========\n");
+    {
+        const char *v = getenv("DEMO_VERBOSE");
+        g_verbose = v ? atoi(v) : 0;
+    }
     fflush(stdout);
     const size_t base_blocks = g_live_blocks;
     const size_t base_bytes = g_live_bytes;

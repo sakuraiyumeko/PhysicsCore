@@ -88,7 +88,7 @@ typedef struct
     void (*substep)(struct DemoContext *ctx, double h);
     /* ~1 Hz diagnostic line: print the analytic expectation next to the measurement, so "does this
        scene actually do what it claims" is readable from the console instead of guessed. */
-    void (*hud)(struct DemoContext *ctx);
+    void (*hud)(struct DemoContext *ctx, double elapsed_s);
 } DemoScene;
 
 typedef struct DemoContext

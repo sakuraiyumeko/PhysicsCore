@@ -293,8 +293,9 @@ static void scene_rocket_substep(DemoContext *ctx, double h)
     pcore_sdk_apply_force(w, ctx->rocket_id, v3(0.0, mdot * v_exhaust, 0.0), v3(0.0, 0.0, 0.0));
 }
 
-static void scene_rocket_hud(DemoContext *ctx)
+static void scene_rocket_hud(DemoContext *ctx, double elapsed_s)
 {
+    (void)elapsed_s;
     if (ctx->rocket_id < 0)
         return;
     PCoreVec3 pos;

@@ -10,6 +10,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "demo_common.h"
 
@@ -47,7 +48,11 @@ static void hud_tick(DemoContext *ctx, double dt)
              avg, (avg > 0.01) ? (1000.0 / avg) : 999.0, pcore_sdk_get_contact_count(ctx->world));
     demo_log(ctx, "PERF", msg);
     if (ctx->scene && ctx->scene->hud)
-        ctx->scene->hud(ctx); /* analytic expectation vs measurement, once per second */
+    {
+        /* hand over the *measured* window, not "60 frames = 1 s": at 64 FPS a 60-frame window is
+           0.93 s, and a rate divided by the wrong window reads 7% low (exactly what it did). */
+        ctx->scene->hud(ctx, ctx->perf_accum_ms / 1000.0);
+    }
     ctx->perf_accum_ms = 0.0;
     ctx->perf_frames = 0;
 }
@@ -114,7 +119,15 @@ static bool on_load(BaseHost *host)
         return false;
     host->on_reset_scene = NULL;
     install_step_hook(ctx);
-    demo_scene_activate(ctx, 0);
+    /* Dev aid: PCORE_DEMO_SCENE=<0..9> boots straight into a scene (handy when the window has no
+       focus and the keys cannot be sent to it). */
+    {
+        const char *env = getenv("PCORE_DEMO_SCENE");
+        int start = env ? atoi(env) : 0;
+        if (start < 0 || start > 9)
+            start = 0;
+        demo_scene_activate(ctx, start);
+    }
     demo_log(ctx, "DEMO", "1..9 / 0 select a scene, R resets, G grabs (Z/X pulls), T raycasts, V/B cycle slots");
     return true;
 }

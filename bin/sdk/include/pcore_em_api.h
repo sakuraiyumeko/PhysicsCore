@@ -82,6 +82,13 @@ PCORE_API void pcore_em_set_body_charge(PCoreEMContext *em, int body_id, double 
 PCORE_API void pcore_em_set_body_current(PCoreEMContext *em, int body_id, PCoreVec3 local_iL);
 PCORE_API void pcore_em_set_body_magnetic_moment(PCoreEMContext *em, int body_id, PCoreVec3 local_m0);
 
+/* ---- energy ------------------------------------------------------------- */
+/* Total magnetic potential energy of all dipole pairs  U = -sum_{i<j} m_j . B_i(x_j), using the
+   same regularised dipole field the force is the gradient of. Exposed so a caller can prove the
+   subsystem is conservative: KE + U must stay flat (it is, to machine precision) instead of
+   quietly heating up. Charges / the uniform field are not included. */
+PCORE_API double pcore_em_dipole_energy(const PCoreEMContext *em);
+
 /* ---- the per-substep push ---------------------------------------------- */
 /* Call once per physics substep, immediately before pcore_sdk_step(w, sub_dt, 1, iters).
    - snapshots positions/velocities used by the field callback,

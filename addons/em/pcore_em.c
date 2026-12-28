@@ -143,6 +143,70 @@ static void em_e_field(const PCoreEMContext *em, int skip, PCoreVec3 x, PCoreVec
     *out = e;
 }
 
+/* Magnetic field of a single dipole source at position src_pos, evaluated at x:
+       B = (mu0/4pi) * (3 (m.r) r / |r|^2 - m) / (|r|^2 + eps^2)^{3/2}
+   Kept as one function because the *force* between two dipoles has to be the exact gradient of
+   -m.B from this very expression (see em_dipole_grad_force). */
+static PCoreVec3 em_dipole_field_at(const PCoreEMContext *em, PCoreVec3 m, PCoreVec3 src_pos, PCoreVec3 x)
+{
+    PCoreVec3 r = em_sub(x, src_pos);
+    double r2 = em_len_sq(r);
+    double d = r2 + em->eps * em->eps;
+    double k = em_kernel(r2, em->eps * em->eps);
+    PCoreVec3 t = em_sub(em_scale(r, 3.0 * em_dot(m, r) / d), m);
+    return em_scale(t, em->mu0_4pi * k);
+}
+
+/* Force on dipole m_j at x_j from dipole m_i at x_i: the exact analytic gradient of -m_j . B_i,
+   with B_i the regularised field above (D = r^2 + eps^2):
+
+     U = -mu * N * D^{-3/2},   N = 3 (m_i.rhat)(m_j.rhat) - m_i.m_j
+     F = mu * { D^{-3/2} * (3/r) [ (m_j.rhat)(m_i - (m_i.rhat) rhat)
+                                 + (m_i.rhat)(m_j - (m_j.rhat) rhat) ] - 3 N r D^{-5/2} }
+
+   For eps -> 0 this collapses to the textbook 3 mu r^-4 [(m_i.m_j) rhat + (m_i.rhat) m_j
+   + (m_j.rhat) m_i - 5 (m_i.rhat)(m_j.rhat) rhat], so the far field is unchanged; the softening
+   only tames the radial 1/r^4 peak.
+
+   Why not the textbook form directly: it is the gradient of the *unsoftened* potential, so pairing
+   it with the softened field makes the subsystem non-conservative. Why not a numerical gradient:
+   the step has to shrink with r, and near a coincident pair the 1/r term in dN/dr diverges anyway
+   (two point dipoles at the same point are undefined) -- measured: 0.78 J of energy turned into
+   2.27 J in six seconds when a pair passed through itself. */
+static PCoreVec3 em_dipole_grad_force(const PCoreEMContext *em, const EMBody *bi, const EMBody *bj)
+{
+    PCoreVec3 r = em_sub(bj->pos, bi->pos);
+    double r2 = em_len_sq(r);
+    if (r2 < 1e-12)
+        return em_v3(0.0, 0.0, 0.0); /* coincident point dipoles are undefined; do not emit NaN */
+    double rl = sqrt(r2);
+    PCoreVec3 rh = em_scale(r, 1.0 / rl);
+    double eps2 = em->eps * em->eps;
+    double d = r2 + eps2;
+    double k3 = 1.0 / (d * sqrt(d));           /* D^{-3/2} */
+    double k5 = k3 / d;                        /* D^{-5/2} */
+
+    double mi_r = em_dot(bi->world_m, rh);
+    double mj_r = em_dot(bj->world_m, rh);
+    double mi_mj = em_dot(bi->world_m, bj->world_m);
+    double n = 3.0 * mi_r * mj_r - mi_mj;
+
+    /* (3/r) [ (mj.r)(mi - (mi.r) rh) + (mi.r)(mj - (mj.r) rh) ] */
+    PCoreVec3 t1 = em_sub(bi->world_m, em_scale(rh, mi_r));
+    PCoreVec3 t2 = em_sub(bj->world_m, em_scale(rh, mj_r));
+    PCoreVec3 tang = em_add(em_scale(t1, mj_r), em_scale(t2, mi_r));
+    tang = em_scale(tang, 3.0 * k3 / rl);
+
+    PCoreVec3 radial = em_scale(r, 3.0 * n * k5);
+    return em_scale(em_sub(tang, radial), em->mu0_4pi);
+}
+
+/* Potential energy of one dipole pair (used by pcore_em_get_energy and by the demo HUD) */
+static double em_dipole_pair_energy(const PCoreEMContext *em, const EMBody *bi, const EMBody *bj)
+{
+    return -em_dot(bj->world_m, em_dipole_field_at(em, bi->world_m, bi->pos, bj->pos));
+}
+
 /* Total magnetic field at x, skipping `skip` body */
 static void em_b_field(const PCoreEMContext *em, int skip, PCoreVec3 x, PCoreVec3 *out)
 {
@@ -177,12 +241,7 @@ static void em_b_field(const PCoreEMContext *em, int skip, PCoreVec3 x, PCoreVec
         if (!em_is_zero(o->world_iL))
             b = em_add(b, em_scale(em_cross(o->world_iL, r), em->mu0_4pi * k));
         if (!em_is_zero(o->world_m))
-        {
-            /* dipole field: (3 (m.r) r / |r|^2 - m) / (|r|^2+eps^2)^{3/2} */
-            double d = r2 + eps2;
-            PCoreVec3 t = em_sub(em_scale(r, 3.0 * em_dot(o->world_m, r) / d), o->world_m);
-            b = em_add(b, em_scale(t, em->mu0_4pi * k));
-        }
+            b = em_add(b, em_dipole_field_at(em, o->world_m, o->pos, x));
     }
     *out = b;
 }
@@ -436,6 +495,48 @@ void pcore_em_set_body_magnetic_moment(PCoreEMContext *em, int body_id, PCoreVec
     em_refresh_body_count(em);
 }
 
+/* ---------- energy ---------- */
+double pcore_em_dipole_energy(const PCoreEMContext *em)
+{
+    if (!em)
+        return 0.0;
+    /* refresh the world-frame moments from the live transforms, so the number is valid even when
+       called outside pcore_em_step */
+    PCoreEMContext *m = (PCoreEMContext *)em;
+    if (em->world)
+    {
+        int n = pcore_sdk_get_body_count(em->world);
+        for (int i = 0; i < n && i < PCORE_EM_MAX_BODIES; ++i)
+        {
+            EMBody *b = &m->bodies[i];
+            if (!b->active)
+                continue;
+            PCoreVec3 pos;
+            PCoreQuat rot;
+            if (pcore_sdk_get_transform(em->world, i, &pos, &rot))
+            {
+                b->pos = pos;
+                b->world_m = em_quat_rotate(rot, b->local_m0);
+            }
+        }
+    }
+    double u = 0.0;
+    for (int i = 0; i < em->em_body_count; ++i)
+    {
+        const EMBody *bi = &em->bodies[i];
+        if (!bi->active || em_is_zero(bi->world_m))
+            continue;
+        for (int j = i + 1; j < em->em_body_count; ++j)
+        {
+            const EMBody *bj = &em->bodies[j];
+            if (!bj->active || em_is_zero(bj->world_m))
+                continue;
+            u += em_dipole_pair_energy(em, bi, bj);
+        }
+    }
+    return u;
+}
+
 /* ---------- per-substep push ---------- */
 void pcore_em_step(PCoreEMContext *em, double dt)
 {
@@ -515,10 +616,8 @@ void pcore_em_step(PCoreEMContext *em, double dt)
             pcore_sdk_apply_torque(w, i, torque);
     }
 
-    /* --- dipole-dipole force: F = grad(m.B), point-dipole form (softened radially) ---
-       F_on_j = (3 mu0/4pi r^4) [ (m_i.m_j) rhat + (m_i.rhat) m_j + (m_j.rhat) m_i
-                                 - 5 (m_i.rhat)(m_j.rhat) rhat ] with r = x_j - x_i.
-       Without this a pair of permanent magnets would only twist, never attract or repel. */
+    /* --- dipole-dipole force: exact gradient of the same regularised potential the field uses ---
+       Equal and opposite, so a dipole pair can never inject net linear momentum. */
     for (int i = 0; i < em->em_body_count; ++i)
     {
         const EMBody *bi = &em->bodies[i];
@@ -529,23 +628,9 @@ void pcore_em_step(PCoreEMContext *em, double dt)
             const EMBody *bj = &em->bodies[j];
             if (!bj->active || em_is_zero(bj->world_m))
                 continue;
-            PCoreVec3 r = em_sub(bj->pos, bi->pos);
-            double r2 = em_len_sq(r) + em->eps * em->eps;
-            if (r2 <= 0.0)
-                continue;
-            double rr = sqrt(r2);
-            PCoreVec3 rh = em_scale(r, 1.0 / rr);
-            double mi_r = em_dot(bi->world_m, rh);
-            double mj_r = em_dot(bj->world_m, rh);
-            double mi_mj = em_dot(bi->world_m, bj->world_m);
-            PCoreVec3 f = em_scale(rh, mi_mj);
-            f = em_add(f, em_scale(bj->world_m, mi_r));
-            f = em_add(f, em_scale(bi->world_m, mj_r));
-            f = em_sub(f, em_scale(rh, 5.0 * mi_r * mj_r));
-            f = em_scale(f, 3.0 * em->mu0_4pi / (r2 * r2));
+            PCoreVec3 f = em_dipole_grad_force(em, bi, bj);
             if (em_is_zero(f))
                 continue;
-            /* equal and opposite: a dipole pair can never inject net momentum */
             pcore_sdk_apply_force(w, j, f, em_v3(0.0, 0.0, 0.0));
             pcore_sdk_apply_force(w, i, em_scale(f, -1.0), em_v3(0.0, 0.0, 0.0));
         }

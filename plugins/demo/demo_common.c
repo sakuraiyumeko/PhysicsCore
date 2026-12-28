@@ -270,6 +270,10 @@ bool demo_init(BaseHost *host)
     g_ctx.lift_slider = -1;
     g_ctx.anchor_shape = -1;
     g_ctx.viz_octa = -1;
+    /* -1, never 0: body id 0 is perfectly valid (the terrain of a scene), and a zero-filled table
+       made demo_viz_clear() delete it the first time a scene refreshed its beams. */
+    for (int i = 0; i < DEMO_VIZ_MAX; ++i)
+        g_ctx.viz_ids[i] = -1;
     g_ctx.optics_body = -1;
     for (int i = 0; i < 4; ++i)
         g_ctx.wheel_motors[i] = -1;
@@ -336,6 +340,8 @@ void demo_scene_begin(DemoContext *ctx, double gravity, double medium_density)
     ctx->viz_used = 0;
     ctx->viz_prev = 0;
     ctx->viz_octa = -1;
+    for (int i = 0; i < DEMO_VIZ_MAX; ++i)
+        ctx->viz_ids[i] = -1; /* world_init just voided every id; keeping them would delete strangers */
 
     ctx->tracked_id = -1;
     ctx->rocket_id = -1;

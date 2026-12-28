@@ -409,6 +409,48 @@ static void test_em_dipoles(void)
         pcore_sdk_destroy_world(w);
     }
 
+    /* The dipole force must be the gradient of the same regularised potential the field comes from,
+       otherwise the subsystem is not conservative and quietly heats itself up. Two magnets that fall
+       together (on-axis, so no torque) must keep KE + U constant -- and must actually move, or the
+       check would pass on a frozen scene. */
+    {
+        const double eps = 0.5;
+        PCoreWorld *we = mk_world(0.0);
+        int m1 = pcore_sdk_add_sphere(we, v3(0.0, 0.0, 0.0), 0.05, 1.0, 0);
+        int m2 = pcore_sdk_add_sphere(we, v3(4.0, 0.0, 0.0), 0.05, 1.0, 0);
+        PCoreEMContext *e2 = pcore_em_create(NULL, NULL, NULL);
+        pcore_em_bind_world(e2, we);
+        pcore_em_set_constants(e2, 0.0, 1.0, eps);
+        pcore_em_set_body_magnetic_moment(e2, m1, v3(0.0, 1.0, 0.0));
+        pcore_em_set_body_magnetic_moment(e2, m2, v3(0.0, -1.0, 0.0)); /* attract */
+        double e0 = 0.0, e_end = 0.0, ke_end = 0.0, sep_end = 0.0;
+        for (int s2 = 0; s2 < 600; ++s2)
+        {
+            pcore_em_step(e2, 1.0 / 240.0);
+            pcore_sdk_step(we, 1.0 / 240.0, 1, 8);
+            PCoreVec3 v1, v2, p1, p2;
+            pcore_sdk_get_velocity(we, m1, &v1, NULL);
+            pcore_sdk_get_velocity(we, m2, &v2, NULL);
+            double ke = 0.5 * (dot3(v1, v1) + dot3(v2, v2));
+            double e = ke + pcore_em_dipole_energy(e2);
+            if (s2 == 0)
+                e0 = e;
+            e_end = e;
+            ke_end = ke;
+            pcore_sdk_get_transform(we, m1, &p1, NULL);
+            pcore_sdk_get_transform(we, m2, &p2, NULL);
+            sep_end = len3(sub3(p2, p1));
+        }
+        double drift = fabs(e_end - e0) / (fabs(e0) > 1e-12 ? fabs(e0) : 1.0);
+        snprintf(buf, sizeof(buf),
+                 "two attracting dipoles, 600 steps: KE %.2e, separation 4.000 -> %.4f m, |KE+U| drift %.2e of E0=%.5f",
+                 ke_end, sep_end, drift, e0);
+        check("em: the dipole subsystem is conservative (exact gradient of the field's potential)",
+              ke_end > 1e-9 && sep_end < 3.99 && drift < 1e-4, buf);
+        pcore_em_destroy(e2);
+        pcore_sdk_destroy_world(we);
+    }
+
     /* A dipole in a uniform field feels no net force but does get a torque m x B: a magnet at
        45 degrees must start spinning. */
     PCoreWorld *w = mk_world(0.0);
