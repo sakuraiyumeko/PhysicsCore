@@ -8,3 +8,4 @@ HANDOFF_PCORE.md
 /bin
 *.bat
 KERNEL_TODO.md
+*.o

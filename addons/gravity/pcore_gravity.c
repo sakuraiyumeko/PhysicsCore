@@ -31,9 +31,11 @@ static void gravity_accel(const PCoreWorld *w, int body_idx, const PCoreBody *b,
     if (w->gravity_source_count <= 0)
         return;
     /* Uniform gravity joins the 4th-order symplectic scheme too: in a mixed field (central body +
-       ground gravity) free fall then carries no O(g*dt^2) position truncation per step */
+       ground gravity) free fall then carries no O(g*dt^2) position truncation per step.
+       gravity_scale (Batch TA) applies to the uniform component **only** -- scaling a source's
+       mu would change the orbit, which is not what a per-body "gravity factor" means. */
     double eps2 = w->gravity_softening * w->gravity_softening;
-    out_acc->y -= w->gravity;
+    out_acc->y -= w->gravity * b->gravity_scale;
     for (int s = 0; s < w->gravity_source_count; ++s)
     {
         const PCoreGravitySource *g = &w->gravity_sources[s];

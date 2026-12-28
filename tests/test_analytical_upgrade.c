@@ -1079,6 +1079,7 @@ static void test_quadratic_drag_closed_form(void)
     {
         PCoreBody b;
         memset(&b, 0, sizeof(b));
+        pcore_body_init_policy(&b);
         b.active = true;
         b.mass = 2.0;
         b.mom = (Vec3){10.0, 0.0, 0.0};
@@ -1103,6 +1104,7 @@ static void test_quadratic_drag_closed_form(void)
     {
         PCoreBody b;
         memset(&b, 0, sizeof(b));
+        pcore_body_init_policy(&b);
         b.active = true;
         b.mass = 1.0;
         b.mom = (Vec3){0.0, 0.0, 0.0};
@@ -1132,6 +1134,7 @@ static void test_quadratic_drag_closed_form(void)
     {
         PCoreBody b;
         memset(&b, 0, sizeof(b));
+        pcore_body_init_policy(&b);
         b.active = true;
         b.mass = 1.0;
         b.mom = (Vec3){5.0, 0.0, 0.0};
@@ -1155,6 +1158,7 @@ static void test_quadratic_drag_closed_form(void)
     {
         PCoreBody b;
         memset(&b, 0, sizeof(b));
+        pcore_body_init_policy(&b);
         b.active = true;
         b.mass = 1.0;
         b.mom = (Vec3){5.0, 0.0, 0.0};

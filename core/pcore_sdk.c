@@ -189,6 +189,28 @@ PCORE_API void pcore_sdk_set_mass(PCoreWorld *w, int body_id, double mass)
     pcore_world_set_mass(w, body_id, mass);
 }
 
+/* ---- Batch TA: per-body policy wrappers (no type adaptation needed, so they forward directly) ---- */
+PCORE_API void pcore_sdk_set_body_allow_sleep(PCoreWorld *w, int body_id, bool allow_sleep)
+{
+    pcore_world_set_body_allow_sleep(w, body_id, allow_sleep);
+}
+
+PCORE_API void pcore_sdk_set_body_gravity_scale(PCoreWorld *w, int body_id, double scale)
+{
+    pcore_world_set_body_gravity_scale(w, body_id, scale);
+}
+
+PCORE_API void pcore_sdk_set_body_damping(PCoreWorld *w, int body_id, double linear_damping,
+                                          double angular_damping)
+{
+    pcore_world_set_body_damping(w, body_id, linear_damping, angular_damping);
+}
+
+PCORE_API void pcore_sdk_set_contact_listener(PCoreWorld *w, PCoreContactEventFn fn, void *ctx)
+{
+    pcore_world_set_contact_listener(w, fn, ctx);
+}
+
 PCORE_API void pcore_sdk_set_rotation(PCoreWorld *w, int body_id, PCoreQuat rot)
 {
     pcore_world_set_rotation(w, body_id, (Quat){rot.w, rot.x, rot.y, rot.z});

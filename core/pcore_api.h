@@ -54,6 +54,25 @@ typedef struct {
     double normal_impulse;
 } PCoreContactInfo;
 
+/* Contact lifecycle event (Batch TA). Identical to the guarded block in pcore_types.h: the public
+   header must stay self-contained, and internal headers must not include this one. */
+#ifndef PCORE_CONTACT_EVENT_TYPES_DEFINED
+#define PCORE_CONTACT_EVENT_TYPES_DEFINED
+typedef enum {
+    PCORE_CONTACT_BEGIN = 0,
+    PCORE_CONTACT_END = 1
+} PCoreContactPhase;
+
+typedef struct {
+    PCoreContactPhase phase;
+    int body_a;
+    int body_b;    /* -1 when the other side is a plane */
+    int plane_idx; /* -1 when the other side is a body */
+} PCoreContactEvent;
+
+typedef void (*PCoreContactEventFn)(const PCoreContactEvent* ev, void* ctx);
+#endif /* PCORE_CONTACT_EVENT_TYPES_DEFINED */
+
 typedef struct {
     bool hit;
     int body_id;
@@ -131,6 +150,18 @@ PCORE_API int    pcore_sdk_get_body_render_parts(const PCoreWorld* w, int body_i
 PCORE_API bool   pcore_sdk_get_body_aabb(const PCoreWorld* w, int body_id, PCoreAABBInfo* out_aabb);
 PCORE_API int    pcore_sdk_get_contact_count(const PCoreWorld* w);
 PCORE_API bool   pcore_sdk_get_contact(const PCoreWorld* w, int index, PCoreContactInfo* out_info);
+
+/* ---- per-body policy overrides (Batch TA) ----
+   All of these default to the previous behaviour, so a world that never calls them is bit-identical.
+   allow_sleep: false keeps this body simulating forever; its island may still fall asleep.
+   gravity_scale: multiplies **uniform** gravity only (never inverse-square sources).
+   damping: < 0 keeps the material drag path; >= 0 overrides it with k_eff [N*s/m] / gamma [1/s]. */
+PCORE_API void   pcore_sdk_set_body_allow_sleep(PCoreWorld* w, int body_id, bool allow_sleep);
+PCORE_API void   pcore_sdk_set_body_gravity_scale(PCoreWorld* w, int body_id, double scale);
+PCORE_API void   pcore_sdk_set_body_damping(PCoreWorld* w, int body_id,
+                                            double linear_damping, double angular_damping);
+/* Contact begin/end events. fn == NULL disables the whole path (one pointer test in the hot loop). */
+PCORE_API void   pcore_sdk_set_contact_listener(PCoreWorld* w, PCoreContactEventFn fn, void* ctx);
 
 // Geometric queries
 PCORE_API bool pcore_sdk_raycast(const PCoreWorld* w, PCoreVec3 origin, PCoreVec3 dir, double max_dist, uint32_t layer_mask, PCoreRayHitInfo* out_hit);

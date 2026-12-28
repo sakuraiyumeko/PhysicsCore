@@ -138,6 +138,23 @@ static int point_refresh(PCoreWorld *w, PCoreManifold *m, PCoreContactPoint *cp,
 }
 
 /* Merge one narrowphase result into the persistent pool: refresh+merge on a hit, create on a miss */
+static void contact_event_push(PCoreWorld *w, PCoreContactPhase phase, int a, int b, int plane)
+{
+    /* One pointer test when nobody listens: the whole event path is skipped, not just the callback */
+    if (!w->contact_fn)
+        return;
+    if (w->contacts.event_count >= PCORE_MANIFOLD_POOL_CAP)
+    {
+        w->contacts.event_overflow++; /* dropping is observable, never silent */
+        return;
+    }
+    PCoreContactEvent *e = &w->contacts.event_buf[w->contacts.event_count++];
+    e->phase = phase;
+    e->body_a = a;
+    e->body_b = b;
+    e->plane_idx = plane;
+}
+
 static void manifold_merge(PCoreWorld *w, const PCoreManifold *fresh)
 {
     int slot = manifold_lookup(w, fresh->body_a, fresh->body_b, fresh->plane_idx);
@@ -150,6 +167,7 @@ static void manifold_merge(PCoreWorld *w, const PCoreManifold *fresh)
         }
         slot = w->contacts.count++;
         w->contacts.pool[slot] = *fresh;
+        contact_event_push(w, PCORE_CONTACT_BEGIN, fresh->body_a, fresh->body_b, fresh->plane_idx);
         PCoreManifold *m = &w->contacts.pool[slot];
         PCoreManifoldMeta *meta = &w->contacts.meta[slot];
         for (int i = 0; i < m->point_count; ++i)
@@ -255,6 +273,13 @@ static void manifold_compact(PCoreWorld *w)
             w->contacts.meta[n] = w->contacts.meta[i]; /* anchors must travel with the slot */
             n++;
         }
+        else if (w->contact_fn)
+        {
+            /* The slot dies this frame: the pair separated (or went to sleep-unseen), so the
+               contact is over from the caller's point of view. */
+            const PCoreManifold *m = &w->contacts.pool[i];
+            contact_event_push(w, PCORE_CONTACT_END, m->body_a, m->body_b, m->plane_idx);
+        }
     }
     w->contacts.count = n;
     memset(w->contacts.seen, 0, sizeof(w->contacts.seen));
@@ -266,15 +291,52 @@ static void manifold_compact(PCoreWorld *w)
     manifold_rebuild_hash(w);
 }
 
-/* When a body is removed, drop every manifold touching it (otherwise slot reuse mixes identities) */
-static void manifold_remove_body(PCoreWorld *w, int body_idx)
+/* Hand this frame's events to the listener, sorted by (body_a, body_b) so a caller sees a stable
+   order regardless of pool iteration order. Plane contacts have body_b == -1 and therefore sort
+   first within the same body_a. */
+static void contact_events_dispatch(PCoreWorld *w)
+{
+    if (w->contacts.event_count <= 0)
+        return;
+    PCoreContactEvent *buf = w->contacts.event_buf;
+    const int n = w->contacts.event_count;
+    for (int i = 1; i < n; ++i)
+    {
+        const PCoreContactEvent key = buf[i];
+        int j = i - 1;
+        while (j >= 0 && (buf[j].body_a > key.body_a ||
+                          (buf[j].body_a == key.body_a && buf[j].body_b > key.body_b)))
+        {
+            buf[j + 1] = buf[j];
+            --j;
+        }
+        buf[j + 1] = key;
+    }
+    PCoreContactEventFn fn = w->contact_fn;
+    if (fn)
+    {
+        for (int i = 0; i < n; ++i)
+            fn(&buf[i], w->contact_ctx);
+    }
+    w->contacts.event_count = 0;
+}
+
+/* When a body is removed, drop every manifold touching it (otherwise slot reuse mixes identities).
+   emit_end: a teleport / rotation keeps the body alive and genuinely ends the contact, so the
+   listener must hear END. Destroying the body is different -- there is no one left to ask, and the
+   slot is about to be recycled, so no event is emitted. */
+static void manifold_remove_body(PCoreWorld *w, int body_idx, bool emit_end)
 {
     int n = 0;
     for (int i = 0; i < w->contacts.count; ++i)
     {
         PCoreManifold *m = &w->contacts.pool[i];
         if (m->body_a == body_idx || m->body_b == body_idx)
+        {
+            if (emit_end)
+                contact_event_push(w, PCORE_CONTACT_END, m->body_a, m->body_b, m->plane_idx);
             continue;
+        }
         w->contacts.pool[n] = *m;
         w->contacts.meta[n] = w->contacts.meta[i];
         n++;
@@ -282,6 +344,23 @@ static void manifold_remove_body(PCoreWorld *w, int body_idx)
     w->contacts.count = n;
     memset(w->contacts.seen, 0, sizeof(w->contacts.seen));
     manifold_rebuild_hash(w);
+}
+
+/* Drop queued events that name a body slot being destroyed: the id is about to be reused, and
+   handing it to the listener afterwards would point at an unrelated body. */
+static void contact_events_drop_body(PCoreWorld *w, int body_idx)
+{
+    if (!w->contact_fn)
+        return;
+    int keep = 0;
+    for (int i = 0; i < w->contacts.event_count; ++i)
+    {
+        const PCoreContactEvent *e = &w->contacts.event_buf[i];
+        if (e->body_a == body_idx || e->body_b == body_idx)
+            continue;
+        w->contacts.event_buf[keep++] = *e;
+    }
+    w->contacts.event_count = keep;
 }
 
 /* Mark an existing manifold as "seen this frame". A sleeping island skips narrowphase recompute,
@@ -998,7 +1077,17 @@ static void island_wake_pass(PCoreWorld *w)
     {
         if (!w->bodies[i].active || w->bodies[i].mass <= 0.0)
             continue;
-        state[w->islands.root[i]] |= w->bodies[i].sleeping ? 2u : 1u;
+        /* A body kept awake only by policy (allow_sleep == false) and already settled must not
+           count as "awake" here, or it would resurrect its sleeping neighbours every frame and
+           no island containing one could ever stay asleep. Still moving -> it counts, and the
+           island wakes up, which is the physically correct behaviour. */
+        const PCoreBody *b = &w->bodies[i];
+        const bool awake = b->sleeping ? false
+                                      : (b->allow_sleep || b->sleep_timer <= PCORE_SLEEP_TIME_THRESH);
+        if (awake)
+            state[w->islands.root[i]] |= 1u;
+        if (b->sleeping)
+            state[w->islands.root[i]] |= 2u;
     }
     for (int i = 0; i < w->body_count; ++i)
     {
@@ -1095,6 +1184,10 @@ void pcore_world_init(PCoreWorld *w, double gravity, double medium_density)
 {
     if (!w)
         return;
+    /* Drop any queued contact events: their body slots are about to be recycled. The listener
+       itself is configuration (like the allocator), so it survives -- only the queue is cleared. */
+    w->contacts.event_count = 0;
+    w->contacts.event_overflow = 0;
     for (int i = 0; i < w->body_count; ++i)
     {
         if (w->bodies[i].active && w->bodies[i].shape_id >= 0 && w->bodies[i].shape_id < PCORE_MAX_SHAPES)
@@ -1175,6 +1268,7 @@ int pcore_world_add_body_with_shape(PCoreWorld *w, int shape_id, Vec3 pos, doubl
     s->ref_count++;
     PCoreBody *b = &w->bodies[id];
     memset(b, 0, sizeof(PCoreBody));
+    pcore_body_init_policy(b);
     b->active = true;
     b->shape_id = shape_id;
     b->shape = s->type;
@@ -1205,6 +1299,7 @@ int pcore_world_add_sphere(PCoreWorld *w, Vec3 pos, double radius, double mass, 
         return PCORE_INVALID_INDEX;
     PCoreBody *b = &w->bodies[id];
     memset(b, 0, sizeof(PCoreBody));
+    pcore_body_init_policy(b);
     b->active = true;
     b->shape_id = PCORE_INVALID_INDEX;
     b->shape = PCORE_SHAPE_SPHERE;
@@ -1226,6 +1321,7 @@ int pcore_world_add_capsule(PCoreWorld *w, Vec3 pos, double radius, double half_
         return PCORE_INVALID_INDEX;
     PCoreBody *b = &w->bodies[id];
     memset(b, 0, sizeof(PCoreBody));
+    pcore_body_init_policy(b);
     b->active = true;
     b->shape_id = PCORE_INVALID_INDEX;
     b->shape = PCORE_SHAPE_CAPSULE;
@@ -1248,6 +1344,7 @@ int pcore_world_add_box(PCoreWorld *w, Vec3 pos, Vec3 h, double mass, int mat_id
         return PCORE_INVALID_INDEX;
     PCoreBody *b = &w->bodies[id];
     memset(b, 0, sizeof(PCoreBody));
+    pcore_body_init_policy(b);
     b->active = true;
     b->shape_id = PCORE_INVALID_INDEX;
     b->shape = PCORE_SHAPE_BOX;
@@ -1282,7 +1379,8 @@ bool pcore_world_remove_body(PCoreWorld *w, int body_id)
     /* detach from the query tree (deferring to the next step would work too, but this is O(log N) and not worth deferring) */
     pcore_world_dbvt_remove_body_hook(w, body_id);
     /* remove every persistent manifold touching this body: otherwise slot reuse carries stale impulses across */
-    manifold_remove_body(w, body_id);
+    manifold_remove_body(w, body_id, false);
+    contact_events_drop_body(w, body_id);
     /* Removing a body may be exactly what severs a sleeping island's only path to ground
        (pulling the bottom ball out of a stack); set dirty so the next frame's grounding audit
        wakes it immediately. */
@@ -1585,6 +1683,58 @@ void pcore_world_set_mass(PCoreWorld *w, int body_id, double mass)
     /* A static/dynamic flip changes "who is the root", so the whole support graph must be re-audited */
     w->islands.sleep_audit_dirty = true;
 }
+
+void pcore_world_set_body_allow_sleep(PCoreWorld *w, int body_id, bool allow_sleep)
+{
+    if (!w || body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
+        return;
+    PCoreBody *b = &w->bodies[body_id];
+    if (b->allow_sleep == allow_sleep)
+        return;
+    b->allow_sleep = allow_sleep;
+    if (!allow_sleep)
+    {
+        /* Take effect now, not at the next natural wake-up: a body that happens to be asleep
+           when the policy is switched off must start simulating this frame. */
+        b->sleeping = false;
+        b->sleep_timer = 0.0;
+    }
+    w->islands.sleep_audit_dirty = true;
+}
+
+void pcore_world_set_body_gravity_scale(PCoreWorld *w, int body_id, double scale)
+{
+    if (!w || body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
+        return;
+    PCoreBody *b = &w->bodies[body_id];
+    if (b->gravity_scale == scale)
+        return;
+    b->gravity_scale = scale;
+    /* A gravity change is an external load change: whatever rests on this body must re-solve,
+       and a sleeping body would otherwise ignore the new scale forever. */
+    b->sleeping = false;
+    b->sleep_timer = 0.0;
+    w->islands.sleep_audit_dirty = true;
+}
+
+void pcore_world_set_body_damping(PCoreWorld *w, int body_id, double linear_damping,
+                                 double angular_damping)
+{
+    if (!w || body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
+        return;
+    w->bodies[body_id].linear_damping = linear_damping;
+    w->bodies[body_id].angular_damping = angular_damping;
+}
+
+void pcore_world_set_contact_listener(PCoreWorld *w, PCoreContactEventFn fn, void *ctx)
+{
+    if (!w)
+        return;
+    w->contact_fn = fn;
+    w->contact_ctx = ctx;
+    /* A freshly installed listener must not inherit whatever was queued for the previous one. */
+    w->contacts.event_count = 0;
+}
 void pcore_world_set_rotation(PCoreWorld *w, int body_id, Quat rot)
 {
     if (!w || body_id < 0 || body_id >= w->body_count || !w->bodies[body_id].active)
@@ -1609,7 +1759,7 @@ void pcore_world_set_rotation(PCoreWorld *w, int body_id, Quat rot)
        Drop the manifolds involving it outright (next frame's narrowphase rebuilds a clean set). */
     b->sleeping = false;
     b->sleep_timer = 0.0;
-    manifold_remove_body(w, body_id);
+    manifold_remove_body(w, body_id, true);
     /* rotating a support surface away leaves the sleeping islands on top of it with no path to ground */
     w->islands.sleep_audit_dirty = true;
 }
@@ -1637,7 +1787,7 @@ void pcore_world_set_position(PCoreWorld *w, int body_id, Vec3 pos)
         b->sleep_timer = 0.0;
     }
     w->islands.sleep_audit_dirty = true;
-    manifold_remove_body(w, body_id);
+    manifold_remove_body(w, body_id, true);
     sep_cache_clear_body(w, body_id);
 }
 
@@ -1840,7 +1990,7 @@ static void step_integrate(PCoreWorld *w, double dt, PCoreProfCtx *pc)
             Vec3 step_axes[AX_DIM];
             pcore_single_quat_axes(b->rot, step_axes);
             double s_proj = pcore_shape_projected_area(b, step_axes);
-            pcore_single_step(b, &w->materials[b->mat_id], dt, uniform_g, w->medium_density, s_proj, advance_pos);
+            pcore_single_step(b, &w->materials[b->mat_id], dt, uniform_g * b->gravity_scale, w->medium_density, s_proj, advance_pos);
             if (b->ccd_motion_threshold > 0.0)
             {
                 apply_swept_ccd_clamp(w, i, old_pos);
@@ -1916,8 +2066,7 @@ static void step_narrowphase(PCoreWorld *w, PCoreProfCtx *pc)
             for (int p = 0; p < w->plane_count; ++p)
                 manifold_mark_seen(w, i, -1, p);
             continue;
-        }
-        for (int p = 0; p < w->plane_count; ++p)
+        }        for (int p = 0; p < w->plane_count; ++p)
         {
             PCorePairProp prop = query_pair(w, b->mat_id, w->planes[p].mat_id);
             if (pcore_pair_detect_plane(b, i, &w->planes[p], p, prop, &scratch))
@@ -1980,6 +2129,7 @@ static void step_narrowphase(PCoreWorld *w, PCoreProfCtx *pc)
     }
     /* Keep only manifolds hit this frame; unhit ones are recycled, hash rebuilt */
     manifold_compact(w);
+    contact_events_dispatch(w);
     prof_mark(w, pc, &w->stats.t_narrowphase);
 }
 
@@ -2244,10 +2394,14 @@ static void step_update_sleep(PCoreWorld *w, double dt, PCoreProfCtx *pc)
         if (!b->active || b->mass <= 0.0 || b->sleeping)
             continue;
         int root = w->islands.root[i];
+        /* Awake by policy, not by motion: such a body never holds its island back, and the wake
+           pass below inspects its sleep_timer to decide whether it still counts as "moving". */
+        const bool policy_awake = !b->allow_sleep;
         if (!has_support[i])
         {
             b->sleep_timer = 0.0;
-            w->islands.sleep_ok[root] = 0;
+            if (!policy_awake)
+                w->islands.sleep_ok[root] = 0;
             continue;
         }
         /* A stranded island with no ground path is never allowed to sleep. sleep_rooted is consulted
@@ -2256,7 +2410,8 @@ static void step_update_sleep(PCoreWorld *w, double dt, PCoreProfCtx *pc)
         if (w->islands.sleep_audit_stamp == w->islands.step_tick && !w->islands.sleep_rooted[i])
         {
             b->sleep_timer = 0.0;
-            w->islands.sleep_ok[root] = 0;
+            if (!policy_awake)
+                w->islands.sleep_ok[root] = 0;
             continue;
         }
         Vec3 axes[AX_DIM];
@@ -2268,13 +2423,14 @@ static void step_update_sleep(PCoreWorld *w, double dt, PCoreProfCtx *pc)
         if (ops->allow_sleep && lin_v < PCORE_SLEEP_LIN_VEL_THRESH && ang_v < PCORE_SLEEP_ANG_VEL_THRESH)
         {
             b->sleep_timer += dt;
-            if (b->sleep_timer <= PCORE_SLEEP_TIME_THRESH)
+            if (b->sleep_timer <= PCORE_SLEEP_TIME_THRESH && !policy_awake)
                 w->islands.sleep_ok[root] = 0; /* not accumulated long enough yet, the whole island keeps waiting */
         }
         else
         {
             b->sleep_timer = 0.0;
-            w->islands.sleep_ok[root] = 0;
+            if (!policy_awake)
+                w->islands.sleep_ok[root] = 0;
         }
     }
     /* Whole-island synchronised sleep: every member must qualify before any of them sleeps.
@@ -2289,6 +2445,8 @@ static void step_update_sleep(PCoreWorld *w, double dt, PCoreProfCtx *pc)
         int root = w->islands.root[i];
         if (!w->islands.sleep_ok[root] || b->sleep_timer <= PCORE_SLEEP_TIME_THRESH)
             continue;
+        if (!b->allow_sleep)
+            continue; /* kept awake on purpose; its neighbours still sleep */
         b->sleeping = true;
         b->mom = (Vec3){0.0, 0.0, 0.0};
         b->ang_mom = (Vec3){0.0, 0.0, 0.0};
