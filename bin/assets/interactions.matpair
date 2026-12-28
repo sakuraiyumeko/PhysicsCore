@@ -1,9 +1,0 @@
-# surf_a        surf_b         restitution   friction
-wood            concrete          0.55         0.38
-wood.wet        concrete          0.25         0.18
-steel           steel             0.96         0.03
-steel           concrete          0.70         0.45
-steel.oiled     steel.oiled       0.35         0.08
-rubber          concrete          0.75         0.90
-ice             concrete          0.05         0.02
-ice             ice               0.02         0.015
