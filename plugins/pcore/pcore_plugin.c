@@ -213,10 +213,16 @@ static bool on_load(BaseHost *host)
     return true;
 }
 
+/* The step used to be called directly here, which made it impossible for a sibling plugin to
+   interleave per-substep work (addons/em needs pcore_em_step before every substep). Routing it
+   through the published service pointer gives exactly one official seam, and behaviour is
+   unchanged when nothing overrides it. */
 static void on_update(BaseHost *host, double dt)
 {
-    (void)host;
-    srv_step(dt);
+    if (host && host->pcore && host->pcore->step)
+        host->pcore->step(dt);
+    else
+        srv_step(dt);
 }
 
 static void on_unload(BaseHost *host)

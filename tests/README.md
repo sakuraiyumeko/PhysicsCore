@@ -24,6 +24,29 @@ gcc -std=c11 -O2 tests/pcore_integrator.c   core/*.c addons/gravity/*.c -Iinclud
 - `pcore_scene_smoke.c`：demo 里 `[6]` 凸包斜坡与 `[7]` 复合体两个场景的无头版，
   外加渲染部件数据（顶点/棱/复合拆分/裸形体尺寸）与形状槽位回收。
 
+## demo 插件无头冒烟（`pcore_demo_smoke.c`，30 项）
+
+demo 是图形插件，但它只通过 `base_api.h` 和宿主说话，所以可以在无窗口下驱动：
+
+```bash
+gcc -O2 -std=c11 -Wall -Wextra -Wpedantic -ffp-contract=off \
+    -Iinclude -Icore -Iaddons/gravity -Iaddons/em -Iaddons/optics -Iplugins/demo \
+    tests/pcore_demo_smoke.c core/*.c addons/gravity/*.c addons/em/*.c addons/optics/*.c plugins/demo/*.c \
+    -lm -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free \
+    -o build/demo_smoke.exe && ./build/demo_smoke.exe
+```
+
+它提供假宿主（`pcore->step` 指针、脚本化键盘、固定 `CameraView`），然后：
+
+- 用 `get_plugin_descriptor()` 拿描述符，走 `on_load` → 逐场景按数字键 → 每场景 240 帧；
+  检查世界非空、位置全有限、`em`/`optics` 上下文**按场景**存在、切换后销毁；
+- 验证 3D 抓取器：`G` 真的打射线、建锚点+软关节、把刚体拖动 13.6 m、再按 `G` 拆干净；
+- 验证 `B`/`V`/`T`/`R` 与"卸载后堆账本归零、`pcore->step` 还原"。
+
+> 注意：`pcore_sdk_get_body_count` 是**槽位高水位**，不是活体数；`pcore_sdk_get_transform`
+> 只查 id 范围（回收槽位也返回 true）。要判断"这个刚体还在吗"，用
+> `pcore_sdk_get_body_render_data(w, id, NULL, NULL, NULL, NULL)`。
+
 ## 一核四翼（`pcore_wings.c`，25 项）
 
 ```bash

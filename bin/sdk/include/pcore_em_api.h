@@ -49,38 +49,38 @@ typedef struct PCoreEMContext PCoreEMContext;
 /* alloc == NULL uses malloc/free. Returns NULL on allocation failure.
    The context is created unbound; pcore_em_bind_world() attaches it to a world (that is also
    when the force-field hook is registered). */
-PCoreEMContext *pcore_em_create(void *(*alloc)(void *user, size_t size), void (*free_fn)(void *user, void *ptr), void *user);
-void pcore_em_destroy(PCoreEMContext *em);
+PCORE_API PCoreEMContext *pcore_em_create(void *(*alloc)(void *user, size_t size), void (*free_fn)(void *user, void *ptr), void *user);
+PCORE_API void pcore_em_destroy(PCoreEMContext *em);
 /* Attach to (or detach from, with w == NULL) a world. Detaching unregisters the force-field
    hook, so a destroyed world can never be called back into. Returns false when the world has
    no free force-field slot. */
-bool pcore_em_bind_world(PCoreEMContext *em, PCoreWorld *w);
+PCORE_API bool pcore_em_bind_world(PCoreEMContext *em, PCoreWorld *w);
 
 /* ---- field parameters --------------------------------------------------- */
 /* ke: Coulomb constant (default 1.0)          mu0_4pi: mu_0/(4*pi) (default 1.0)
    eps: softening radius [m] (default 1e-3)    keeps r^-2 from exploding at contact */
-void pcore_em_set_constants(PCoreEMContext *em, double ke, double mu0_4pi, double eps);
+PCORE_API void pcore_em_set_constants(PCoreEMContext *em, double ke, double mu0_4pi, double eps);
 /* Uniform external field E0 / B0, and the magnetic axis centre r0 used by the Faraday term */
-void pcore_em_set_uniform_field(PCoreEMContext *em, PCoreVec3 e0, PCoreVec3 b0, PCoreVec3 r0);
+PCORE_API void pcore_em_set_uniform_field(PCoreEMContext *em, PCoreVec3 e0, PCoreVec3 b0, PCoreVec3 r0);
 /* dB/dt. mode: 0 = use the explicit vector given here, 1 = estimate it from frame-to-frame B0
    changes (auto difference, uses the accumulated sim time of the calls) */
-void pcore_em_set_b_dot(PCoreEMContext *em, PCoreVec3 b_dot, bool automatic);
+PCORE_API void pcore_em_set_b_dot(PCoreEMContext *em, PCoreVec3 b_dot, bool automatic);
 
 /* ---- sources ------------------------------------------------------------ */
 /* Fixed point charge at a world position (velocity zero, so it produces no induced B). */
-int  pcore_em_add_charge_source(PCoreEMContext *em, PCoreVec3 pos, double q);
+PCORE_API int  pcore_em_add_charge_source(PCoreEMContext *em, PCoreVec3 pos, double q);
 /* Point charge bound to a body: follows the body's transform and contributes its velocity to
    the Biot-Savart term. q == 0 uses the body's own charge. */
-int  pcore_em_add_charge_source_for_body(PCoreEMContext *em, int body_id, double q);
-void pcore_em_clear_sources(PCoreEMContext *em);
+PCORE_API int  pcore_em_add_charge_source_for_body(PCoreEMContext *em, int body_id, double q);
+PCORE_API void pcore_em_clear_sources(PCoreEMContext *em);
 
 /* ---- per-body properties ------------------------------------------------ */
 /* All three take local-frame vectors for the directional quantities:
    current: I*L in the body frame, magnitude I*|L| [A*m]
    moment : m0 in the body frame [A*m^2] */
-void pcore_em_set_body_charge(PCoreEMContext *em, int body_id, double q);
-void pcore_em_set_body_current(PCoreEMContext *em, int body_id, PCoreVec3 local_iL);
-void pcore_em_set_body_magnetic_moment(PCoreEMContext *em, int body_id, PCoreVec3 local_m0);
+PCORE_API void pcore_em_set_body_charge(PCoreEMContext *em, int body_id, double q);
+PCORE_API void pcore_em_set_body_current(PCoreEMContext *em, int body_id, PCoreVec3 local_iL);
+PCORE_API void pcore_em_set_body_magnetic_moment(PCoreEMContext *em, int body_id, PCoreVec3 local_m0);
 
 /* ---- the per-substep push ---------------------------------------------- */
 /* Call once per physics substep, immediately before pcore_sdk_step(w, sub_dt, 1, iters).
@@ -88,7 +88,7 @@ void pcore_em_set_body_magnetic_moment(PCoreEMContext *em, int body_id, PCoreVec
    - updates body-bound source positions,
    - applies dipole-dipole forces and magnetic torques for this substep,
    - remembers sub_dt so the Boris step inside the callback matches the integrator. */
-void pcore_em_step(PCoreEMContext *em, double dt);
+PCORE_API void pcore_em_step(PCoreEMContext *em, double dt);
 
 #ifdef __cplusplus
 }

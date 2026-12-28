@@ -133,6 +133,19 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     add_executable(surface_field_test tests/pcore_surface_field.c ${PCORE_SDK_SOURCES})
     target_include_directories(surface_field_test PRIVATE include ${PCORE_CORE_DIR} ${PCORE_ADDON_DIR}/gravity)
 
+    # Demo plugin headless smoke: builds every scene, drives the picker, checks the heap ledger
+    file(GLOB DEMO_PLUGIN_SOURCES CONFIGURE_DEPENDS "plugins/demo/*.c")
+    add_executable(demo_smoke_test tests/pcore_demo_smoke.c ${PCORE_SDK_SOURCES} ${DEMO_PLUGIN_SOURCES})
+    target_include_directories(demo_smoke_test PRIVATE include ${PCORE_CORE_DIR} ${PCORE_ADDON_DIR}/gravity
+                                                     ${PCORE_ADDON_DIR}/em ${PCORE_ADDON_DIR}/optics
+                                                     "${CMAKE_SOURCE_DIR}/plugins/demo")
+    target_link_libraries(demo_smoke_test PRIVATE m)
+    target_link_options(demo_smoke_test PRIVATE
+        -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free)
+    target_compile_options(demo_smoke_test PRIVATE -O2 -fno-fast-math -ffp-contract=off)
+    set_target_properties(demo_smoke_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/build")
+
     # One-kernel-four-wings acceptance suite (gravity split + em + optics)
     add_executable(wings_test tests/pcore_wings.c ${PCORE_SDK_SOURCES})
     target_include_directories(wings_test PRIVATE include ${PCORE_CORE_DIR} ${PCORE_ADDON_DIR}/gravity)
@@ -154,6 +167,7 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
         test_analytical_upgrade
         pcore_surface_field
         pcore_wings
+        pcore_demo_smoke
         pcore_shape_probe
         pcore_gjk_sat_fuzz
         pcore_scene_smoke
@@ -169,14 +183,21 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     foreach(suite ${PCORE_AUDIT_SUITES})
         # The two ledger suites need --wrap too, otherwise __real_* stays undefined
         set(SUITE_WRAP "")
-        if(suite STREQUAL "test_analytical_upgrade" OR suite STREQUAL "pcore_surface_field" OR suite STREQUAL "pcore_wings")
+        if(suite STREQUAL "test_analytical_upgrade" OR suite STREQUAL "pcore_surface_field"
+           OR suite STREQUAL "pcore_wings" OR suite STREQUAL "pcore_demo_smoke")
             set(SUITE_WRAP -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free)
         endif()
         # pcore_scene_smoke pulls the debug-draw helper out of the pcore plugin, so it needs that path
         set(SUITE_INCLUDES "")
         set(SUITE_EXTRA_SOURCES "")
+        # list(APPEND), never string concatenation: a "leading space + path" string gets quoted as a
+        # single argument by CMake and gcc then sees " -I/path" instead of an include flag.
+        if(suite STREQUAL "pcore_demo_smoke")
+            file(GLOB SUITE_EXTRA_SOURCES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/plugins/demo/*.c")
+            list(APPEND SUITE_INCLUDES "-I${CMAKE_SOURCE_DIR}/plugins/demo")
+        endif()
         if(suite STREQUAL "pcore_scene_smoke")
-            set(SUITE_INCLUDES "-I${CMAKE_SOURCE_DIR}/plugins/pcore")
+            list(APPEND SUITE_INCLUDES "-I${CMAKE_SOURCE_DIR}/plugins/pcore")
             set(SUITE_EXTRA_SOURCES ${CMAKE_SOURCE_DIR}/plugins/pcore/pcore_debug_draw.c)
         endif()
         # pcore_trajectory is the zero-drift ruler: run it against the checked-in baseline

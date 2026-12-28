@@ -57,22 +57,22 @@ typedef struct
 
 /* ---- lifecycle ---------------------------------------------------------- */
 /* alloc == NULL uses malloc/free. */
-PCoreOpticsContext *pcore_optics_create(void *(*alloc)(void *user, size_t size),
+PCORE_API PCoreOpticsContext *pcore_optics_create(void *(*alloc)(void *user, size_t size),
                                         void (*free_fn)(void *user, void *ptr), void *user);
-void pcore_optics_destroy(PCoreOpticsContext *o);
+PCORE_API void pcore_optics_destroy(PCoreOpticsContext *o);
 
 /* Refractive index of the ambient medium (default 1.0 = air/vacuum) */
-void pcore_optics_set_environment(PCoreOpticsContext *o, double env_ior);
+PCORE_API void pcore_optics_set_environment(PCoreOpticsContext *o, double env_ior);
 
 /* Describe how world material `mat_id` behaves optically. Any mat_id that was never described is
    treated as OPTICS_MAT_OPAQUE with reflectance 0.
    pol_axis_local is the transmission axis in the *body* frame (ignored for other kinds). */
-bool pcore_optics_set_material(PCoreOpticsContext *o, int mat_id, PCoreOpticsMaterialKind kind,
+PCORE_API bool pcore_optics_set_material(PCoreOpticsContext *o, int mat_id, PCoreOpticsMaterialKind kind,
                                double reflectance, double cauchy_a, double cauchy_b, PCoreVec3 pol_axis_local);
 
 /* Optional photon momentum coupling. dt_seconds is the time the traced beam is assumed to shine on
    the surface; the impulse per hit is  (I * dt / c) * (d_in - R * d_out). */
-void pcore_optics_set_radiation_pressure(PCoreOpticsContext *o, bool enable, double dt_seconds);
+PCORE_API void pcore_optics_set_radiation_pressure(PCoreOpticsContext *o, bool enable, double dt_seconds);
 
 /* ---- tracing ------------------------------------------------------------ */
 /* Trace one monochromatic beam. Returns the number of segments written (0..max_segs).
@@ -80,13 +80,13 @@ void pcore_optics_set_radiation_pressure(PCoreOpticsContext *o, bool enable, dou
    uses consistently (W/m^2 is the natural choice). pol_dir may be a zero vector = unpolarised.
    max_bounces caps the recursion depth; up to PCORE_OPTICS_MAX_BOUNCES is honoured.
    Branches whose intensity drops below PCORE_OPTICS_INTENSITY_FLOOR are dropped. */
-int pcore_optics_trace_beam(PCoreOpticsContext *o, PCoreWorld *w, PCoreVec3 origin, PCoreVec3 dir,
+PCORE_API int pcore_optics_trace_beam(PCoreOpticsContext *o, PCoreWorld *w, PCoreVec3 origin, PCoreVec3 dir,
                             double wavelength_nm, double intensity, PCoreVec3 pol_dir, int max_bounces,
                             PCoreOpticsRaySeg *out_segs, int max_segs);
 
 /* Trace the same geometric beam at several wavelengths (white light). Each wavelength disperses
    independently, so the segments carry their own wavelength_nm. Returns the total segment count. */
-int pcore_optics_trace_polychromatic(PCoreOpticsContext *o, PCoreWorld *w, PCoreVec3 origin, PCoreVec3 dir,
+PCORE_API int pcore_optics_trace_polychromatic(PCoreOpticsContext *o, PCoreWorld *w, PCoreVec3 origin, PCoreVec3 dir,
                                      const double *wavelengths_nm, int wavelength_count, double intensity,
                                      PCoreVec3 pol_dir, int max_bounces, PCoreOpticsRaySeg *out_segs,
                                      int max_segs);

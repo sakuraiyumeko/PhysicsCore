@@ -18,6 +18,38 @@
 
 ---
 
+## demo 实验室轮 · 插件模块化 + 四翼炫技场景 —— **新增特性 / 架构重构**
+
+`plugins/demo/demo_plugin.c`（908 行单体）拆成四个模块，`CMakeLists.txt` 的 glob 自动收编：
+
+| 文件 | 行数 | 职责 |
+|---|---|---|
+| `demo_main.c` | 138 | 生命周期 + 步进接缝 + 键位分发 + HUD |
+| `demo_common.h/.c` | 184 + 690 | `DemoContext`、材质、按密度生成、3D 抓取器、标记池、曲面/光束可视化 |
+| `demo_scenes_core.c` | 316 | `[1]`~`[5]`：CCD / 四驱越野车 / 三金字塔压测 / 贾尼别科夫 / 变质量火箭 |
+| `demo_scenes_wings.c` | 364 | `[6]`~`[0]`：Desmos 碗+涡旋 / 三体八字 / 洛伦兹+磁铁 / 抛物面镜+光帆 / 三棱镜色散 |
+
+**库侧唯一改动（3 行）**：`pcore_plugin` 的 `on_update` 由"直接调静态 `srv_step`"改成
+"转发 `host->pcore->step`"。这让 demo 能在**每个物理子步前**插入 `pcore_em_step(h)`，
+同时保持原有子步数 4 与迭代数 14 不变（没人接管时行为逐字不变）。
+
+**可视化**：渲染器没有线图元也没有鼠标，于是
+线 = 静态胶囊（轴 +Y，half_height = 段长/2，category/mask=0 不碰撞），点 = 小球/小方块/小八面体；
+颜色靠**形状**编码（球红/胶囊绿/凸包蓝/方块橙），棱镜的红绿蓝三束正好各占一种。
+解析曲面线框 = (x,z) 5×5 采样连成胶囊折线；激光 = `PCoreOpticsRaySeg` 逐段胶囊。
+抓取器用 `CameraView` 轴向射线 + 隐形**网格**锚点（`shape==3`，渲染桥直接跳过）+ 软弹簧距离关节
+（freq 4.0 / damping 1.5），拖动靠 `set_position` 移锚点而不是瞬移刚体。
+
+**修掉的四个坑**：
+`pcore_sdk_get_transform` 只查 id 范围，**回收槽位也返回 true**，不能当存活判定（改用
+`get_body_render_data`）；标记池第一版每帧新建刚体，镜面场景 240 帧撞满 1024 上限（改静态图 +
+按需 clear 重建，弹射上限降到 3）；CMake 用字符串拼 `-I` 会带前导空格被整体加引号，include
+静默失效（改 `list(APPEND)`）；两个翼的公开函数忘了 `PCORE_API`，DLL 里全部 undefined reference。
+
+**验收**：库侧 102 + 56 全绿、轨迹 1601 行零漂移；四翼 25 项；新增 demo 无头冒烟 30 项
+（10 场景各 240 帧、位置有限、上下文按场景建销、抓取拖动释放、B/V/T/R、卸载后账本归零）；
+UBSan 10/10；`-Wpedantic` 两档零告警；`bin/base.exe` 真机激活 demo 并跑 64 FPS。
+
 ## 一核四翼轮 · 目录归位 + 准静态电磁翼 + 光学翼 —— **新增特性 / 架构重构**
 
 **目录**：`core/`（微内核）+ `addons/{gravity,em,optics}`（三翼）+ `base/` `plugins/`（宿主 shell）。

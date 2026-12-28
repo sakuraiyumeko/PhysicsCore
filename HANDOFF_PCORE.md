@@ -1,6 +1,6 @@
 # PCORE 交接文档（Handoff）
 
-> **最终基线：本轮「一核四翼」目录归位 + 准静态电磁翼 + 光学翼**。再往前：`6fc8f35` 三连发收尾
+> **最终基线：本轮「demo 插件模块化物理实验室」**（一核四翼全特效 + 3D 抓取）。再往前：`6fc8f35` 三连发收尾
 > （`80e2698` 提交5 收口 → `39fd5f3` 收官纯化 → `06b7d99` 提交A 闭式解析快路径 →
 > `a1968a6` 提交B 2×2 块求解 → `6fc8f35` 提交C DBVT）→
 > `6b5729a` 轨迹探针 → `6132f27` 提交1 射线语义 → `5a74af7` 列场景 →
@@ -94,6 +94,93 @@ UBSan trap 全套：   8/8 exit=0（**命令必须带 -Wl,--wrap=...**，见 §5
 20 层塔：           1000 步 / 14 迭代 / 20-20 入睡（轨迹与 6132f27 逐位一致）
 物理轨迹：          1601 行逐位零漂移（本轮新增两个模块后仍然 0 行不同）
 ```
+
+### 1.7 本轮（demo 实验室）：单文件插件拆成 4 个模块 + 四翼炫技场景
+
+**先读接口再动手（三条结论，都是实测出来的）**：
+
+| 接口 | 结论 |
+|---|---|
+| `include/base_api.h` | `RendererService` 只有 `begin_frame / draw_grid / draw_body / end_frame / is_key_pressed`——**没有画线、没有鼠标**。`PlayerService::update_player(0,&cam)` 能给当前 `CameraView` |
+| `plugins/pcore/pcore_plugin.c` | 世界步进在这里：`srv_step` → `pcore_sdk_step(w, dt, 4, 14)`，由 `on_update` 调用。demo 的 `on_update` 在它之后跑，**不步进** |
+| `bin/assets/materials.mat` | 10 个具名材质（id 0..9）：default / oak_wood / pine_wood / wet_wood / steel / oiled_steel / rubber / ice / concrete / feather_foam。密度 ×1000 当 kg |
+
+**拆分**（`CMakeLists.txt` 的 `file(GLOB .../*.c)` 自动收编，无需列文件）：
+
+| 文件 | 行数 | 职责 |
+|---|---|---|
+| `demo_main.c` | 138 | 生命周期、步进接缝、数字键 1..0 / R / G / T / V / B、HUD |
+| `demo_common.h/.c` | 184 + 690 | `DemoContext`、材质加载、按密度生成、3D 抓取器、标记池、曲面/光束可视化、步进包装 |
+| `demo_scenes_core.c` | 316 | `[1]`~`[5]` 经典刚体场景（状态全部进 `DemoContext`，文件级 static 清零） |
+| `demo_scenes_wings.c` | 364 | `[6]`~`[0]` 四翼炫技场景 |
+
+**`pcore_em_step` 与子步怎么对齐**（这是本轮唯一的库侧改动，3 行）：
+
+`pcore_plugin` 原来在 `on_update` 里直接调用**静态** `srv_step`，别的插件无法插手。现在改成
+通过已发布的服务指针转发：
+
+```c
+static void on_update(BaseHost *host, double dt) {
+    if (host && host->pcore && host->pcore->step) host->pcore->step(dt);   /* 唯一的正式接缝 */
+    else srv_step(dt);                                                    /* 没人接管时行为不变 */
+}
+```
+
+demo 在 `on_load` 里把 `host->pcore->step` 换成 `demo_step`（`on_unload` 恢复）：
+
+```c
+const int SUB = 4;                       /* 与 pcore_plugin 原样的子步数 */
+for (i < SUB) { em_step(h); pcore_sdk_step(w, h, 1, 14); }   /* h = dt/SUB，迭代数仍 14 */
+```
+
+于是 `pcore_em_step` 看到的 `sub_dt` 就是它即将积分的那个子步，Boris 半步不再和积分器错位。
+实测：demo 冒烟里世界确实在走（抓取器把刚体拖了 13.6 m），卸载后指针还原。
+
+**可视化怎么做的**（渲染器没有线图元，用刚体当像素）：
+
+- **线** = 一根**静态胶囊**（本地轴 +Y，`half_height = 段长/2`，按方向转向，`category/mask = 0`
+  所以永不碰撞）；**点/短段** = 小球 / 小方块 / 小八面体。
+- **颜色**用**形状**编码（渲染桥按形状上色）：球红 `(0.95,0.30,0.30)`、胶囊绿 `(0.40,0.90,0.65)`、
+  凸包蓝 `(0.35,0.85,0.95)`、方块橙 `(0.90,0.70,0.25)`。棱镜的红/绿/蓝三束正好各用一种形状。
+- **解析曲面线框**：`demo_viz_surface_grid` 在 (x,z) 上采 5×5，沿等 x / 等 z 连成胶囊折线。
+- **激光路径**：`pcore_optics_trace_beam` 的每段 `PCoreOpticsRaySeg` → 一根胶囊。
+  抛物面场景每 20 帧 `demo_viz_clear()` + 重描（胶囊不能改长度，只能重建），其余场景描一次。
+- **隐形锚点**：抓取器需要一个看不见的静态刚体 → 用**网格形状**（`shape == 3`，渲染桥直接跳过），
+  mass 强制 0，`category/mask = 0`。
+
+**3D 抓取器**（没有鼠标，用相机轴向射线）：
+
+- `G`：`demo_camera()` 取 `CameraView` → 从 `eye` 沿 `normalize(target-eye)` 打 `pcore_sdk_raycast`；
+  命中动态刚体就在命中点建隐形锚点 + `pcore_sdk_add_distance_joint`（`frequency 4.0, damping 1.5`，
+  rest 0）。中心射线打空就退化成"抓当前 tracked 刚体"，保证没有鼠标也能用。
+- 按住期间每帧 `pcore_sdk_set_position(anchor, eye + forward·hold)`，**靠弹簧拖**，不瞬移，
+  所以一路上还能撞东西；`Z/X` 调持握距离；`G` 再按一次拆关节 + 删锚点。
+
+**踩到并修掉的四个坑**：
+
+1. **`pcore_sdk_get_transform` 不是存活判定**：它只做 id 范围检查，**回收槽位也返回 true**。
+   于是"抓着的刚体被 V 删掉后立刻松开"这条永远不触发，关节会一直指着死槽位。改用
+   `pcore_sdk_get_body_render_data(w,id,NULL,NULL,NULL,NULL)`（它检查 active）。
+2. **标记池第一版每帧新建刚体**：`viz_add` 无脑建，镜面场景每帧 80 个 → 240 帧撞到 1024 上限。
+   现在改成"静态图一次描完 + 需要刷新时先 `demo_viz_clear` 重建"，并把每束光线的弹射上限降到 3。
+3. **CMake 字符串拼接的引号陷阱**：`set(SUITE_INCLUDES "${X} -I/path")` 会被当成**一个**带前导空格
+   的参数传给 gcc（`" -I/path"`），于是 include 静默失效、UBSan 目标编不过。改用 `list(APPEND)`。
+4. **翼的公开函数忘加 `PCORE_API`**：DLL 只导出带 `dllexport` 的符号，结果 `pcore_em_*` /
+   `pcore_optics_*` 在 `demo.dll` 里全部 undefined reference。已给两个翼头补上。
+
+**验收**：
+
+| 项 | 结果 |
+|---|---|
+| 库侧 158 项 + 轨迹 | 102 / 56 全绿、**1601 行 ZERO-DRIFT** |
+| 四翼专项 | 25 项全绿 |
+| demo 无头冒烟 `pcore_demo_smoke` | **30 项全绿**（10 个场景各跑 240 帧、位置全有限、em/optics 上下文按场景创建、切场景后销毁、抓取-拖动-释放、B/V/T/R、卸载后账本归零） |
+| UBSan trap | **10/10 exit=0** |
+| 编译 | `-Wall -Wextra -Wpedantic` 全库零告警（含两档条件编译） |
+| 真机 | `bin/base.exe` 起得来，`[demo]` 正常激活，场景 [1] 跑 64 FPS |
+| 隔离 | demo 只 include `base_api.h` + 4 个公开 pcore 头，零 `PCoreBody`/内核内部头引用 |
+
+---
 
 ### 1.6 本轮（一核四翼）：目录归位 + em 翼 + optics 翼
 
