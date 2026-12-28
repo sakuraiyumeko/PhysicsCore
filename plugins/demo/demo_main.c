@@ -46,6 +46,8 @@ static void hud_tick(DemoContext *ctx, double dt)
              (ctx->scene_index + 1) % 10, ctx->scene ? ctx->scene->name : "-", pcore_sdk_get_body_count(ctx->world),
              avg, (avg > 0.01) ? (1000.0 / avg) : 999.0, pcore_sdk_get_contact_count(ctx->world));
     demo_log(ctx, "PERF", msg);
+    if (ctx->scene && ctx->scene->hud)
+        ctx->scene->hud(ctx); /* analytic expectation vs measurement, once per second */
     ctx->perf_accum_ms = 0.0;
     ctx->perf_frames = 0;
 }

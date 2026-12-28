@@ -82,6 +82,13 @@ typedef struct
     const char *hint;  /* one line of controls, logged on activation */
     DemoSceneFn build;                                    /* (re)builds the world; scene switch and R */
     void (*control)(struct DemoContext *ctx, double dt);   /* per-frame gameplay hooks (may be NULL) */
+    /* Per-substep hook. Forces are cleared at the end of every physics substep, so a thrust that is
+       applied once per frame only feeds 1 of the 4 substeps. Anything that must be a *continuous*
+       force belongs here. */
+    void (*substep)(struct DemoContext *ctx, double h);
+    /* ~1 Hz diagnostic line: print the analytic expectation next to the measurement, so "does this
+       scene actually do what it claims" is readable from the console instead of guessed. */
+    void (*hud)(struct DemoContext *ctx);
 } DemoScene;
 
 typedef struct DemoContext
@@ -121,6 +128,10 @@ typedef struct DemoContext
 
     /* --- picker --- */
     DemoPicker pick;
+
+    /* --- scene diagnostic scratch (reset on scene switch; each scene defines its own meaning) --- */
+    double diag[16];
+    int diag_n;
 
     /* --- key edges + perf --- */
     bool key_was_down[256];

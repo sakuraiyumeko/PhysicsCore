@@ -266,49 +266,71 @@ static void scene_rocket(DemoContext *ctx)
     pcore_sdk_add_plane(ctx->world, v3(0.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), mat_concrete);
     ctx->rocket_fuel = 8.0;
     ctx->rocket_id = demo_spawn_box(ctx, v3(0.0, 1.2, 0.0), v3(0.25, 1.2, 0.25), mat_steel, false);
+    /* Explicit dry mass. The density helper would give this hull 0.6 m^3 of steel = 4710 kg, and a
+       400 N motor then has a thrust/weight of 0.0087 -- it just sits there. 10 kg is the number the
+       old demo used and it makes T/W = 4.1. */
+    pcore_sdk_set_mass(ctx->world, ctx->rocket_id, 10.0);
     ctx->tracked_id = ctx->rocket_id;
     ctx->host->tracked_body_id = ctx->rocket_id;
 }
 
-static void scene_rocket_control(DemoContext *ctx, double dt)
+/* Continuous thrust, applied once per physics substep (the kernel clears forces at the end of
+   every substep, so a per-frame push would only feed 1 of the 4 substeps). */
+static void scene_rocket_substep(DemoContext *ctx, double h)
 {
-    if (ctx->rocket_id < 0 || ctx->rocket_fuel <= 0.0 || dt <= 0.0)
+    if (ctx->rocket_id < 0 || ctx->rocket_fuel <= 0.0)
         return;
     PCoreWorld *w = ctx->world;
-    /* the hook runs once per frame, so one frame worth of fuel disappears per call */
-    double dm = 2.5 * dt;
+    const double mdot = 2.5;       /* kg/s */
+    const double v_exhaust = 160.0; /* m/s -> thrust = mdot * v_exhaust = 400 N */
+    double dm = mdot * h;
     if (dm > ctx->rocket_fuel)
         dm = ctx->rocket_fuel;
     ctx->rocket_fuel -= dm;
     double cur = pcore_sdk_get_mass(w, ctx->rocket_id);
-    if (cur - dm > 0.5)
+    if (cur - dm > 0.5) /* keep the body dynamic */
         pcore_sdk_set_mass(w, ctx->rocket_id, cur - dm);
-    double thrust = (dm / dt) * 160.0;
-    pcore_sdk_apply_force(w, ctx->rocket_id, v3(0.0, thrust, 0.0), v3(0.0, 0.0, 0.0));
+    pcore_sdk_apply_force(w, ctx->rocket_id, v3(0.0, mdot * v_exhaust, 0.0), v3(0.0, 0.0, 0.0));
+}
 
-    ctx->rocket_elapsed += dt;
-    ctx->rocket_log_timer += dt;
-    if (ctx->rocket_log_timer >= 0.5)
-    {
-        ctx->rocket_log_timer -= 0.5;
-        PCoreVec3 pos;
-        PCoreQuat rot;
-        pcore_sdk_get_transform(w, ctx->rocket_id, &pos, &rot);
-        demo_log(ctx, "ROCKET", "t=%.2fs fuel=%.2f mass=%.2f | pos=(%.2f, %.2f, %.2f) | contacts=%d",
-                 ctx->rocket_elapsed, ctx->rocket_fuel, pcore_sdk_get_mass(w, ctx->rocket_id), pos.x, pos.y, pos.z,
-                 pcore_sdk_get_contact_count(w));
-    }
+static void scene_rocket_hud(DemoContext *ctx)
+{
+    if (ctx->rocket_id < 0)
+        return;
+    PCoreVec3 pos;
+    PCoreQuat rot;
+    PCoreVec3 vel = {0, 0, 0};
+    if (!pcore_sdk_get_transform(ctx->world, ctx->rocket_id, &pos, &rot))
+        return;
+    pcore_sdk_get_velocity(ctx->world, ctx->rocket_id, &vel, NULL);
+    double m = pcore_sdk_get_mass(ctx->world, ctx->rocket_id);
+    double thrust = 2.5 * 160.0;
+    double tw = (m > 1e-9) ? thrust / (m * 9.8) : 0.0;
+    demo_log(ctx, "ROCKET", "alt %.2f m | v %.2f m/s | mass %.2f kg | fuel %.2f | T/W %.2f (analytic %.2f) | on ground %s",
+             pos.y, vel.y, m, ctx->rocket_fuel, tw, thrust / (m * 9.8), (pos.y < 1.25 && fabs(vel.y) < 1e-3) ? "yes" : "no");
 }
 
 /* ---------------------------------------------------------------------------
    Table
    --------------------------------------------------------------------------- */
 static const DemoScene g_core_scenes[5] = {
-    {"CCD armour penetration", "1: thin plate, left bullet has no CCD, right one is clamped", scene_ccd, NULL},
-    {"Motor rover + lift + gate", "I/K drive the wheels, U/O lift the fork", scene_rover, scene_rover_control},
-    {"Three pyramids + 500 bodies", "Space fires a radial blast from the camera", scene_pyramids, scene_pyramids_control},
-    {"Dzhanibekov flip (zero-g)", "intermediate axis instability, watch it flip", scene_dzhanibekov, NULL},
-    {"Variable-mass rocket", "fuel burns, mass drops, thrust stays constant", scene_rocket, scene_rocket_control}};
+    {.name = "CCD armour penetration",
+     .hint = "1: thin plate, left bullet has no CCD, right one is clamped",
+     .build = scene_ccd},
+    {.name = "Motor rover + lift + gate",
+     .hint = "I/K drive the wheels, U/O lift the fork",
+     .build = scene_rover,
+     .control = scene_rover_control},
+    {.name = "Three pyramids + 500 bodies",
+     .hint = "Space fires a radial blast from the camera",
+     .build = scene_pyramids,
+     .control = scene_pyramids_control},
+    {.name = "Dzhanibekov flip (zero-g)", .hint = "intermediate axis instability, watch it flip", .build = scene_dzhanibekov},
+    {.name = "Variable-mass rocket",
+     .hint = "400 N motor, 10 kg dry: T/W 4.1, fuel burns and the mass drops",
+     .build = scene_rocket,
+     .substep = scene_rocket_substep,
+     .hud = scene_rocket_hud}};
 
 const DemoScene *demo_scenes_core_table(void)
 {

@@ -286,6 +286,47 @@ int main(void)
               pcore_sdk_get_body_count(ctx->world) < 600, buf);
     }
 
+    /* ---------- scene 5 must actually lift off, scene 8 must actually gyrate ---------- */
+    {
+        tap('5');
+        PCoreVec3 p0 = {0, 0, 0};
+        PCoreQuat q0;
+        pcore_sdk_get_transform(ctx->world, ctx->rocket_id, &p0, &q0);
+        for (int f = 0; f < 180; ++f)
+            frame(1.0 / 60.0);
+        PCoreVec3 p1 = {0, 0, 0};
+        PCoreQuat q1;
+        pcore_sdk_get_transform(ctx->world, ctx->rocket_id, &p1, &q1);
+        char buf[256];
+        snprintf(buf, sizeof(buf), "rocket climbed %.2f m in 3 s, mass %.2f kg, fuel %.2f", p1.y - p0.y,
+                 pcore_sdk_get_mass(ctx->world, ctx->rocket_id), ctx->rocket_fuel);
+        check("scene 5: the rocket really lifts off (thrust/weight > 1)", p1.y - p0.y > 3.0, buf);
+
+        tap('8');
+        /* sample the charge velocity twice, one second apart, and compare the swept angle with qB/m */
+        int probe = (int)ctx->diag[2];
+        PCoreVec3 v0;
+        pcore_sdk_get_velocity(ctx->world, probe, &v0, NULL);
+        double speed0 = sqrt(v0.x * v0.x + v0.y * v0.y + v0.z * v0.z);
+        double a0 = atan2(v0.z, v0.x);
+        for (int f = 0; f < 60; ++f)
+            frame(1.0 / 60.0);
+        PCoreVec3 v1;
+        pcore_sdk_get_velocity(ctx->world, probe, &v1, NULL);
+        double speed1 = sqrt(v1.x * v1.x + v1.y * v1.y + v1.z * v1.z);
+        double a1 = atan2(v1.z, v1.x);
+        double swept = a1 - a0;
+        while (swept > 3.14159265358979323846)
+            swept -= 2.0 * 3.14159265358979323846;
+        while (swept < -3.14159265358979323846)
+            swept += 2.0 * 3.14159265358979323846;
+        snprintf(buf, sizeof(buf), "|v| %.4f -> %.4f (constant), swept %.3f rad/s vs qB/m = 1.600", speed0, speed1,
+                 fabs(swept));
+        check("scene 8: the charge circles at qB/m and keeps its speed", fabs(speed1 - speed0) < 1e-9 &&
+                                                                         fabs(fabs(swept) - 1.6) < 0.12,
+              buf);
+    }
+
     /* ---------- picker on the zero-g plate ---------- */
     tap('4'); /* Dzhanibekov: one dynamic plate at (0,3,0) */
     {

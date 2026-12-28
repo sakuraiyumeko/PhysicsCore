@@ -149,45 +149,113 @@ static void scene_figure_eight(DemoContext *ctx)
     demo_log(ctx, "WING", "Chenciner-Montgomery figure-eight, period ~6.3 s, mu = %.0f", mu);
 }
 
+static void scene_bowl_hud(DemoContext *ctx)
+{
+    PCoreWorld *w = ctx->world;
+    int n = pcore_sdk_get_body_count(w);
+    int inside = 0, dynamic = 0;
+    double lowest = 1e9;
+    for (int i = 0; i < n; ++i)
+    {
+        if (pcore_sdk_get_mass(w, i) <= 0.0)
+            continue;
+        PCoreVec3 p;
+        PCoreQuat q;
+        if (!pcore_sdk_get_transform(w, i, &p, &q))
+            continue;
+        dynamic++;
+        if (p.x * p.x + p.z * p.z < 36.0)
+            inside++;
+        if (p.y < lowest)
+            lowest = p.y;
+    }
+    demo_log(ctx, "BOWLCHK", "%d/%d bodies still inside {x^2+z^2<36}, lowest body y=%.2f (terrain band -0.6..3.4)",
+             inside, dynamic, (lowest < 1e8) ? lowest : 0.0);
+}
+
+static void scene_figure_eight_hud(DemoContext *ctx)
+{
+    PCoreWorld *w = ctx->world;
+    double rmax = 0.0, emin = 1e300, emax = -1e300;
+    int n = pcore_sdk_get_body_count(w);
+    for (int i = 0; i < n; ++i)
+    {
+        PCoreVec3 p, v;
+        PCoreQuat q;
+        if (pcore_sdk_get_mass(w, i) <= 0.0 || !pcore_sdk_get_transform(w, i, &p, &q))
+            continue;
+        pcore_sdk_get_velocity(w, i, &v, NULL);
+        double r = sqrt(p.x * p.x + p.y * p.y + p.z * p.z);
+        if (r > rmax)
+            rmax = r;
+        double ke = 0.5 * (v.x * v.x + v.y * v.y + v.z * v.z);
+        if (ke < emin)
+            emin = ke;
+        if (ke > emax)
+            emax = ke;
+        if (ctx->diag[3] < 1e8 && ke > ctx->diag[3])
+            ctx->diag[3] = ke;
+    }
+    demo_log(ctx, "EIGHTCHK", "max |r| = %.2f m (the 8 stays inside ~4.7 m), KE %.3f..%.3f (4th-order symplectic: bounded, not decaying)",
+             rmax, emin, emax);
+}
+
 /* ============================================================================
    [8] Lorentz gyration (Boris) + permanent magnets (addons/em)
+
+   Numbers matter here, so they are chosen, not inherited:
+     charge mass  1.0 kg  (the density helper would hand a 0.2 m sphere 40..263 kg, which puts the
+                           Larmor radius at 88..574 m in a 3 m scene -- i.e. a straight line)
+     Larmor radius r = m v / (q B) = 1.0 * 2.4 / 1.6 = 1.5 m
+     angular rate  omega = q B / m = 1.6 rad/s
+     mu0/4pi = 0.02 so the mutual Biot-Savart field (~1% of B0) does not eat the circles
    ============================================================================ */
 static void scene_lorentz(DemoContext *ctx)
 {
     int mat_steel = demo_find_mat(ctx, "steel");
     int mat_rubber = demo_find_mat(ctx, "rubber");
-    int mat_oak = demo_find_mat(ctx, "oak_wood");
     int mat_mag = DEMO_MAT_MAGNET;
 
     demo_scene_begin(ctx, 0.0, 0.0);
     PCoreWorld *w = ctx->world;
 
-    /* upper half: charged spheres in a uniform B along +Y -> circles in the XZ plane */
+    const double qmag = 1.0;
+    const double B = 1.6;
+    const double mass = 1.0;
+    const double speed = 2.4;
+
     int charged[6];
     for (int i = 0; i < 6; ++i)
     {
         double a = 2.399963229728653 * (double)i;
-        double r = 1.2 + 0.5 * (double)(i % 4);
-        PCoreVec3 p = v3(r * cos(a), 6.0 + 0.4 * (double)(i % 3), r * sin(a));
-        charged[i] = demo_spawn_sphere(ctx, p, 0.2, (i % 2) ? mat_steel : mat_rubber, false);
-        /* tangential launch: the magnitude sets the Larmor radius r = m v / (q B) */
-        PCoreVec3 tang = vnorm(v3(-p.z, 0.0, p.x));
-        double m = pcore_sdk_get_mass(w, charged[i]);
-        pcore_sdk_set_momentum(w, charged[i], vscale(tang, m * 2.4));
+        double R = 1.4 + 0.45 * (double)(i % 4);
+        PCoreVec3 p = v3(R * cos(a), 6.0 + 0.4 * (double)(i % 3), R * sin(a));
+        charged[i] = demo_spawn_sphere(ctx, p, 0.18, (i % 2) ? mat_steel : mat_rubber, false);
+        pcore_sdk_set_mass(w, charged[i], mass);
         pcore_sdk_set_collision_filter(w, charged[i], 0x1u, 0x0u); /* no collisions: clean circles */
+
+        /* F = q v x B must point *inward*. For q < 0 the same tangential launch would fling it out,
+           so the launch direction flips with the sign of the charge. */
+        double q = (i % 3 == 0) ? -qmag : qmag;
+        PCoreVec3 tang = vnorm(v3(-p.z, 0.0, p.x));
+        if (q < 0.0)
+            tang = vscale(tang, -1.0);
+        pcore_sdk_set_momentum(w, charged[i], vscale(tang, mass * speed));
     }
 
-    /* lower half: two magnet pairs. Same direction on the axis -> repel; opposite -> attract. */
-    const double M = 0.9;
-    const double mx[4] = {-3.2, -1.4, 1.4, 3.2};
+    /* lower half: two dipole pairs. Parallel moments on the axis repel, antiparallel attract.
+       F = 3 (mu0/4pi) M^2 / r^4  = 3*0.02*9/1 = 0.54 N on a 0.4 kg magnet -> 1.35 m/s^2 */
+    const double M = 3.0;
+    const double mx[4] = {-3.0, -2.0, 2.0, 3.0};
     const double mm[4] = {M, M, M, -M};
     int magnets[4];
     for (int i = 0; i < 4; ++i)
     {
-        magnets[i] = demo_spawn_box(ctx, v3(mx[i], 1.2, 0.0), v3(0.22, 0.22, 0.22), mat_mag, false);
-        pcore_sdk_set_collision_filter(w, magnets[i], 0x4u, 0x4u); /* magnets collide with magnets only */
+        magnets[i] = demo_spawn_box(ctx, v3(mx[i], 1.2, 0.0), v3(0.18, 0.18, 0.18), mat_mag, false);
+        pcore_sdk_set_mass(w, magnets[i], 0.4);
+        pcore_sdk_set_collision_filter(w, magnets[i], 0x4u, 0x4u);
+        pcore_sdk_set_rotation(w, magnets[i], (PCoreQuat){1, 0, 0, 0});
     }
-    (void)mat_oak;
 
     PCoreEMContext *em = pcore_em_create(NULL, NULL, NULL);
     if (!em || !pcore_em_bind_world(em, w))
@@ -198,17 +266,66 @@ static void scene_lorentz(DemoContext *ctx)
         return;
     }
     ctx->em = em;
-    /* ke = 0: pure magnetostatics on screen (no Coulomb explosion of the ring) */
-    pcore_em_set_constants(em, 0.0, 1.0, 0.25);
-    pcore_em_set_uniform_field(em, v3(0, 0, 0), v3(0.0, 1.1, 0.0), v3(0, 0, 0));
+    pcore_em_set_constants(em, 0.0, 0.02, 0.25);
+    pcore_em_set_uniform_field(em, v3(0, 0, 0), v3(0.0, B, 0.0), v3(0, 0, 0));
     pcore_em_set_b_dot(em, v3(0, 0, 0), false);
     for (int i = 0; i < 6; ++i)
-        pcore_em_set_body_charge(em, charged[i], (i % 2) ? +1.0 : -1.0);
+        pcore_em_set_body_charge(em, charged[i], (i % 3 == 0) ? -qmag : qmag);
     for (int i = 0; i < 4; ++i)
         pcore_em_set_body_magnetic_moment(em, magnets[i], v3(0.0, mm[i], 0.0));
 
-    ctx->host->tracked_body_id = -1;
-    demo_log(ctx, "WING", "Boris gyration in B=+1.1Y (6 charges) + 2 dipole pairs (repel / attract).");
+    /* diagnostics: diag[0] = previous velocity angle, diag[1] = swept angle,
+       diag[2..7] = the six charge ids, diag[8..11] = the four magnet ids */
+    memset(ctx->diag, 0, sizeof(ctx->diag));
+    ctx->diag_n = 0;
+    for (int i = 0; i < 6; ++i)
+        ctx->diag[2 + i] = (double)charged[i];
+    for (int i = 0; i < 4; ++i)
+        ctx->diag[8 + i] = (double)magnets[i];
+
+    ctx->host->tracked_body_id = charged[1];
+    demo_log(ctx, "WING", "Boris gyration: q=+-1, m=1 kg, B=%.1fY -> r=mv/qB=%.2f m, omega=qB/m=%.1f rad/s", B,
+             mass * speed / (qmag * B), qmag * B / mass);
+}
+
+/* One line per second: analytic expectation next to the measurement. */
+static void scene_lorentz_hud(DemoContext *ctx)
+{
+    if (!ctx->em)
+        return;
+    PCoreWorld *w = ctx->world;
+    PCoreVec3 v1;
+    if (!pcore_sdk_get_velocity(w, (int)ctx->diag[2], &v1, NULL))
+        return;
+
+    double ang = atan2(v1.z, v1.x);
+    double d = ang - ctx->diag[0];
+    while (d > DEMO_PI)
+        d -= 2.0 * DEMO_PI;
+    while (d < -DEMO_PI)
+        d += 2.0 * DEMO_PI;
+    if (ctx->diag_n > 0)
+        ctx->diag[1] += fabs(d);
+    ctx->diag[0] = ang;
+    ctx->diag_n++;
+
+    double speed = sqrt(v1.x * v1.x + v1.y * v1.y + v1.z * v1.z);
+    double omega_meas = ctx->diag[1] / 1.0; /* the hud runs once per second */
+    ctx->diag[1] = 0.0;
+
+    PCoreVec3 pa, pb, pc, pd;
+    PCoreQuat q;
+    double pair_a = 0.0, pair_b = 0.0;
+    if (pcore_sdk_get_transform(w, (int)ctx->diag[8], &pa, &q) &&
+        pcore_sdk_get_transform(w, (int)ctx->diag[9], &pb, &q))
+        pair_a = vlen(vsub(pb, pa));
+    if (pcore_sdk_get_transform(w, (int)ctx->diag[10], &pc, &q) &&
+        pcore_sdk_get_transform(w, (int)ctx->diag[11], &pd, &q))
+        pair_b = vlen(vsub(pd, pc));
+    demo_log(ctx, "EMCHK",
+             "|v|=%.4f (Boris keeps it constant) omega=%.3f measured vs qB/m=1.600 | magnet pair A %.2f m (parallel, "
+             "repel) pair B %.2f m (antiparallel, attract)",
+             speed, omega_meas, pair_a, pair_b);
 }
 
 /* ============================================================================
@@ -301,6 +418,38 @@ static void scene_mirror_control(DemoContext *ctx, double dt)
     demo_viz_end(ctx);
 }
 
+/* Analytic check, not eyeballing: re-trace one beam and measure how close its reflected ray
+   passes to the focus (0, 0, 0). The reflection law is exact, so this should sit at round-off. */
+static void scene_mirror_hud(DemoContext *ctx)
+{
+    if (!ctx->optics)
+        return;
+    PCoreOpticsRaySeg segs[16];
+    double worst = 0.0;
+    int hits = 0;
+    for (int i = 0; i < 9; ++i)
+    {
+        double ox = ((double)(i % 3) - 1.0) * 1.2;
+        double oz = ((double)(i / 3) - 1.0) * 1.2;
+        int n = pcore_optics_trace_beam(ctx->optics, ctx->world, v3(ox, 3.2, oz), v3(0.0, -1.0, 0.0), 550.0, 8.0e4,
+                                        v3(1, 0, 0), 4, segs, 16);
+        if (n < 2)
+            continue;
+        /* segment 1 is the reflected leg towards the focus */
+        PCoreVec3 a = v3(segs[1].p0.x, segs[1].p0.y, segs[1].p0.z);
+        PCoreVec3 d = vnorm(vsub(v3(segs[1].p1.x, segs[1].p1.y, segs[1].p1.z), a));
+        PCoreVec3 to_focus = vscale(a, -1.0);
+        double along = vdot(to_focus, d);
+        PCoreVec3 closest = vsub(to_focus, vscale(d, along));
+        double dist = vlen(closest);
+        if (dist > worst)
+            worst = dist;
+        hits++;
+    }
+    demo_log(ctx, "MIRRORCHK", "%d/9 beams reflected, worst distance from the focus (0,0,0) = %.2e m (analytic: 0)",
+             hits, worst);
+}
+
 /* ============================================================================
    [0] White-light prism dispersion (addons/optics + CONVEX)
    ============================================================================ */
@@ -350,16 +499,95 @@ static void scene_prism(DemoContext *ctx)
     demo_log(ctx, "WING", "60 deg prism, Cauchy 1.50 + 0.05/lambda^2, RGB beams dispersing after two refractions.");
 }
 
+/* Measured red/blue exit split vs the value an independent 2D Snell derivation predicts. */
+static void scene_prism_hud(DemoContext *ctx)
+{
+    if (!ctx->optics)
+        return;
+    const double A = 1.50, B = 0.05;
+    const double apex = 2.0 * tan(30.0 * DEMO_PI / 180.0);
+    const double l2 = sqrt(apex * apex + 1.0);
+    const double nx = apex / l2, ny = 1.0 / l2; /* outward normal of face BC */
+    const double wl[2] = {680.0, 450.0};
+    double ang[2] = {0.0, 0.0};
+    int ok[2] = {0, 0};
+    for (int k = 0; k < 2; ++k)
+    {
+        PCoreOpticsRaySeg segs[24];
+        const double a = 27.0 * DEMO_PI / 180.0;
+        PCoreVec3 dir = v3(cos(a), sin(a), 0.0);
+        const double ex = 0.5, ey = tan(60.0 * DEMO_PI / 180.0) * ex;
+        PCoreVec3 origin = vsub(v3(ex, ey, 0.0), vscale(dir, 3.5));
+        int n = pcore_optics_trace_beam(ctx->optics, ctx->world, origin, dir, wl[k], 1.0, v3(1, 0, 0), 6, segs, 24);
+        for (int i = 0; i < n; ++i)
+        {
+            /* the escaping, strongest branch that started past the exit face */
+            if (segs[i].intensity < 0.4 || segs[i].p0.x < 1.0)
+                continue;
+            PCoreVec3 d = vnorm(vsub(v3(segs[i].p1.x, segs[i].p1.y, segs[i].p1.z),
+                                     v3(segs[i].p0.x, segs[i].p0.y, segs[i].p0.z)));
+            ang[k] = atan2(d.y, d.x);
+            ok[k] = 1;
+            break;
+        }
+    }
+    /* independent reference: normal incidence on the base, one Snell step on BC */
+    double ref[2] = {0.0, 0.0};
+    for (int k = 0; k < 2; ++k)
+    {
+        double n_glass = A + B / ((wl[k] * 1e-3) * (wl[k] * 1e-3));
+        double dx = 0.0, dy = 1.0, cosi = -(dx * 0.0 + dy * -1.0);
+        (void)cosi;
+        /* refract (0,1) on the base (normal (0,-1), n1=1 -> n2=n_glass): no bending happens */
+        /* exit on BC: normal (nx,ny), n1=n_glass -> n2=1 */
+        double c = -(dx * nx + dy * ny);
+        double nnx = nx, nny = ny;
+        if (c < 0.0)
+        {
+            c = -c;
+            nnx = -nx;
+            nny = -ny;
+        }
+        double eta = n_glass / 1.0;
+        double s2 = eta * eta * (1.0 - c * c);
+        if (s2 > 1.0)
+            continue;
+        double ct = sqrt(1.0 - s2);
+        double ox = eta * dx + (eta * c - ct) * nnx;
+        double oy = eta * dy + (eta * c - ct) * nny;
+        ref[k] = atan2(oy, ox);
+    }
+    double split_meas = (ok[0] && ok[1]) ? fabs(ang[1] - ang[0]) * 180.0 / DEMO_PI : -1.0;
+    double split_ref = fabs(ref[1] - ref[0]) * 180.0 / DEMO_PI;
+    demo_log(ctx, "PRISMCHK", "red/blue exit split: measured %.3f deg, independent Snell %.3f deg (delta %.3f)",
+             split_meas, split_ref, fabs(split_meas - split_ref));
+}
+
 /* ============================================================================
    Table
    ============================================================================ */
 static const DemoScene g_wing_scenes[5] = {
-    {"Desmos bowl + vortex field", "FUNC_SURFACE {x^2+z^2<36} with a 3D swirl; G grabs a body", scene_bowl, NULL},
-    {"Figure-eight three bodies", "addons/gravity: Chenciner-Montgomery choreography", scene_figure_eight, NULL},
-    {"Lorentz circles + magnets", "addons/em: Boris gyration and dipole repel/attract", scene_lorentz, NULL},
-    {"Parabolic mirror + light sail", "addons/optics: 9 beams -> focus, light pressure on the sail", scene_mirror,
-     scene_mirror_control},
-    {"White-light prism", "addons/optics: Cauchy dispersion, two refractions", scene_prism, NULL}};
+    {.name = "Desmos bowl + vortex field",
+     .hint = "FUNC_SURFACE {x^2+z^2<36} with a 3D swirl; G grabs a body",
+     .build = scene_bowl,
+     .hud = scene_bowl_hud},
+    {.name = "Figure-eight three bodies",
+     .hint = "addons/gravity: Chenciner-Montgomery choreography, period ~6.3 s",
+     .build = scene_figure_eight,
+     .hud = scene_figure_eight_hud},
+    {.name = "Lorentz circles + magnets",
+     .hint = "addons/em: r = mv/qB = 1.5 m, dipole pairs repel / attract",
+     .build = scene_lorentz,
+     .hud = scene_lorentz_hud},
+    {.name = "Parabolic mirror + light sail",
+     .hint = "addons/optics: 9 beams -> focus, light pressure on the sail",
+     .build = scene_mirror,
+     .control = scene_mirror_control,
+     .hud = scene_mirror_hud},
+    {.name = "White-light prism",
+     .hint = "addons/optics: Cauchy dispersion, two refractions",
+     .build = scene_prism,
+     .hud = scene_prism_hud}};
 
 const DemoScene *demo_scenes_wings_table(void)
 {

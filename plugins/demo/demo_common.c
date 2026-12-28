@@ -348,6 +348,8 @@ void demo_scene_begin(DemoContext *ctx, double gravity, double medium_density)
         ctx->wheel_motors[i] = -1;
     ctx->perf_accum_ms = 0.0;
     ctx->perf_frames = 0;
+    memset(ctx->diag, 0, sizeof(ctx->diag));
+    ctx->diag_n = 0;
 
     pcore_sdk_world_init(w, gravity, medium_density);
     demo_load_config(ctx, w);
@@ -703,6 +705,10 @@ void demo_step(double dt)
     const double h = dt / (double)sub_steps;
     for (int i = 0; i < sub_steps; ++i)
     {
+        /* continuous forces (rocket thrust) must be re-applied per substep: the kernel clears the
+           force accumulators at the end of *every* substep */
+        if (ctx->scene && ctx->scene->substep)
+            ctx->scene->substep(ctx, h);
         if (ctx->em)
             pcore_em_step(ctx->em, h); /* one em push per physics substep: no timing drift */
         pcore_sdk_step(ctx->world, h, 1, 14);
