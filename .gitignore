@@ -1,9 +1,9 @@
-\build
+/build
 tree.txt
 *.dll
 *.exe
 CHANGELOG.md
 HANDOFF_ENGINE.md
 HANDOFF_PCORE.md
-\bin
+/bin
 *.bat
