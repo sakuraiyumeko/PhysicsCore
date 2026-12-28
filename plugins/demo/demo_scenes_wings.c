@@ -265,22 +265,40 @@ static void scene_lorentz(DemoContext *ctx)
         pcore_sdk_set_collision_filter(w, magnets[i], 0x4u, 0x4u);
     }
 
+    /* TWO independent contexts, on purpose.
+
+       With one shared context the six orbiting charges rotate their Biot-Savart field right over
+       the magnets, and that rotating field is an induction motor: measured, the outermost magnet
+       (whose moment is the flipped one) was driven to 50 rad/s and never stopped. That coupling is
+       an artefact of the demo's exaggerated mu0/4pi = 0.02 -- at the physical 1e-7 it is five
+       orders of magnitude weaker and invisible. Splitting the context removes it honestly: each
+       half now demonstrates exactly one law, and the magnets' angular momentum and energy are
+       conserved quantities again (shown in the HUD). */
     PCoreEMContext *em = pcore_em_create(NULL, NULL, NULL);
-    if (!em || !pcore_em_bind_world(em, w))
+    PCoreEMContext *em2 = pcore_em_create(NULL, NULL, NULL);
+    if (!em || !pcore_em_bind_world(em, w) || !em2 || !pcore_em_bind_world(em2, w))
     {
         if (em)
             pcore_em_destroy(em);
+        if (em2)
+            pcore_em_destroy(em2);
         demo_log(ctx, "WING", "em context could not be bound");
         return;
     }
     ctx->em = em;
+    ctx->em2 = em2;
+    /* charges: uniform B only, ke = 0 (no Coulomb explosion of the ring) */
     pcore_em_set_constants(em, 0.0, 0.02, 2.0);
     pcore_em_set_uniform_field(em, v3(0, 0, 0), v3(0.0, B, 0.0), v3(0, 0, 0));
     pcore_em_set_b_dot(em, v3(0, 0, 0), false);
     for (int i = 0; i < 6; ++i)
         pcore_em_set_body_charge(em, charged[i], (i % 3 == 0) ? -qmag : qmag);
+    /* magnets: no uniform field, no charges in this table, a soft core so contact stays calm */
+    pcore_em_set_constants(em2, 0.0, 0.02, 2.0);
+    pcore_em_set_uniform_field(em2, v3(0, 0, 0), v3(0, 0, 0), v3(0, 0, 0));
+    pcore_em_set_b_dot(em2, v3(0, 0, 0), false);
     for (int i = 0; i < 4; ++i)
-        pcore_em_set_body_magnetic_moment(em, magnets[i], v3(0.0, mm[i], 0.0));
+        pcore_em_set_body_magnetic_moment(em2, magnets[i], v3(0.0, mm[i], 0.0));
 
     /* diagnostics: diag[0] prev angle, diag[1] swept angle, diag[2..7] charge ids, diag[8..11] magnets */
     memset(ctx->diag, 0, sizeof(ctx->diag));
@@ -376,10 +394,13 @@ static void scene_lorentz_hud(DemoContext *ctx, double elapsed_s)
        meaningful. The *isolated* conservation check lives in tests/pcore_wings.c instead
        (dipole pair, 600 steps, |KE+U| drift 4.3e-6). What is printed here is what is unambiguous:
        sum(m v) == 0 exactly, and the orbit radius against m v / (q B). */
+    double u = ctx->em2 ? pcore_em_dipole_energy(ctx->em2) : 0.0;
+
     demo_log(ctx, "EMCHK",
-             "charge: r=%.4f measured vs mv/qB=%.4f | omega=%.3f vs qB/m=1.600 (window %.2f s) | magnets: sep %.2f "
-             "(parallel, repel) %.2f (antiparallel, attract) | |sum m v| = %.1e (conserved)",
-             r_measured, r_analytic, omega, elapsed_s, sep_a, sep_b, sqrt(px * px + py * py + pz * pz));
+             "charge: r=%.4f measured vs mv/qB=%.4f | omega=%.3f vs qB/m=1.600 (window %.2f s) | magnets (own em "
+             "context): sep %.2f (parallel, repel) %.2f (antiparallel, attract) | |sum m v|=%.1e |L_cm|=%.1e E=%.5f",
+             r_measured, r_analytic, omega, elapsed_s, sep_a, sep_b, sqrt(px * px + py * py + pz * pz),
+             sqrt(lx * lx + ly * ly + lz * lz), ke + u);
 }
 
 /* ============================================================================

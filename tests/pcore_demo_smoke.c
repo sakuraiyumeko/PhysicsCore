@@ -273,7 +273,7 @@ int main(void)
         char buf[256];
         tap(key_for_scene[s]);
         int bodies = pcore_sdk_get_body_count(ctx->world);
-        bool want_em = (s == 7);
+        bool want_em = (s == 7); /* scene 8: charges in em, magnets in em2 */
         bool want_optics = (s == 8 || s == 9);
         int bad = 0;
         for (int f = 0; f < 240; ++f)
@@ -287,6 +287,7 @@ int main(void)
                  ctx->scene ? ctx->scene->name : "?", bodies, ctx->em != NULL, ctx->optics != NULL, steps);
         check("scene: builds, runs and stays finite", ctx->scene_index == s && bodies > 0 && !bad &&
                                                          (ctx->em != NULL) == want_em &&
+                                                         (ctx->em2 != NULL) == want_em &&
                                                          (ctx->optics != NULL) == want_optics,
               buf);
         /* the world must keep a sane body count (no runaway spawning) */
@@ -334,6 +335,26 @@ int main(void)
         check("scene 8: the charge circles at qB/m and keeps its speed", fabs(speed1 - speed0) < 1e-9 &&
                                                                          fabs(fabs(swept) - 1.6) < 0.12,
               buf);
+
+        /* The magnets must not rotate: in a pure dipole setup every field is parallel to their
+           moments, so any spin at all means something else is torquing them. Measured before the
+           two-context split: the outermost magnet was driven to 50 rad/s by the charges' rotating
+           Biot-Savart field (an induction motor at the demo's exaggerated mu0/4pi). */
+        double worst_spin = 0.0;
+        int magnets_seen = 0;
+        for (int i = 8; i < 12; ++i)
+        {
+            PCoreVec3 lin, ang;
+            if (!pcore_sdk_get_velocity(ctx->world, (int)ctx->diag[i], &lin, &ang))
+                continue;
+            double w = sqrt(ang.x * ang.x + ang.y * ang.y + ang.z * ang.z);
+            if (w > worst_spin)
+                worst_spin = w;
+            magnets_seen++;
+        }
+        snprintf(buf, sizeof(buf), "%d magnets tracked, worst |omega| = %.2e rad/s (must be 0)", magnets_seen,
+                 worst_spin);
+        check("scene 8: the permanent magnets never spin up", magnets_seen == 4 && worst_spin < 1e-9, buf);
     }
 
     /* ---------- picker on the zero-g plate ---------- */

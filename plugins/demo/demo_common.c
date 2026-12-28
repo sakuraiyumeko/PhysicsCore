@@ -292,6 +292,11 @@ static void demo_drop_addons(DemoContext *ctx)
         pcore_em_destroy(ctx->em);
         ctx->em = NULL;
     }
+    if (ctx->em2)
+    {
+        pcore_em_destroy(ctx->em2);
+        ctx->em2 = NULL;
+    }
     if (ctx->optics)
     {
         pcore_optics_destroy(ctx->optics);
@@ -717,6 +722,8 @@ void demo_step(double dt)
             ctx->scene->substep(ctx, h);
         if (ctx->em)
             pcore_em_step(ctx->em, h); /* one em push per physics substep: no timing drift */
+        if (ctx->em2)
+            pcore_em_step(ctx->em2, h);
         pcore_sdk_step(ctx->world, h, 1, 14);
     }
 }

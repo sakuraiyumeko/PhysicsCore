@@ -95,7 +95,9 @@ typedef struct DemoContext
 {
     BaseHost *host;
     PCoreWorld *world;
-    PCoreEMContext *em;       /* non-NULL only in the em scenes */
+    PCoreEMContext *em;       /* primary em context (charges in scene 8) */
+    PCoreEMContext *em2;      /* second, independent one (magnets in scene 8) -- see the note in
+                                 demo_scenes_wings.c about why the two halves never share a context */
     PCoreOpticsContext *optics;
 
     DemoMatMeta mat_meta[DEMO_MAX_MATS];
