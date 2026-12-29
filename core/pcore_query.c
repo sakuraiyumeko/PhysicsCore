@@ -48,7 +48,8 @@ bool pcore_world_raycast(const PCoreWorld *w, Vec3 origin, Vec3 dir, double max_
     int hit_body = -1;
     double t_hit = 0.0;
     Vec3 n_hit = {0.0, 1.0, 0.0};
-    if (pcore_world_dbvt_raycast(w, origin, ndir, best_t, layer_mask, &hit_body, &t_hit, &n_hit))
+    bool dbvt_overflow = false;
+    if (pcore_world_dbvt_raycast(w, origin, ndir, best_t, layer_mask, &hit_body, &t_hit, &n_hit, &dbvt_overflow))
     {
         if (t_hit < best_t || (t_hit == best_t && (out_hit->body_id < 0 || hit_body < out_hit->body_id)))
         {
@@ -61,9 +62,10 @@ bool pcore_world_raycast(const PCoreWorld *w, Vec3 origin, Vec3 dir, double max_
             out_hit->normal = n_hit;
         }
     }
-    else if (!pcore_world_dbvt_usable(w))
+    if (!pcore_world_dbvt_usable(w) || dbvt_overflow)
     {
-        /* Tree unusable (node pool overflow / empty tree): fall back to the linear scan, semantics item-for-item identical */
+        /* Tree unusable (node pool overflow / empty tree), or the traversal ran out of stack:
+           linear scan, semantics item-for-item identical */
         for (int i = 0; i < w->body_count; ++i)
         {
             const PCoreBody *b = &w->bodies[i];
@@ -93,7 +95,14 @@ int pcore_world_overlap_sphere(const PCoreWorld *w, Vec3 center, double radius, 
     if (!w || !out_body_ids || max_results <= 0 || radius < 0.0)
         return 0;
     if (pcore_world_dbvt_usable(w))
-        return pcore_world_dbvt_overlap_sphere(w, center, radius, layer_mask, out_body_ids, max_results);
+    {
+        bool ovf = false;
+        int n = pcore_world_dbvt_overlap_sphere(w, center, radius, layer_mask, out_body_ids,
+                                                max_results, &ovf);
+        if (!ovf)
+            return n;
+        /* partial result would silently miss bodies: redo linearly below */
+    }
     int count = 0;
     for (int i = 0; i < w->body_count && count < max_results; ++i)
     {
@@ -112,7 +121,12 @@ int pcore_world_overlap_aabb(const PCoreWorld *w, PCoreAABB box, uint32_t layer_
     if (!w || !out_body_ids || max_results <= 0)
         return 0;
     if (pcore_world_dbvt_usable(w))
-        return pcore_world_dbvt_overlap_aabb(w, box, layer_mask, out_body_ids, max_results);
+    {
+        bool ovf = false;
+        int n = pcore_world_dbvt_overlap_aabb(w, box, layer_mask, out_body_ids, max_results, &ovf);
+        if (!ovf)
+            return n;
+    }
     int count = 0;
     for (int i = 0; i < w->body_count && count < max_results; ++i)
     {

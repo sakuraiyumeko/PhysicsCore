@@ -23,7 +23,10 @@ extern "C" {
 
 typedef struct PCoreWorld PCoreWorld;
 
+#ifndef PCORE_FIELD_BRIDGE_TYPES_DEFINED
+#define PCORE_FIELD_BRIDGE_TYPES_DEFINED
 typedef struct { double x, y, z; } PCoreVec3;
+#endif
 typedef struct { double w, x, y, z; } PCoreQuat;
 
 typedef struct {
@@ -54,6 +57,25 @@ typedef struct {
     double normal_impulse;
 } PCoreContactInfo;
 
+/* Contact lifecycle event (Batch TA). Identical to the guarded block in pcore_types.h: the public
+   header must stay self-contained, and internal headers must not include this one. */
+#ifndef PCORE_CONTACT_EVENT_TYPES_DEFINED
+#define PCORE_CONTACT_EVENT_TYPES_DEFINED
+typedef enum {
+    PCORE_CONTACT_BEGIN = 0,
+    PCORE_CONTACT_END = 1
+} PCoreContactPhase;
+
+typedef struct {
+    PCoreContactPhase phase;
+    int body_a;
+    int body_b;    /* -1 when the other side is a plane */
+    int plane_idx; /* -1 when the other side is a body */
+} PCoreContactEvent;
+
+typedef void (*PCoreContactEventFn)(const PCoreContactEvent* ev, void* ctx);
+#endif /* PCORE_CONTACT_EVENT_TYPES_DEFINED */
+
 typedef struct {
     bool hit;
     int body_id;
@@ -73,6 +95,11 @@ typedef struct {
     int point_count;
     const int* edges;     /* 2 * edge_count, vertex indices; NULL unless convex */
     int edge_count;
+    /* Child orientation inside a compound (identity {1,0,0,0} for single bodies and for
+       compounds built through the old create_compound_shape entry point).
+       Appended at the END on purpose: the first seven fields keep their offsets, so existing
+       callers that only read shape/local_pos/half_ext stay source- and ABI-compatible. */
+    PCoreQuat local_rot;
 } PCoreRenderPart;
 
 // World lifecycle & stepping
@@ -131,6 +158,18 @@ PCORE_API int    pcore_sdk_get_body_render_parts(const PCoreWorld* w, int body_i
 PCORE_API bool   pcore_sdk_get_body_aabb(const PCoreWorld* w, int body_id, PCoreAABBInfo* out_aabb);
 PCORE_API int    pcore_sdk_get_contact_count(const PCoreWorld* w);
 PCORE_API bool   pcore_sdk_get_contact(const PCoreWorld* w, int index, PCoreContactInfo* out_info);
+
+/* ---- per-body policy overrides (Batch TA) ----
+   All of these default to the previous behaviour, so a world that never calls them is bit-identical.
+   allow_sleep: false keeps this body simulating forever; its island may still fall asleep.
+   gravity_scale: multiplies **uniform** gravity only (never inverse-square sources).
+   damping: < 0 keeps the material drag path; >= 0 overrides it with k_eff [N*s/m] / gamma [1/s]. */
+PCORE_API void   pcore_sdk_set_body_allow_sleep(PCoreWorld* w, int body_id, bool allow_sleep);
+PCORE_API void   pcore_sdk_set_body_gravity_scale(PCoreWorld* w, int body_id, double scale);
+PCORE_API void   pcore_sdk_set_body_damping(PCoreWorld* w, int body_id,
+                                            double linear_damping, double angular_damping);
+/* Contact begin/end events. fn == NULL disables the whole path (one pointer test in the hot loop). */
+PCORE_API void   pcore_sdk_set_contact_listener(PCoreWorld* w, PCoreContactEventFn fn, void* ctx);
 
 // Geometric queries
 PCORE_API bool pcore_sdk_raycast(const PCoreWorld* w, PCoreVec3 origin, PCoreVec3 dir, double max_dist, uint32_t layer_mask, PCoreRayHitInfo* out_hit);
@@ -203,7 +242,10 @@ PCORE_API int  pcore_sdk_create_func_surface_shape(PCoreWorld* w, PCoreSurfaceHe
    body whose category_bits intersect layer_mask. A field force above the wake threshold wakes a
    sleeping body, so "field on, nothing moves" cannot happen. sim_time is accumulated simulation
    time (cleared by world init), never wall-clock. */
+#ifndef PCORE_FORCE_FIELD_FN_DEFINED
+#define PCORE_FORCE_FIELD_FN_DEFINED
 typedef PCoreVec3 (*PCoreForceFieldFn)(int body_id, PCoreVec3 pos, PCoreVec3 vel, double mass, double sim_time, void* ctx);
+#endif
 /* Returns the field id (>= 0), or -1 when the 16 slots are full. */
 PCORE_API int  pcore_sdk_add_force_field(PCoreWorld* w, PCoreForceFieldFn fn, void* ctx, uint32_t layer_mask);
 PCORE_API bool pcore_sdk_remove_force_field(PCoreWorld* w, int field_id);

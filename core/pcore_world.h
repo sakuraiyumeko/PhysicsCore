@@ -50,6 +50,14 @@ typedef struct
     /* Narrowphase separation-axis cache (separate open-addressed table, consumes no pool slots) */
     PCoreSepAxisEntry sep[PCORE_SEP_CACHE_BUCKETS];
     int sep_stamp;
+    /* ---- contact lifecycle events (Batch TA) ----
+       Fixed-capacity buffer filled during narrowphase and drained (sorted + dispatched) at the end
+       of the same stage, so no event ever survives a frame and nothing is knocked out of order.
+       Capacity is the manifold pool cap: one manifold can only be born or die once per frame.
+       Dropping events is observable through event_overflow, never silent. */
+    PCoreContactEvent event_buf[PCORE_MAX_BODIES * PCORE_MANIFOLD_POOL_MULT];
+    int event_count;
+    long event_overflow;
 } PCoreContactPool;
 
 /* Island solver: layering / solve order / union-find islands / residual & early exit / inverse-inertia cache / sleep grounding audit */
@@ -200,6 +208,9 @@ typedef struct PCoreWorld
     /* User-registered 3D spatial force fields (value-embedded, see pcore_field.c) */
     PCoreForceFieldPool fields;
 #endif
+    /* Contact begin/end listener (Batch TA). NULL = the event path is not even recorded. */
+    PCoreContactEventFn contact_fn;
+    void *contact_ctx;
 } PCoreWorld;
 
 void pcore_init_tables(PCoreWorld *w);
@@ -237,6 +248,12 @@ void pcore_world_set_joint_limit(PCoreWorld *w, int joint_id, bool enable, doubl
 void pcore_world_set_joint_collide_connected(PCoreWorld *w, int joint_id, bool enable);
 void pcore_world_set_joint_motor(PCoreWorld *w, int joint_id, bool enable, double motor_speed, double max_motor_force);
 void pcore_world_set_mass(PCoreWorld *w, int body_id, double mass);
+/* Batch TA per-body policy overrides. Defaults: allow_sleep = true, gravity_scale = 1.0,
+   damping sentinels = -1.0 (use the material path). */
+void pcore_world_set_body_allow_sleep(PCoreWorld *w, int body_id, bool allow_sleep);
+void pcore_world_set_body_gravity_scale(PCoreWorld *w, int body_id, double scale);
+void pcore_world_set_body_damping(PCoreWorld *w, int body_id, double linear_damping, double angular_damping);
+void pcore_world_set_contact_listener(PCoreWorld *w, PCoreContactEventFn fn, void *ctx);
 /* Teleport a body: position, world AABB and DBVT leaf are updated in place, the body is woken and
    every contact / separation-axis cache entry recorded for its old pose is dropped.
    Without that cleanup a teleported body keeps solving last frame's penetration at last frame's
@@ -264,11 +281,15 @@ void pcore_world_dbvt_reset(PCoreWorld *w);
 void pcore_world_dbvt_sync(PCoreWorld *w); /* end of each step: reinsert bodies whose real AABB escaped the fat box */
 void pcore_world_dbvt_remove_body_hook(PCoreWorld *w, int body_id); /* detach the leaf on remove_body */
 bool pcore_world_dbvt_usable(const PCoreWorld *w);
+/* The last parameter reports "the traversal stack ran out, the answer may be incomplete".
+   Callers must then redo the query with the linear scan -- dropping subtrees silently is how a
+   body ends up invisible to rays. */
 bool pcore_world_dbvt_raycast(const PCoreWorld *w, Vec3 origin, Vec3 dir, double max_dist, uint32_t layer_mask,
-                              int *out_body, double *out_t, Vec3 *out_n);
+                              int *out_body, double *out_t, Vec3 *out_n, bool *out_overflow);
 int pcore_world_dbvt_overlap_sphere(const PCoreWorld *w, Vec3 center, double radius, uint32_t layer_mask, int *out_ids,
-                                    int max_results);
-int pcore_world_dbvt_overlap_aabb(const PCoreWorld *w, PCoreAABB box, uint32_t layer_mask, int *out_ids, int max_results);
+                                    int max_results, bool *out_overflow);
+int pcore_world_dbvt_overlap_aabb(const PCoreWorld *w, PCoreAABB box, uint32_t layer_mask, int *out_ids, int max_results,
+                                  bool *out_overflow);
 // Per-step profiling switch (off by default)
 void pcore_world_set_profiling(PCoreWorld *w, bool enable);
 void pcore_world_step(PCoreWorld *w, double dt, int solver_iterations);

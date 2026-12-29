@@ -214,6 +214,27 @@ int pcore_pair_prune_points(PCoreContactPoint *pts, int count)
     return keep_n;
 }
 
+/* Bounded deepest-first retention (Batch TC).
+   The candidate buffer holds 64 points; with 16 children a compound can produce exactly that many,
+   and a child that happens to be deepest can be the one truncated away -- the reported penetration
+   then understates the real overlap and the position solve leaves the body sunk in the floor.
+   Instead of dropping whatever comes last, replace the current shallowest slot when the new point
+   is deeper. Cost is one linear scan per insertion only when the buffer is already full. */
+void pair_push_deepest(PCoreContactPoint *cand, int *cand_n, const PCoreContactPoint *pt, int cap)
+{
+    if (*cand_n < cap)
+    {
+        cand[(*cand_n)++] = *pt;
+        return;
+    }
+    int shallow = 0;
+    for (int i = 1; i < cap; ++i)
+        if (cand[i].penetration < cand[shallow].penetration)
+            shallow = i;
+    if (pt->penetration > cand[shallow].penetration)
+        cand[shallow] = *pt;
+}
+
 bool pcore_pair_detect_plane(const PCoreBody *b, int body_idx, const PCorePlane *pl, int plane_idx, PCorePairProp prop, PCoreManifold *out_m)
 {
     if (!b->active || b->mass <= 0.0)
@@ -235,7 +256,7 @@ bool pcore_pair_detect_plane(const PCoreBody *b, int body_idx, const PCorePlane 
            skewed and the position solve bends the body the wrong way (toppling bias). */
         PCoreContactPoint cand[64];
         int cand_n = 0;
-        for (int c = 0; c < b->shape_asset->child_count && cand_n < 64; ++c)
+        for (int c = 0; c < b->shape_asset->child_count; ++c)
         {
             const PCoreCompoundChild *ch = &b->shape_asset->children[c];
             if (!ch->child_asset)
@@ -245,8 +266,8 @@ bool pcore_pair_detect_plane(const PCoreBody *b, int body_idx, const PCorePlane 
             PCoreManifold sub_m;
             if (pcore_pair_detect_plane(&sub_b, body_idx, pl, plane_idx, prop, &sub_m))
             {
-                for (int p = 0; p < sub_m.point_count && cand_n < 64; ++p)
-                    cand[cand_n++] = sub_m.points[p];
+                for (int p = 0; p < sub_m.point_count; ++p)
+                    pair_push_deepest(cand, &cand_n, &sub_m.points[p], 64);
             }
         }
         if (cand_n == 0)
@@ -767,11 +788,29 @@ bool pcore_pair_detect_bodies(const PCoreBody *a, int idx_a, const PCoreBody *b,
             PCoreManifold sub_m;
             if (pcore_pair_detect_bodies(&sub_a, idx_a, b, idx_b, prop, &sub_m))
             {
-                for (int p = 0; p < sub_m.point_count && cand_n < 64; ++p)
+                for (int p = 0; p < sub_m.point_count; ++p)
                 {
-                    cand[cand_n] = sub_m.points[p];
-                    cand_sub_n[cand_n] = sub_m.normal;
-                    cand_n++;
+                    /* Same bounded deepest-first policy as the plane path; keep the per-candidate
+                       sub-normal in step with the slot it lands in. */
+                    int before = cand_n;
+                    pair_push_deepest(cand, &cand_n, &sub_m.points[p], 64);
+                    if (cand_n != before)
+                    {
+                        cand_sub_n[cand_n - 1] = sub_m.normal;
+                    }
+                    else
+                    {
+                        /* replacement: find the slot that now holds this point */
+                        for (int q = 0; q < cand_n; ++q)
+                            if (cand[q].penetration == sub_m.points[p].penetration &&
+                                cand[q].world_pt.x == sub_m.points[p].world_pt.x &&
+                                cand[q].world_pt.y == sub_m.points[p].world_pt.y &&
+                                cand[q].world_pt.z == sub_m.points[p].world_pt.z)
+                            {
+                                cand_sub_n[q] = sub_m.normal;
+                                break;
+                            }
+                    }
                 }
             }
         }

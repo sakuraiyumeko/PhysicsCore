@@ -25,12 +25,22 @@ typedef Vec3 (*PCoreForceFieldHook)(int body_id, Vec3 pos, Vec3 vel, double mass
 
 /* One value-embedded force field slot. layer_mask is matched against the body's category_bits
    (the same bits the collision filter uses): a field only affects bodies that opted in. */
+/* The SDK bridge keeps the user's PCoreForceFieldFn here with its own real type, so the trampoline
+   never has to launder a function pointer through void(*)(void). Fields are plain data; the hook
+   receives a pointer to this block as its ctx. */
+typedef struct
+{
+    PCoreForceFieldFn user_fn; /* NULL when the slot was registered with a native hook directly */
+    void *user_ctx;
+} PCoreForceFieldUser;
+
 typedef struct
 {
     bool active;
     uint32_t layer_mask;
     PCoreForceFieldHook fn;
-    void *ctx;
+    void *ctx;                 /* opaque ctx for native hooks */
+    PCoreForceFieldUser user;  /* only meaningful for the SDK bridge */
 } PCoreForceFieldSlot;
 
 /* Field pool: value-embedded in PCoreWorld, never allocates, active_count doubles as the
@@ -47,6 +57,10 @@ void pcore_field_reset(struct PCoreWorld *w);
 /* Register a field; returns the slot id (0..PCORE_MAX_CUSTOM_FIELDS-1) or -1 when full / invalid.
    layer_mask is ANDed with the body's category_bits: the field only touches bodies that opted in. */
 int pcore_field_add(struct PCoreWorld *w, PCoreForceFieldHook fn, void *ctx, uint32_t layer_mask);
+
+/* Same, but remembers the public callback + its ctx so the SDK trampoline stays type-safe. */
+int pcore_field_add_bridged(struct PCoreWorld *w, PCoreForceFieldHook fn,
+                            PCoreForceFieldFn user_fn, void *user_ctx, uint32_t layer_mask);
 
 /* Remove one field by id. Returns false when the id is out of range or already empty. */
 bool pcore_field_remove(struct PCoreWorld *w, int field_id);

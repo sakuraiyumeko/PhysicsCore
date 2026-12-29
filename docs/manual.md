@@ -35,7 +35,7 @@
   - [3.2 五个插件](#32-五个插件)
   - [3.3 demo 的十个场景](#33-demo-的十个场景)
 - [4. 验收与回归](#4-验收与回归)
-  - [4.1 十套，284 项断言](#41-十套284-项断言)
+  - [4.1 十四套，317 项断言](#41-十四套317-项断言)
   - [4.2 内存账本（`--wrap`）](#42-内存账本--wrap)
   - [4.3 UBSan trap（无需 libubsan）](#43-ubsan-trap无需-libubsan)
   - [4.4 轨迹零漂移（最硬的一条门）](#44-轨迹零漂移最硬的一条门)
@@ -867,7 +867,7 @@ PCORE_DEMO_SCENE=3 ./bin/base.exe   # 直接进第 4 个场景
 十套都**不需要窗口**，用 gcc 直接编就能跑（不需要 CMake）。数字为本机实测
 （MinGW gcc 15.2，`-O2 -fno-fast-math -ffp-contract=off`）。
 
-### 4.1 十套，284 项断言
+### 4.1 十四套，317 项断言
 
 | 套件 | 断言 | 验什么 |
 |---|---|---|
@@ -880,6 +880,10 @@ PCORE_DEMO_SCENE=3 ./bin/base.exe   # 直接进第 4 个场景
 | `pcore_gravity` | **8** | 圆轨道半径漂移/周期、Kepler 第三定律、近远地点、八字闭合、softening、不睡 |
 | `pcore_integrator` | **5** | 自由落体解析抛物线、恒外力 `x=½at²`、阻力终端速度、三轴力比、算子分裂耦合 |
 | `pcore_gjk_sat_fuzz` | 3959 组 | 拿 OBB-OBB SAT 当参照对拍 GJK/EPA：漏报 0 / 误报 0 / 深度误差 0 / 法线角 0° |
+| `pcore_body_controls` | **11** | 逐刚体策略：睡眠开关 / 重力缩放 / 阻尼覆盖 |
+| `pcore_contact_events` | **6** | 接触 begin/end 事件 |
+| `pcore_rotation_query` | **10** | 旋转同步 / 渲染子朝向 / EM 镜像 / 力场跳板 |
+| `pcore_physics_bounds` | **6** | 复合体候选点 / 偏振 / 全反射 / 引力软化 / 阻力溢出 |
 | `pcore_trajectory` | **1601 行** | 六个场景逐位零漂移（见 §4.4） |
 
 有 CMake 就跑审计目标（GNU 工具链才有，`--wrap` 是 ld 特性）：

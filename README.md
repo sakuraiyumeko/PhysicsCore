@@ -29,7 +29,7 @@ else is traded against.*
 | 语言 / 标准 | C11，`-Wall -Wextra -Wpedantic` 零告警（`-O2` 与 `-O3` 两档） |
 | 依赖 | `libm`。没有 STL、没有平台库、没有动态分配热点 |
 | 内核规模 | `core/` 11096 行；三翼 1678 行；插件与宿主 3063 行 |
-| 验收 | 8 套断言共 **284 项** + 3959 组随机对拍 + **1601 行**轨迹基线逐位零漂移 |
+| 验收 | 12 套断言共 **317 项** + 3959 组随机对拍 + **1601 行**轨迹基线逐位零漂移 |
 | 确定性 | 同一二进制、同一输入 → 物理状态 **bit-identical**（Float64、标量、单线程） |
 | 平台 | 只在 MinGW x86-64 / gcc 15.2 实测过。Linux / MSVC / ARM64 / WASM **未验证** |
 | 许可 | GPL-3.0（见 `LICENSE`） |
@@ -211,7 +211,7 @@ N=2000 时七阶段占比：`vel_solver 48.0% · narrowphase 28.3% · pos_solver
 
 ## 7. 验收
 
-十套验收，**不需要窗口**，gcc 直接编就能跑：
+十四套验收，**不需要窗口**，gcc 直接编就能跑：
 
 ```bash
 mkdir -p build
@@ -226,7 +226,7 @@ gcc -O2 -std=c11 tests/pcore_trajectory.c core/*.c addons/gravity/*.c $INC -lm \
 # 期望 trajectory compare: 1601 lines, 0 mismatched / ZERO-DRIFT PASS
 ```
 
-全套十套的命令、内存账本、UBSan trap、基准方法见 [手册 §4](docs/manual.md#4-验收与回归)。
+全套十四套的命令、内存账本、UBSan trap、基准方法见 [手册 §4](docs/manual.md#4-验收与回归)。
 
 ## 8. 文档
 

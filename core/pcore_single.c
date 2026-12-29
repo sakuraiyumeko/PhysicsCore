@@ -1,6 +1,17 @@
 #include "pcore_single.h"
+#include <float.h>
 #include <math.h>
 #include "pcore_math.h"
+void pcore_body_init_policy(PCoreBody *b)
+{
+    if (!b)
+        return;
+    b->allow_sleep = true;
+    b->pad_policy = 0;
+    b->gravity_scale = 1.0;
+    b->linear_damping = -1.0;
+    b->angular_damping = -1.0;
+}
 void pcore_single_apply_impulse(PCoreBody *b, Vec3 impulse, Vec3 r)
 {
     if (!b || b->mass <= 0.0)
@@ -146,7 +157,15 @@ static bool quad_drag_collinear_step(const PCoreBody *b, Vec3 f_total, double dt
 
     /* ---- headwind: first check whether this step crosses the velocity zero crossing ---- */
     double theta0 = atan(u0);          /* atan(p0/p_t) */
+    /* rate can be subnormal for a tiny force (beta * p_term underflows), and theta0 / rate then
+       overflows to Inf. The branch below would take "dt <= Inf" and produce NaN out of acosh.
+       Below DBL_EPSILON the drag is not resolvable in double anyway: fall back to the
+       constant-acceleration solution, which is the rate -> 0 limit of this closed form. */
+    if (!isfinite(rate) || rate <= DBL_EPSILON)
+        return false;
     double t_apex = theta0 / rate;     /* time at which p=0 is reached */
+    if (!isfinite(t_apex))
+        return false;
     if (dt <= t_apex)
     {
         double theta1 = theta0 - rate * dt;
@@ -183,8 +202,19 @@ void pcore_single_step(PCoreBody *b, const PCoreMaterial *mat, double dt, double
     Vec3 f_total = b->force;
     f_total.y -= b->mass * g;
     // 2. Instantaneous effective air drag k_eff (upwind area computed by the caller from the shape policy)
-    double p_mag = v3_len(b->mom);
-    double k_eff = density * s_proj * (mat->drag_cd1 + mat->drag_cd2 * (p_mag / b->mass));
+    //    A per-body override (Batch TA) replaces the whole material model: k_eff is then the drag
+    //    itself [N*s/m], so tau = m / k_eff and the terminal speed is F / k_eff.
+    const bool linear_override = (b->linear_damping >= 0.0);
+    double k_eff;
+    if (linear_override)
+    {
+        k_eff = b->linear_damping;
+    }
+    else
+    {
+        double p_mag = v3_len(b->mom);
+        k_eff = density * s_proj * (mat->drag_cd1 + mat->drag_cd2 * (p_mag / b->mass));
+    }
     /* When drag is small enough to ignore, take the exact constant-acceleration limit; don't let
        the 1e-8 clamp floor turn into a fake drag that keeps quietly slowing the body down */
     bool no_drag = (k_eff < 1e-8);
@@ -195,7 +225,7 @@ void pcore_single_step(PCoreBody *b, const PCoreMaterial *mat, double dt, double
        This branch is enabled only when k2>0, so vacuum scenes (medium_density=0) stay bit-identical;
        non-collinear or mixed drag returns false inside the function and drops back to the
        exponential solution below automatically. */
-    if (density > 0.0 && s_proj > 0.0 && mat->drag_cd2 > 0.0)
+    if (!linear_override && density > 0.0 && s_proj > 0.0 && mat->drag_cd2 > 0.0)
     {
         double k1 = density * s_proj * mat->drag_cd1;
         double k2 = density * s_proj * mat->drag_cd2;
@@ -258,12 +288,13 @@ void pcore_single_step(PCoreBody *b, const PCoreMaterial *mat, double dt, double
     /* A label must be followed by a statement; C11 forbids a label directly before a declaration (-Wpedantic reports it) */
 after_translation:;
     // 4. Closed form for constant torque + rotational damping; attitude takes one exponential-map left multiply
-    //    dL/dt = tau - gamma*L,  gamma = rot_drag * rho / m
+    //    dL/dt = tau - gamma*L,  gamma = rot_drag * rho / m  (or the per-body override [1/s])
     //    L1  = L0 e^(-y) + tau * (1 - e^(-y)) / gamma
     //    L̄   = L0*phi1 + tau*phi2  (mean angular momentum over the substep, phi1 = (1-e)/y,
     //                               phi2 = (y-1+e)/(gamma*y) = exp_lag_factor(y)/(gamma*y))
     //    q   <- rotvec( Ī⁻¹ L̄ · dt ) ⊗ q
-    double gamma = (mat->rot_drag * density) / b->mass;
+    double gamma = (b->angular_damping >= 0.0) ? b->angular_damping
+                                                : (mat->rot_drag * density) / b->mass;
     Vec3 L0 = b->ang_mom;
     Vec3 L1;
     Vec3 Lavg;

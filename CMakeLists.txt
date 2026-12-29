@@ -13,9 +13,9 @@ endif()
 
 set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 if(MINGW OR CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
-    set(CMAKE_C_FLAGS_RELEASE "-O3 -march=native -DNDEBUG -ffast-math")
+    set(CMAKE_C_FLAGS_RELEASE "-O3 -march=native -DNDEBUG -fno-math-errno")
 elseif(MSVC)
-    set(CMAKE_C_FLAGS_RELEASE "/O2 /DNDEBUG /fp:fast")
+    set(CMAKE_C_FLAGS_RELEASE "/O2 /DNDEBUG /fp:precise")
 endif()
 
 # "One kernel, four wings": the microkernel lives in core/, the extensions in addons/<wing>/.
@@ -116,10 +116,12 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     add_executable(upgrade_test tests/test_analytical_upgrade.c ${PCORE_SDK_SOURCES})
     target_include_directories(upgrade_test PRIVATE include ${PCORE_CORE_DIR} ${PCORE_ADDON_DIR}/gravity)
     target_link_libraries(upgrade_test PRIVATE m)
-    # The acceptance thresholds were co-calibrated on IEEE double arithmetic at -O2. The shipping
-    # Release flags carry -ffast-math (deliberate for the SDK); -std=gnu11 additionally leaves FMA
-    # contraction on by default, and measured here that single-ulp reassociation is enough to tip
-    # one ULP-sensitive test ("eccentric weight on a plank", 8 iterations) over its threshold.
+    # The acceptance thresholds were co-calibrated on IEEE double arithmetic at -O2. The kernel
+    # relies on threshold comparisons (> PCORE_EPSILON) and isnan semantics, both of which
+    # -ffast-math breaks, so the Release flags deliberately carry -fno-math-errno instead.
+    # -std=gnu11 additionally leaves FMA contraction on by default, and measured here that
+    # single-ulp reassociation is enough to tip one ULP-sensitive test ("eccentric weight on a
+    # plank", 8 iterations) over its threshold.
     # Audits therefore run in the calibrated configuration: no fast-math, no contraction.
     target_compile_options(upgrade_test PRIVATE -O2 -fno-fast-math -ffp-contract=off)
     target_link_options(upgrade_test PRIVATE
@@ -162,6 +164,46 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     set_target_properties(surface_field_test PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/build")
 
+    # Batch TA: per-body SDK controls + contact begin/end events.
+    # Both are ledger suites: they assert the new policy/event paths allocate nothing.
+    add_executable(body_controls_test tests/pcore_body_controls.c ${PCORE_SDK_SOURCES})
+    target_include_directories(body_controls_test PRIVATE include ${PCORE_CORE_DIR} ${PCORE_ADDON_DIR}/gravity)
+    target_link_libraries(body_controls_test PRIVATE m)
+    target_compile_options(body_controls_test PRIVATE -O2 -fno-fast-math -ffp-contract=off)
+    target_link_options(body_controls_test PRIVATE
+        -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free)
+    set_target_properties(body_controls_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/build")
+
+    add_executable(contact_events_test tests/pcore_contact_events.c ${PCORE_SDK_SOURCES})
+    target_include_directories(contact_events_test PRIVATE include ${PCORE_CORE_DIR} ${PCORE_ADDON_DIR}/gravity)
+    target_link_libraries(contact_events_test PRIVATE m)
+    target_compile_options(contact_events_test PRIVATE -O2 -fno-fast-math -ffp-contract=off)
+    target_link_options(contact_events_test PRIVATE
+        -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free)
+    set_target_properties(contact_events_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/build")
+
+    # Batch TB: rotation/query sync, compound child orientation, EM host charge, field bridge
+    add_executable(rotation_query_test tests/pcore_rotation_query.c ${PCORE_SDK_SOURCES})
+    target_include_directories(rotation_query_test PRIVATE include ${PCORE_CORE_DIR} ${PCORE_ADDON_DIR}/gravity
+                                                           ${PCORE_ADDON_DIR}/em ${PCORE_ADDON_DIR}/optics)
+    target_link_libraries(rotation_query_test PRIVATE m)
+    target_compile_options(rotation_query_test PRIVATE -O2 -fno-fast-math -ffp-contract=off)
+    target_link_options(rotation_query_test PRIVATE
+        -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free)
+    set_target_properties(rotation_query_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/build")
+
+    # Batch TC: physical boundary fixes (compound contacts, polariser, TIR, gravity floor, drag)
+    add_executable(physics_bounds_test tests/pcore_physics_bounds.c ${PCORE_SDK_SOURCES})
+    target_include_directories(physics_bounds_test PRIVATE include ${PCORE_CORE_DIR} ${PCORE_ADDON_DIR}/gravity
+                                                            ${PCORE_ADDON_DIR}/em ${PCORE_ADDON_DIR}/optics)
+    target_link_libraries(physics_bounds_test PRIVATE m)
+    target_compile_options(physics_bounds_test PRIVATE -O2 -fno-fast-math -ffp-contract=off)
+    set_target_properties(physics_bounds_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/build")
+
     # Full UBSan trap set: compile each one + run it immediately, any UB exits straight through ud2
     set(PCORE_AUDIT_SUITES
         test_analytical_upgrade
@@ -173,7 +215,11 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
         pcore_scene_smoke
         pcore_gravity
         pcore_integrator
-        pcore_trajectory)
+        pcore_trajectory
+        pcore_body_controls
+        pcore_contact_events
+        pcore_rotation_query
+        pcore_physics_bounds)
 
     add_custom_target(ubsan_check
         COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_SOURCE_DIR}/build/ubsan"
@@ -184,7 +230,9 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
         # The two ledger suites need --wrap too, otherwise __real_* stays undefined
         set(SUITE_WRAP "")
         if(suite STREQUAL "test_analytical_upgrade" OR suite STREQUAL "pcore_surface_field"
-           OR suite STREQUAL "pcore_wings" OR suite STREQUAL "pcore_demo_smoke")
+           OR suite STREQUAL "pcore_wings" OR suite STREQUAL "pcore_demo_smoke"
+           OR suite STREQUAL "pcore_body_controls" OR suite STREQUAL "pcore_contact_events"
+           OR suite STREQUAL "pcore_rotation_query" OR suite STREQUAL "pcore_physics_bounds")
             set(SUITE_WRAP -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free)
         endif()
         # pcore_scene_smoke pulls the debug-draw helper out of the pcore plugin, so it needs that path

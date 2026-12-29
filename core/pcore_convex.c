@@ -42,7 +42,7 @@ static double hull_min_half_extent(const PCoreBody *b)
 static double pair_char_scale(const PCoreBody *a, const PCoreBody *b)
 {
     double s = body_char_scale(a) + body_char_scale(b);
-    return (s < 1e-6) ? 1e-6 : s;
+    return (s < PCORE_CHAR_SCALE_MIN) ? PCORE_CHAR_SCALE_MIN : s;
 }
 
 static inline double epa_tolerance_for(double char_scale)

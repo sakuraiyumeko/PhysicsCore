@@ -10,9 +10,6 @@
 #define PCORE_PAIR_TABLE_SIZE ((PCORE_MAX_MATERIALS * (PCORE_MAX_MATERIALS + 1)) / 2)
 #define PCORE_MAX_SHAPES 128
 #define PCORE_MAX_COMPOUND_CHILDREN 16
-#ifndef PCORE_MAX_BODIES
-#define PCORE_MAX_BODIES 1024
-#endif
 #define PCORE_MAX_PLANES 32
 #define PCORE_MAX_JOINTS 256
 #define PCORE_MAX_GRAVITY_SOURCES 64
@@ -155,6 +152,51 @@ typedef struct
     double mu;
 } PCorePairProp;
 
+/* Public-facing bridge types, shared with pcore_api.h behind one macro.
+   Why duplicate instead of include: the public header must stay self-contained, and no internal
+   header may include pcore_api.h (that would invert the dependency). Both sides therefore carry
+   the identical definition and the first one included wins. */
+#ifndef PCORE_FIELD_BRIDGE_TYPES_DEFINED
+#define PCORE_FIELD_BRIDGE_TYPES_DEFINED
+typedef struct
+{
+    double x, y, z;
+} PCoreVec3;
+
+/* User force-field callback (public flavour). Kept here so the SDK bridge can hold it with its own
+   real type instead of casting a function pointer through void(*)(void) -- calling through a cast
+   pointer is undefined behaviour (C11 6.3.2.3p8). */
+struct PCoreForceFieldSlotTag;
+#ifndef PCORE_FORCE_FIELD_FN_DEFINED
+#define PCORE_FORCE_FIELD_FN_DEFINED
+typedef PCoreVec3 (*PCoreForceFieldFn)(int body_id, PCoreVec3 pos, PCoreVec3 vel, double mass,
+                                       double sim_time, void *ctx);
+#endif
+#endif /* PCORE_FIELD_BRIDGE_TYPES_DEFINED */
+
+
+/* Contact lifecycle event (Batch TA). The same guarded block also lives in pcore_api.h: the
+   public header may not include an internal one, and internal headers may not include the public
+   one either, so both sides share the identical definition behind one macro. */
+#ifndef PCORE_CONTACT_EVENT_TYPES_DEFINED
+#define PCORE_CONTACT_EVENT_TYPES_DEFINED
+typedef enum
+{
+    PCORE_CONTACT_BEGIN = 0,
+    PCORE_CONTACT_END = 1
+} PCoreContactPhase;
+
+typedef struct
+{
+    PCoreContactPhase phase;
+    int body_a;
+    int body_b;    /* -1 when the other side is a plane */
+    int plane_idx; /* -1 when the other side is a body */
+} PCoreContactEvent;
+
+typedef void (*PCoreContactEventFn)(const PCoreContactEvent *ev, void *ctx);
+#endif /* PCORE_CONTACT_EVENT_TYPES_DEFINED */
+
 typedef struct
 {
     bool active;
@@ -183,6 +225,15 @@ typedef struct
     Vec3 inv_inertia_b;
     const PCoreShapeAsset *shape_asset;
     PCoreAABB aabb;
+    /* ---- per-body policy overrides (Batch TA) ----
+       Placed after the hot fields on purpose: the solver loop touches the first cache lines only.
+       These are *explicitly* initialised by body_init_policy() in every creation entry point --
+       the memset alone cannot express gravity_scale = 1.0 or the -1.0 "use material" sentinels. */
+    bool allow_sleep;      /* false = this body never sleeps; its island may still sleep */
+    int pad_policy;        /* keeps the doubles below 8-byte aligned without relying on memset */
+    double gravity_scale;  /* multiplies **uniform** gravity only; 1.0 = world value */
+    double linear_damping; /* < 0 = material drag path; >= 0 = k_eff [N*s/m], tau = m / k_eff */
+    double angular_damping;/* < 0 = material rot_drag path; >= 0 = gamma [1/s]; 0 = no damping */
 } PCoreBody;
 
 typedef struct

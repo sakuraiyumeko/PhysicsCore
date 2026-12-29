@@ -132,6 +132,13 @@
 #define PCORE_MANIFOLD_CAP_MULT 4         /* manifold capacity = this multiple * body count */
 #define PCORE_PERSIST_BREAK_DIST 0.04 /* contact-point death distance: normal separation or tangential slip beyond it m */
 #define PCORE_PERSIST_MATCH_DIST 0.02 /* match radius for merging old and new contact points m */
+/* Body-slot capacity. Lives here (not in pcore_types.h) because PCORE_MANIFOLD_POOL_CAP below is
+   derived from it: pcore_config.h must stay compilable on its own.
+   Override with -DPCORE_MAX_BODIES=<n>; the world is one block allocation, so the cost scales
+   linearly and the SAP / manifold / island arrays follow automatically. */
+#ifndef PCORE_MAX_BODIES
+#define PCORE_MAX_BODIES 1024
+#endif
 #define PCORE_MANIFOLD_POOL_MULT 4    /* persistent manifold pool capacity = this multiple * body count */
 #define PCORE_MANIFOLD_HASH_MULT 2    /* hash buckets = this multiple * pool capacity (open addressing needs slack) */
 #define PCORE_MANIFOLD_POOL_CAP (PCORE_MAX_BODIES * PCORE_MANIFOLD_POOL_MULT)
@@ -218,7 +225,21 @@
 #define PCORE_BVH_LEAF_SIZE 4      /* max triangles per leaf */
 #define PCORE_BVH_MAX_DEPTH 32     /* build-depth cap; keeps pathological input from degenerating into a linked list */
 #define PCORE_BVH_MIN_EXTENT 1e-9  /* stop splitting once the centroid extent drops below this m */
-#define PCORE_BVH_STACK_SIZE 64    /* fixed traversal stack depth, zero dynamic allocation */
+/* Fixed traversal stack depth, zero dynamic allocation. Overridable with -D for tests that need to
+   force the overflow fallback (see the stack=1 audit build). */
+#ifndef PCORE_BVH_STACK_SIZE
+#define PCORE_BVH_STACK_SIZE 64
+#endif
+
+/* Mesh one-sided contact acceptance (see mesh_collide_triangle_with_body in pcore_mesh.c).
+   Both values are the original hard-coded literals, lifted into the config with their meaning and
+   unit spelled out. They are "existing behaviour" numbers, not freshly tuned ones: changing either
+   changes how deeply a box may sink into a triangle strip before the contact is accepted, so any
+   change here must come with a new trajectory baseline and a mesh-specific acceptance test. */
+#define PCORE_MESH_BACKFACE_THICKNESS 0.35 /* [m] max sink below the front face before a sample is rejected
+                                              (stops the back face from sucking the body in) */
+#define PCORE_MESH_TRI_EDGE_MARGIN 0.02    /* [m] the projected sample must land this close to the
+                                              triangle, i.e. half the smallest demo feature (4 cm plate) */
 #define PCORE_FORCE_EPS_SQ 1e-8 /* force-application wake threshold (N)^2 */
 
 /* ============================================================================

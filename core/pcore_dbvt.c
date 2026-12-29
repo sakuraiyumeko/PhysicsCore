@@ -383,7 +383,7 @@ static inline bool dbvt_ray_slab(const PCoreAABB *box, Vec3 orig, Vec3 dir, doub
 }
 
 bool pcore_world_dbvt_raycast(const PCoreWorld *w, Vec3 origin, Vec3 dir, double max_dist, uint32_t layer_mask,
-                              int *out_body, double *out_t, Vec3 *out_n)
+                              int *out_body, double *out_t, Vec3 *out_n, bool *out_overflow)
 {
     if (!pcore_world_dbvt_usable(w))
         return false;
@@ -431,7 +431,12 @@ bool pcore_world_dbvt_raycast(const PCoreWorld *w, Vec3 origin, Vec3 dir, double
         int l = n->left;
         int r = n->right;
         if (sp + 2 > PCORE_BVH_STACK_SIZE)
+        {
+            /* Skiping this subtree would let a ray pass through a body that is really there. */
+            if (out_overflow)
+                *out_overflow = true;
             continue;
+        }
         double el = 0.0, er = 0.0;
         bool hl = dbvt_ray_slab(&w->dbvt.nodes[l].fat, origin, dir, best, &el);
         bool hr = dbvt_ray_slab(&w->dbvt.nodes[r].fat, origin, dir, best, &er);
@@ -497,7 +502,7 @@ static void dbvt_sort_ids(int *ids, int count)
 }
 
 int pcore_world_dbvt_overlap_sphere(const PCoreWorld *w, Vec3 center, double radius, uint32_t layer_mask, int *out_ids,
-                                    int max_results)
+                                    int max_results, bool *out_overflow)
 {
     if (!out_ids || max_results <= 0 || !pcore_world_dbvt_usable(w))
         return 0;
@@ -529,12 +534,17 @@ int pcore_world_dbvt_overlap_sphere(const PCoreWorld *w, Vec3 center, double rad
             stack[sp++] = n->right;
             stack[sp++] = n->left;
         }
+        else if (out_overflow)
+        {
+            *out_overflow = true; /* caller redoes this query linearly */
+        }
     }
     dbvt_sort_ids(out_ids, count);
     return count;
 }
 
-int pcore_world_dbvt_overlap_aabb(const PCoreWorld *w, PCoreAABB box, uint32_t layer_mask, int *out_ids, int max_results)
+int pcore_world_dbvt_overlap_aabb(const PCoreWorld *w, PCoreAABB box, uint32_t layer_mask, int *out_ids, int max_results,
+                                  bool *out_overflow)
 {
     if (!out_ids || max_results <= 0 || !pcore_world_dbvt_usable(w))
         return 0;
@@ -564,6 +574,10 @@ int pcore_world_dbvt_overlap_aabb(const PCoreWorld *w, PCoreAABB box, uint32_t l
         {
             stack[sp++] = n->right;
             stack[sp++] = n->left;
+        }
+        else if (out_overflow)
+        {
+            *out_overflow = true; /* caller redoes this query linearly */
         }
     }
     dbvt_sort_ids(out_ids, count);

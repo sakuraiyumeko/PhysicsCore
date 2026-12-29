@@ -30,11 +30,24 @@ int pcore_field_add(PCoreWorld *w, PCoreForceFieldHook fn, void *ctx, uint32_t l
         s->active = true;
         s->fn = fn;
         s->ctx = ctx;
+        s->user.user_fn = NULL;
+        s->user.user_ctx = NULL;
         s->layer_mask = layer_mask;
         w->fields.active_count++;
         return i;
     }
     return -1;
+}
+
+int pcore_field_add_bridged(PCoreWorld *w, PCoreForceFieldHook fn, PCoreForceFieldFn user_fn,
+                            void *user_ctx, uint32_t layer_mask)
+{
+    int id = pcore_field_add(w, fn, NULL, layer_mask);
+    if (id < 0)
+        return -1;
+    w->fields.slots[id].user.user_fn = user_fn;
+    w->fields.slots[id].user.user_ctx = user_ctx;
+    return id;
 }
 
 bool pcore_field_remove(PCoreWorld *w, int field_id)
@@ -84,7 +97,10 @@ void pcore_field_apply_all(PCoreWorld *w)
             /* A sleeping body is evaluated at rest: its momentum has already been zeroed, and
                reading it back would make the field depend on the order bodies fell asleep in. */
             Vec3 vel = b->sleeping ? (Vec3){0.0, 0.0, 0.0} : v3_scale(b->mom, 1.0 / b->mass);
-            Vec3 force = slot->fn(i, b->pos, vel, b->mass, w->sim_time, slot->ctx);
+            /* The trampoline receives the slot's own user block; native hooks receive their ctx.
+               Either way the call goes through the exact function type it was registered with. */
+            void *hook_ctx = slot->user.user_fn ? (void *)&slot->user : slot->ctx;
+            Vec3 force = slot->fn(i, b->pos, vel, b->mass, w->sim_time, hook_ctx);
             b->force = v3_add(b->force, force);
             /* Significant force must wake the body, otherwise the field pushes a sleeping island
                for ever while the closed-form integrator never runs (force applied, nothing moves). */

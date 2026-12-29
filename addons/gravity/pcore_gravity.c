@@ -31,9 +31,16 @@ static void gravity_accel(const PCoreWorld *w, int body_idx, const PCoreBody *b,
     if (w->gravity_source_count <= 0)
         return;
     /* Uniform gravity joins the 4th-order symplectic scheme too: in a mixed field (central body +
-       ground gravity) free fall then carries no O(g*dt^2) position truncation per step */
-    double eps2 = w->gravity_softening * w->gravity_softening;
-    out_acc->y -= w->gravity;
+       ground gravity) free fall then carries no O(g*dt^2) position truncation per step.
+       gravity_scale (Batch TA) applies to the uniform component **only** -- scaling a source's
+       mu would change the orbit, which is not what a per-body "gravity factor" means. */
+    /* Softening floor: with softening == 0 the old code skipped every body closer than 1e-6 m
+       (`if (r2 < 1e-12) continue`), which turned a continuous 1/r^2 field into a cliff
+       (measured: 0 -> 1.35e12 m/s^2 between r = 9e-7 and 1e-6) and destroyed the symplectic
+       scheme's energy behaviour exactly where a close passage happens. A floor of 1e-12 m^2
+       keeps the field finite and smooth, and r -> 0 now gives a -> 0 as it must. */
+    double eps2 = fmax(w->gravity_softening * w->gravity_softening, 1e-12);
+    out_acc->y -= w->gravity * b->gravity_scale;
     for (int s = 0; s < w->gravity_source_count; ++s)
     {
         const PCoreGravitySource *g = &w->gravity_sources[s];
@@ -45,9 +52,7 @@ static void gravity_accel(const PCoreWorld *w, int body_idx, const PCoreBody *b,
         if (g->body_id >= 0 && g->body_id < w->body_count && w->bodies[g->body_id].active)
             src = w->bodies[g->body_id].pos; /* source rides on its body */
         Vec3 d = v3_sub(src, b->pos);
-        double r2 = v3_dot(d, d) + eps2;
-        if (r2 < 1e-12)
-            continue;
+        double r2 = v3_dot(d, d) + eps2; /* eps2 carries the floor, so no discontinuity test here */
         double k = g->mu / (r2 * sqrt(r2)); /* mu / r^3 */
         out_acc->x += d.x * k;
         out_acc->y += d.y * k;

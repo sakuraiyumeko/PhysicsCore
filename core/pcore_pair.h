@@ -18,6 +18,11 @@ static inline double pcore_inertia_rot_term(const PCoreSolverInertia *si, Vec3 r
     return v3_dot(rc, pcore_inertia_mul(si, rc));
 }
 
+/* Bounded deepest-first candidate insertion (Batch TC). Exposed so the acceptance test can drive
+   the 68-point overflow case directly: the public API cannot exceed 64 candidates (16 children x 4
+   points), and faking child_count > 16 would index past the fixed children[] array. */
+void pair_push_deepest(PCoreContactPoint *cand, int *cand_n, const PCoreContactPoint *pt, int cap);
+
 bool pcore_pair_detect_plane(const PCoreBody *a, int idx_a, const PCorePlane *pl, int idx_pl,
                              PCorePairProp prop, PCoreManifold *out_m);
 bool pcore_pair_detect_bodies(const PCoreBody *a, int idx_a, const PCoreBody *b, int idx_b,
