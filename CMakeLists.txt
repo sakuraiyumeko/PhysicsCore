@@ -204,6 +204,32 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     set_target_properties(physics_bounds_test PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/build")
 
+    # Batch TB: ball-socket cone/twist limits + PD drive, and the general 6-DOF joint
+    add_executable(ball_joint_test tests/pcore_ball_joint.c ${PCORE_SDK_SOURCES})
+    target_include_directories(ball_joint_test PRIVATE include ${PCORE_CORE_DIR} ${PCORE_ADDON_DIR}/gravity
+                                                            ${PCORE_ADDON_DIR}/em ${PCORE_ADDON_DIR}/optics)
+    target_link_libraries(ball_joint_test PRIVATE m)
+    target_compile_options(ball_joint_test PRIVATE -O2 -fno-fast-math -ffp-contract=off)
+    set_target_properties(ball_joint_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/build")
+
+    add_executable(joint_6dof_test tests/pcore_joint_6dof.c ${PCORE_SDK_SOURCES})
+    target_include_directories(joint_6dof_test PRIVATE include ${PCORE_CORE_DIR} ${PCORE_ADDON_DIR}/gravity
+                                                             ${PCORE_ADDON_DIR}/em ${PCORE_ADDON_DIR}/optics)
+    target_link_libraries(joint_6dof_test PRIVATE m)
+    target_compile_options(joint_6dof_test PRIVATE -O2 -fno-fast-math -ffp-contract=off)
+    set_target_properties(joint_6dof_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/build")
+
+    # Batch TC: GJK closest-point / separation distance
+    add_executable(distance_test tests/pcore_distance.c ${PCORE_SDK_SOURCES})
+    target_include_directories(distance_test PRIVATE include ${PCORE_CORE_DIR} ${PCORE_ADDON_DIR}/gravity
+                                                       ${PCORE_ADDON_DIR}/em ${PCORE_ADDON_DIR}/optics)
+    target_link_libraries(distance_test PRIVATE m)
+    target_compile_options(distance_test PRIVATE -O2 -fno-fast-math -ffp-contract=off)
+    set_target_properties(distance_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/build")
+
     # Full UBSan trap set: compile each one + run it immediately, any UB exits straight through ud2
     set(PCORE_AUDIT_SUITES
         test_analytical_upgrade

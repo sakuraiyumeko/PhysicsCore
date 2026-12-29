@@ -528,6 +528,410 @@ void pcore_convex_fallback_contact(const PCoreBody *a, const Vec3 ax_a[3], const
     *out_pen = epa_pen_floor_for(char_scale);
 }
 
+
+/* ============================ T3.1: GJK closest point ============================
+   Round shapes (sphere / capsule) are contracted to their core skeleton first -- a point and a
+   segment -- so the GJK loop only ever works on polytopes. That removes the sliding-support
+   problem that makes curved shapes converge slowly, and it makes the answer exact in a few
+   iterations. The radii are added back along the separating direction at the end. */
+
+static double convex_core_radius(const PCoreBody *b)
+{
+    if (b->shape == PCORE_SHAPE_SPHERE || b->shape == PCORE_SHAPE_CAPSULE)
+        return b->radius;
+    return 0.0;
+}
+
+static Vec3 convex_core_support(const PCoreBody *b, const Vec3 axes[3], Vec3 dir)
+{
+    if (b->shape == PCORE_SHAPE_SPHERE)
+        return b->pos; /* the core of a sphere is its centre */
+    if (b->shape == PCORE_SHAPE_CAPSULE)
+    {
+        double h = b->half_extents.y;
+        double sg = (v3_dot(dir, axes[1]) >= 0.0) ? 1.0 : -1.0;
+        return v3_add(b->pos, v3_scale(axes[1], sg * h)); /* core is the segment, no radius */
+    }
+    return convex_support(b, axes, dir);
+}
+
+typedef struct
+{
+    Vec3 p; /* Minkowski difference point */
+    Vec3 a; /* witness on A */
+    Vec3 b; /* witness on B */
+} DistVert;
+
+/* Closest point on a triangle to the origin, plus its barycentric weights (Ericson, RTCD 5.1.5). */
+static void closest_triangle(Vec3 a, Vec3 b, Vec3 c, Vec3 *out, double w[3])
+{
+    Vec3 ab = v3_sub(b, a);
+    Vec3 ac = v3_sub(c, a);
+    Vec3 ap = v3_scale(a, -1.0);
+    double d1 = v3_dot(ab, ap);
+    double d2 = v3_dot(ac, ap);
+    if (d1 <= 0.0 && d2 <= 0.0)
+    {
+        *out = a;
+        w[0] = 1.0;
+        w[1] = 0.0;
+        w[2] = 0.0;
+        return;
+    }
+    Vec3 bp = v3_scale(b, -1.0);
+    double d3 = v3_dot(ab, bp);
+    double d4 = v3_dot(ac, bp);
+    if (d3 >= 0.0 && d4 <= d3)
+    {
+        *out = b;
+        w[0] = 0.0;
+        w[1] = 1.0;
+        w[2] = 0.0;
+        return;
+    }
+    double vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0)
+    {
+        double v = (d1 - d3 > 0.0) ? (d1 / (d1 - d3)) : 0.0;
+        *out = v3_add(a, v3_scale(ab, v));
+        w[0] = 1.0 - v;
+        w[1] = v;
+        w[2] = 0.0;
+        return;
+    }
+    Vec3 cp = v3_scale(c, -1.0);
+    double d5 = v3_dot(ab, cp);
+    double d6 = v3_dot(ac, cp);
+    if (d6 >= 0.0 && d5 <= d6)
+    {
+        *out = c;
+        w[0] = 0.0;
+        w[1] = 0.0;
+        w[2] = 1.0;
+        return;
+    }
+    double vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0)
+    {
+        double v = (d2 - d6 > 0.0) ? (d2 / (d2 - d6)) : 0.0;
+        *out = v3_add(a, v3_scale(ac, v));
+        w[0] = 1.0 - v;
+        w[1] = 0.0;
+        w[2] = v;
+        return;
+    }
+    double va = d3 * d6 - d5 * d4;
+    if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0)
+    {
+        double den = (d4 - d3) + (d5 - d6);
+        double v = (den > 0.0) ? ((d4 - d3) / den) : 0.0;
+        *out = v3_add(b, v3_scale(v3_sub(c, b), v));
+        w[0] = 0.0;
+        w[1] = 1.0 - v;
+        w[2] = v;
+        return;
+    }
+    double den = va + vb + vc;
+    if (den <= 0.0)
+    {
+        *out = a;
+        w[0] = 1.0;
+        w[1] = 0.0;
+        w[2] = 0.0;
+        return;
+    }
+    double v = vb / den;
+    double ww = vc / den;
+    *out = v3_add(a, v3_add(v3_scale(ab, v), v3_scale(ac, ww)));
+    w[0] = 1.0 - v - ww;
+    w[1] = v;
+    w[2] = ww;
+}
+
+/* Closest point on the convex hull of n (<=4) Minkowski points, and the barycentric weights.
+   Returns the number of vertices kept in the supporting subset (they are written back to v/mask). */
+static int closest_on_simplex(const DistVert *v, int n, Vec3 *out_p, double w[4], int keep[4])
+{
+    double best = 1e300;
+    Vec3 bp = {0, 0, 0};
+    double bw[4] = {0, 0, 0, 0};
+    int bkeep[4] = {-1, -1, -1, -1};
+    int bn = 0;
+
+    for (int i = 0; i < n; ++i) /* points */
+    {
+        double d = v3_len_sq(v[i].p);
+        if (d < best)
+        {
+            best = d;
+            bp = v[i].p;
+            bw[0] = 1.0;
+            bkeep[0] = i;
+            bn = 1;
+        }
+    }
+    for (int i = 0; i < n; ++i) /* edges */
+        for (int j = i + 1; j < n; ++j)
+        {
+            Vec3 ab = v3_sub(v[j].p, v[i].p);
+            double l2 = v3_len_sq(ab);
+            double t = (l2 > PCORE_GEOM_EPS) ? (-v3_dot(v[i].p, ab) / l2) : 0.0;
+            if (t < 0.0)
+                t = 0.0;
+            if (t > 1.0)
+                t = 1.0;
+            Vec3 p = v3_add(v[i].p, v3_scale(ab, t));
+            double d = v3_len_sq(p);
+            if (d < best - 1e-18)
+            {
+                best = d;
+                bp = p;
+                bw[0] = 1.0 - t;
+                bw[1] = t;
+                bw[2] = 0.0;
+                bw[3] = 0.0;
+                bkeep[0] = i;
+                bkeep[1] = j;
+                bn = 2;
+            }
+        }
+    if (n >= 3)
+        for (int i = 0; i < n; ++i)
+            for (int j = i + 1; j < n; ++j)
+                for (int k = j + 1; k < n; ++k)
+                {
+                    Vec3 p;
+                    double tw[3];
+                    closest_triangle(v[i].p, v[j].p, v[k].p, &p, tw);
+                    double d = v3_len_sq(p);
+                    if (d < best - 1e-18)
+                    {
+                        best = d;
+                        bp = p;
+                        bw[0] = tw[0];
+                        bw[1] = tw[1];
+                        bw[2] = tw[2];
+                        bw[3] = 0.0;
+                        bkeep[0] = i;
+                        bkeep[1] = j;
+                        bkeep[2] = k;
+                        bkeep[3] = -1;
+                        bn = 3;
+                    }
+                }
+    if (n == 4) /* inside the tetrahedron -> the cores already overlap */
+    {
+        /* origin inside iff the four face triangles all face it; a cheap test is that the closest
+           point cannot beat 0, so run the tetra test only when every face keeps the origin inside */
+        double d0 = v3_dot(v[0].p, v3_cross(v3_sub(v[1].p, v[0].p), v3_sub(v[2].p, v[0].p)));
+        double d1 = v3_dot(v[0].p, v3_cross(v3_sub(v[2].p, v[0].p), v3_sub(v[3].p, v[0].p)));
+        double d2 = v3_dot(v[0].p, v3_cross(v3_sub(v[3].p, v[0].p), v3_sub(v[1].p, v[0].p)));
+        double d3 = v3_dot(v[1].p, v3_cross(v3_sub(v[3].p, v[1].p), v3_sub(v[2].p, v[1].p)));
+        int inside = (d0 > 0.0) == (d1 > 0.0) && (d1 > 0.0) == (d2 > 0.0) && (d2 > 0.0) == (d3 > 0.0);
+        if (inside && best > 1e-24)
+        {
+            best = 0.0;
+            bp = (Vec3){0, 0, 0};
+            bw[0] = 0.25;
+            bw[1] = 0.25;
+            bw[2] = 0.25;
+            bw[3] = 0.25;
+            bkeep[0] = 0;
+            bkeep[1] = 1;
+            bkeep[2] = 2;
+            bkeep[3] = 3;
+            bn = 4;
+        }
+    }
+    *out_p = bp;
+    for (int i = 0; i < 4; ++i)
+    {
+        w[i] = bw[i];
+        keep[i] = bkeep[i];
+    }
+    return bn;
+}
+
+/* GJK separation of the two *core* skeletons. Returns the core distance (0 when they overlap). */
+static double gjk_core_distance(const PCoreBody *a, const Vec3 ax_a[3], const PCoreBody *b, const Vec3 ax_b[3],
+                                Vec3 *out_ca, Vec3 *out_cb, Vec3 *out_n, bool *out_overlap)
+{
+    DistVert v[4];
+    Vec3 d0 = v3_sub(b->pos, a->pos);
+    if (v3_len_sq(d0) <= PCORE_GEOM_EPS)
+        d0 = (Vec3){1.0, 0.0, 0.0};
+    v[0].a = convex_core_support(a, ax_a, d0);
+    v[0].b = convex_core_support(b, ax_b, v3_scale(d0, -1.0));
+    v[0].p = v3_sub(v[0].a, v[0].b);
+    int n = 1;
+    Vec3 closest = v[0].p;
+    double w[4] = {1, 0, 0, 0};
+
+    int kept = 1;
+
+    *out_overlap = false;
+    for (int iter = 0; iter < PCORE_GJK_MAX_ITERS; ++iter)
+    {
+        Vec3 cp;
+        double cw[4];
+        int ck[4];
+        int cn = closest_on_simplex(v, n, &cp, cw, ck);
+
+        /* compact the simplex down to the supporting subset */
+        DistVert nv[4];
+        for (int i = 0; i < cn; ++i)
+        {
+            nv[i] = v[ck[i]];
+            w[i] = cw[i];
+
+        }
+        for (int i = 0; i < cn; ++i)
+            v[i] = nv[i];
+        n = cn;
+        closest = cp;
+        kept = cn;
+
+        if (v3_len(closest) <= PCORE_GJK_CORE_EPS)
+        {
+            *out_overlap = true;
+            return 0.0;
+        }
+        Vec3 dir = v3_scale(closest, -1.0); /* search towards the origin */
+        double dl = v3_len(dir);
+        dir = v3_scale(dir, 1.0 / dl);
+
+        DistVert s;
+        s.a = convex_core_support(a, ax_a, dir);
+        s.b = convex_core_support(b, ax_b, v3_scale(dir, -1.0));
+        s.p = v3_sub(s.a, s.b);
+
+        /* Progress along the search direction. If the new support cannot get closer than the
+           current closest point, the simplex already holds the answer. */
+        double progress = dl - (-v3_dot(s.p, dir));
+        if (progress <= PCORE_GJK_REL_TOL)
+            break;
+        if (n >= 4)
+        {
+            /* Replace the vertex that contributes least to the current closest point. */
+            int worst = 0;
+            double worst_w = w[0];
+            for (int i = 1; i < 4; ++i)
+                if (w[i] < worst_w)
+                {
+                    worst_w = w[i];
+                    worst = i;
+                }
+            v[worst] = s;
+        }
+        else
+        {
+            v[n++] = s;
+        }
+    }
+
+    /* Witness points from the barycentric weights of the final subset. */
+    Vec3 ca = {0, 0, 0}, cb = {0, 0, 0};
+    double wsum = 0.0;
+    for (int i = 0; i < kept; ++i)
+    {
+        ca = v3_add(ca, v3_scale(v[i].a, w[i]));
+        cb = v3_add(cb, v3_scale(v[i].b, w[i]));
+        wsum += w[i];
+    }
+    if (wsum > PCORE_GEOM_EPS)
+    {
+        ca = v3_scale(ca, 1.0 / wsum);
+        cb = v3_scale(cb, 1.0 / wsum);
+    }
+    Vec3 diff = v3_sub(cb, ca);
+    double len = v3_len(diff);
+    if (len <= PCORE_GEOM_EPS)
+    {
+        *out_overlap = true;
+        return 0.0;
+    }
+    *out_n = v3_scale(diff, 1.0 / len);
+    *out_ca = ca;
+    *out_cb = cb;
+    return len;
+}
+
+double pcore_convex_distance(const PCoreBody *a, const PCoreBody *b, Vec3 *out_pt_a, Vec3 *out_pt_b, Vec3 *out_normal)
+{
+    Vec3 pa = {0, 0, 0}, pb = {0, 0, 0}, nn = {0, 1, 0};
+    if (!a || !b)
+    {
+        if (out_pt_a)
+            *out_pt_a = pa;
+        if (out_pt_b)
+            *out_pt_b = pb;
+        if (out_normal)
+            *out_normal = nn;
+        return 0.0;
+    }
+    Vec3 ax_a[3], ax_b[3];
+    pcore_single_quat_axes(a->rot, ax_a);
+    pcore_single_quat_axes(b->rot, ax_b);
+    (void)ax_b;
+
+    double ra = convex_core_radius(a);
+    double rb = convex_core_radius(b);
+
+    Vec3 ca, cb, nrm;
+    bool overlap = false;
+    double core = gjk_core_distance(a, ax_a, b, ax_b, &ca, &cb, &nrm, &overlap);
+    double surface = overlap ? -(ra + rb) : (core - (ra + rb));
+
+    if (surface > 0.0)
+    {
+        pa = v3_add(ca, v3_scale(nrm, ra));
+        pb = v3_sub(cb, v3_scale(nrm, rb));
+        if (out_pt_a)
+            *out_pt_a = pa;
+        if (out_pt_b)
+            *out_pt_b = pb;
+        if (out_normal)
+            *out_normal = nrm;
+        return surface;
+    }
+
+    /* Penetrating (or exactly touching): reuse the existing narrow phase, which owns EPA. This is
+       the single penetration solver in the engine -- no second copy is allowed to appear here. */
+    PCoreManifold m;
+    memset(&m, 0, sizeof(m));
+    m.prop.e = 0.0;
+    m.prop.mu = 0.0;
+    if (pcore_convex_detect_bodies(a, 0, b, 1, m.prop, &m) && m.point_count > 0)
+    {
+        Vec3 n = m.normal;
+        double nl = v3_len(n);
+        if (nl > PCORE_GEOM_EPS)
+            n = v3_scale(n, 1.0 / nl);
+        else
+            n = (Vec3){0, 1, 0};
+        double depth = 0.0;
+        for (int i = 0; i < m.point_count; ++i)
+            if (m.points[i].penetration > depth)
+                depth = m.points[i].penetration;
+        pa = m.points[0].world_pt; /* world contact point, owned by the narrow phase */
+        pb = v3_add(pa, v3_scale(n, depth));
+        if (out_pt_a)
+            *out_pt_a = pa;
+        if (out_pt_b)
+            *out_pt_b = pb;
+        if (out_normal)
+            *out_normal = n;
+        return (surface < 0.0) ? -depth : 0.0;
+    }
+    if (out_pt_a)
+        *out_pt_a = ca;
+    if (out_pt_b)
+        *out_pt_b = cb;
+    if (out_normal)
+        *out_normal = nrm;
+    return (surface < 0.0) ? surface : 0.0;
+}
+
 bool pcore_convex_detect_bodies(const PCoreBody *a, int idx_a,
                                 const PCoreBody *b, int idx_b,
                                 PCorePairProp prop, PCoreManifold *out_m)

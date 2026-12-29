@@ -152,6 +152,13 @@
 #define PCORE_CONVEX_FACET_MAX 128      /* face/edge/plane table capacity */
 #define PCORE_CONVEX_PLANE_DEDUP_DOT 1e-6 /* half-space plane dedup by normal (dimensionless) */
 #define PCORE_GJK_MAX_ITERS 48
+/* T3.1 distance query. Core overlap test (m): below this the core skeletons are treated as
+   intersecting and the query switches to EPA. Chosen an order of magnitude under the smallest
+   feature size the engine's shapes use (1 mm). */
+#define PCORE_GJK_CORE_EPS 1e-9
+/* Relative termination: the new support point must improve the closest distance by more than this
+   fraction of the current distance, otherwise the simplex is already optimal. */
+#define PCORE_GJK_REL_TOL 1e-13
 #define PCORE_EPA_MAX_ITERS 48
 #define PCORE_EPA_MAX_FACES 128
 #define PCORE_EPA_TOLERANCE_MIN 1e-9     /* EPA convergence tolerance floor m */

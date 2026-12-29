@@ -24,4 +24,16 @@ void pcore_convex_fallback_contact(const PCoreBody *a, const Vec3 ax_a[3], const
 
 bool pcore_convex_overlap_sphere(const PCoreBody *hull, Vec3 center, double radius);
 
+/* T3.1 -- GJK closest-point / separation distance between two bodies.
+   Sign convention:
+     > 0  separated, the value is the exact Euclidean surface distance, out_normal is the unit
+          direction from A towards B, out_pt_a / out_pt_b are the surface points
+       0  exactly touching (within PCORE_GJK_CORE_EPS)
+     < 0  penetrating, |value| is the depth reported by the existing EPA narrow phase (reused, not
+          reimplemented); out_pt_a / out_pt_b / out_normal describe the contact.
+   Sphere and capsule are contracted to their core skeleton (a point / a segment) before the loop,
+   so curved shapes converge in a handful of iterations instead of sliding along their surface. */
+double pcore_convex_distance(const PCoreBody *a, const PCoreBody *b, Vec3 *out_pt_a, Vec3 *out_pt_b,
+                             Vec3 *out_normal);
+
 #endif
