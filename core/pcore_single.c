@@ -1,4 +1,5 @@
 #include "pcore_single.h"
+#include <float.h>
 #include <math.h>
 #include "pcore_math.h"
 void pcore_body_init_policy(PCoreBody *b)
@@ -156,7 +157,15 @@ static bool quad_drag_collinear_step(const PCoreBody *b, Vec3 f_total, double dt
 
     /* ---- headwind: first check whether this step crosses the velocity zero crossing ---- */
     double theta0 = atan(u0);          /* atan(p0/p_t) */
+    /* rate can be subnormal for a tiny force (beta * p_term underflows), and theta0 / rate then
+       overflows to Inf. The branch below would take "dt <= Inf" and produce NaN out of acosh.
+       Below DBL_EPSILON the drag is not resolvable in double anyway: fall back to the
+       constant-acceleration solution, which is the rate -> 0 limit of this closed form. */
+    if (!isfinite(rate) || rate <= DBL_EPSILON)
+        return false;
     double t_apex = theta0 / rate;     /* time at which p=0 is reached */
+    if (!isfinite(t_apex))
+        return false;
     if (dt <= t_apex)
     {
         double theta1 = theta0 - rate * dt;

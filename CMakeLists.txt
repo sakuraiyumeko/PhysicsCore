@@ -195,6 +195,15 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     set_target_properties(rotation_query_test PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/build")
 
+    # Batch TC: physical boundary fixes (compound contacts, polariser, TIR, gravity floor, drag)
+    add_executable(physics_bounds_test tests/pcore_physics_bounds.c ${PCORE_SDK_SOURCES})
+    target_include_directories(physics_bounds_test PRIVATE include ${PCORE_CORE_DIR} ${PCORE_ADDON_DIR}/gravity
+                                                            ${PCORE_ADDON_DIR}/em ${PCORE_ADDON_DIR}/optics)
+    target_link_libraries(physics_bounds_test PRIVATE m)
+    target_compile_options(physics_bounds_test PRIVATE -O2 -fno-fast-math -ffp-contract=off)
+    set_target_properties(physics_bounds_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/build")
+
     # Full UBSan trap set: compile each one + run it immediately, any UB exits straight through ud2
     set(PCORE_AUDIT_SUITES
         test_analytical_upgrade
@@ -209,7 +218,8 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
         pcore_trajectory
         pcore_body_controls
         pcore_contact_events
-        pcore_rotation_query)
+        pcore_rotation_query
+        pcore_physics_bounds)
 
     add_custom_target(ubsan_check
         COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_SOURCE_DIR}/build/ubsan"
@@ -222,7 +232,7 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
         if(suite STREQUAL "test_analytical_upgrade" OR suite STREQUAL "pcore_surface_field"
            OR suite STREQUAL "pcore_wings" OR suite STREQUAL "pcore_demo_smoke"
            OR suite STREQUAL "pcore_body_controls" OR suite STREQUAL "pcore_contact_events"
-           OR suite STREQUAL "pcore_rotation_query")
+           OR suite STREQUAL "pcore_rotation_query" OR suite STREQUAL "pcore_physics_bounds")
             set(SUITE_WRAP -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free)
         endif()
         # pcore_scene_smoke pulls the debug-draw helper out of the pcore plugin, so it needs that path

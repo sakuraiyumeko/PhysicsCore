@@ -217,7 +217,10 @@ static void optics_dielectric(OpticsTrace *st, PCoreVec3 p, PCoreVec3 d, PCoreVe
         cos_i = -cos_i; /* n_eff always points back at the incoming side */
     double eta = (n2 != 0.0) ? n1 / n2 : 1.0;
     double sin2_t = 1.0 - cos_i * cos_i;
-    bool tir = (eta * eta * sin2_t) > 1.0;
+    /* Grazing band: eta^2 sin^2 approaches 1 from below with cos_t ~ 1e-7, where the Fresnel
+       numbers and the sqrt are pure noise. Treat that band as total internal reflection so the
+       transmitted branch cannot be chosen by rounding. */
+    bool tir = (eta * eta * sin2_t) > (1.0 - PCORE_OPTICS_TIR_MARGIN);
 
     PCoreVec3 d_refl = o_sub(d, o_scale(n_eff, 2.0 * o_dot(d, n_eff)));
 
@@ -342,8 +345,19 @@ static void optics_trace_ray(OpticsTrace *st, PCoreVec3 p, PCoreVec3 d, double w
             if (pcore_sdk_get_transform(st->w, hit.body_id, &bpos, &brot))
                 axis = o_quat_rotate(brot, m->pol_axis_local);
         }
-        axis = o_norm(axis);
-        double proj = (o_len(pol) > 0.5) ? o_dot(o_norm(pol), axis) : 1.0;
+        /* A transmission axis only has meaning inside the wavefront plane: strip the component
+           along the propagation direction first. Using the raw axis made the Malus factor depend on
+           how the filter happened to be tilted (a 45-degree-tilted filter with in-plane light
+           transmitted 0.5 instead of 1.0) and left the outgoing polarisation non-transverse. */
+        double along = o_dot(axis, d);
+        axis = o_sub(axis, o_scale(d, along));
+        double axis_len = o_len(axis);
+        axis = (axis_len > 1e-12) ? o_scale(axis, 1.0 / axis_len) : o_v3(0.0, 0.0, 0.0);
+        double proj = 0.0;
+        if (axis_len > 1e-12)
+            proj = (o_len(pol) > 0.5) ? o_dot(o_norm(pol), axis) : 1.0;
+        else
+            axis = o_norm(d); /* axis parallel to the ray: nothing gets through, keep pol sane */
         double i_out = intensity * proj * proj;
         /* A filter is passed *through*: when it is a volumetric body, continue from its far face so
            the beam is attenuated exactly once instead of ping-ponging inside the slab. Planes have no
