@@ -134,6 +134,27 @@ PCORE_API int pcore_sdk_add_slider_joint(PCoreWorld *w, int body_a, int body_b, 
     return pcore_world_add_slider_joint(w, body_a, body_b, to_v3(anchor_a), to_v3(anchor_b), to_v3(axis_a), to_v3(axis_b), rest_offset);
 }
 
+PCORE_API int pcore_sdk_add_6dof_joint(PCoreWorld *w, int body_a, int body_b, PCoreVec3 anchor_a, PCoreVec3 anchor_b,
+                                       PCoreQuat frame_a, PCoreQuat frame_b)
+{
+    Quat fa = (Quat){frame_a.w, frame_a.x, frame_a.y, frame_a.z};
+    Quat fb = (Quat){frame_b.w, frame_b.x, frame_b.y, frame_b.z};
+    return pcore_world_add_6dof_joint(w, body_a, body_b, to_v3(anchor_a), to_v3(anchor_b), fa, fb);
+}
+PCORE_API void pcore_sdk_set_6dof_axis_limit(PCoreWorld *w, int joint_id, int axis, bool enable, double lower, double upper)
+{
+    pcore_world_set_6dof_axis_limit(w, joint_id, axis, enable, lower, upper);
+}
+PCORE_API void pcore_sdk_set_6dof_axis_soft(PCoreWorld *w, int joint_id, int axis, double frequency_hz, double damping_ratio)
+{
+    pcore_world_set_6dof_axis_soft(w, joint_id, axis, frequency_hz, damping_ratio);
+}
+PCORE_API void pcore_sdk_set_6dof_axis_drive(PCoreWorld *w, int joint_id, int axis, bool enable, double target_pos,
+                                             double target_vel, double stiffness, double damping, double max_impulse)
+{
+    pcore_world_set_6dof_axis_drive(w, joint_id, axis, enable, target_pos, target_vel, stiffness, damping, max_impulse);
+}
+
 PCORE_API void pcore_sdk_set_joint_softness(PCoreWorld *w, int joint_id, double freq_hz, double damping, bool tension_only)
 {
     pcore_world_set_joint_softness(w, joint_id, freq_hz, damping, tension_only);
@@ -142,6 +163,21 @@ PCORE_API void pcore_sdk_set_joint_softness(PCoreWorld *w, int joint_id, double 
 PCORE_API void pcore_sdk_set_joint_limit(PCoreWorld *w, int joint_id, bool enable, double lower_limit, double upper_limit)
 {
     pcore_world_set_joint_limit(w, joint_id, enable, lower_limit, upper_limit);
+}
+
+PCORE_API void pcore_sdk_set_ball_joint_limit(PCoreWorld *w, int joint_id, bool enable_cone, double cone_max_angle,
+                                               bool enable_twist, double twist_lower, double twist_upper,
+                                               PCoreVec3 ref_axis_a, PCoreVec3 ref_axis_b)
+{
+    pcore_world_set_ball_joint_limit(w, joint_id, enable_cone, cone_max_angle, enable_twist, twist_lower, twist_upper,
+                                     to_v3(ref_axis_a), to_v3(ref_axis_b));
+}
+
+PCORE_API void pcore_sdk_set_ball_joint_drive(PCoreWorld *w, int joint_id, bool enable, PCoreQuat target_rot,
+                                              double stiffness, double damping, double max_impulse)
+{
+    Quat q = (Quat){target_rot.w, target_rot.x, target_rot.y, target_rot.z};
+    pcore_world_set_ball_joint_drive(w, joint_id, enable, q, stiffness, damping, max_impulse);
 }
 
 PCORE_API void pcore_sdk_set_joint_collide_connected(PCoreWorld *w, int joint_id, bool enable)

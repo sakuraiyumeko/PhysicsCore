@@ -259,8 +259,34 @@ typedef enum
     PCORE_JOINT_BALL = 0,
     PCORE_JOINT_DISTANCE = 1,
     PCORE_JOINT_HINGE = 2,
-    PCORE_JOINT_SLIDER = 3
+    PCORE_JOINT_SLIDER = 3,
+    PCORE_JOINT_6DOF = 4
 } PCoreJointType;
+
+/* T2.4: configuration for a general 6-DOF joint. This lives in a parallel cold array on the world
+   (indexed 1:1 with joints[]), NOT inside PCoreJoint's union: stuffing ~280 bytes per joint into the
+   union would enlarge every ball / hinge / slider / distance joint and pollute the hot cache lines
+   the velocity solver walks every iteration.
+   Axis convention: 0..2 = A-frame X/Y/Z translation, 3..5 = A-frame X/Y/Z rotation. */
+#define PCORE_6DOF_AXES 6
+typedef struct
+{
+    Quat frame_a; /* joint frame in body A's local space */
+    Quat frame_b; /* joint frame in body B's local space */
+    double lower[PCORE_6DOF_AXES];
+    double upper[PCORE_6DOF_AXES];
+    double soft_freq[PCORE_6DOF_AXES];  /* Hz, 0 = rigid */
+    double soft_ratio[PCORE_6DOF_AXES]; /* damping ratio, dimensionless */
+    double tgt_pos[PCORE_6DOF_AXES];    /* m for 0..2, rad for 3..5 */
+    double tgt_vel[PCORE_6DOF_AXES];    /* m/s or rad/s */
+    double stiff[PCORE_6DOF_AXES];      /* N/m or N*m/rad */
+    double damp[PCORE_6DOF_AXES];       /* N*s/m or N*m*s/rad */
+    double max_imp[PCORE_6DOF_AXES];    /* impulse cap per step, 0 = unlimited */
+    double acc[PCORE_6DOF_AXES];        /* accumulated impulse per axis */
+    unsigned char locked_mask;          /* bit i: axis i is limited / locked */
+    unsigned char soft_mask;            /* bit i: axis i uses the soft spring */
+    unsigned char drive_mask;           /* bit i: axis i is driven */
+} PCoreJoint6DOFData;
 
 typedef struct
 {
@@ -297,6 +323,26 @@ typedef struct
         struct
         {
             double acc_j[3];
+            /* T2.1/T2.2: swing (cone) + twist limits about a reference axis pair.
+               Both default off, so the solver branch is never entered and existing scenes stay
+               bit-identical (zero-drift rule). */
+            Vec3 local_ref_a;  /* cone centre axis, also the twist axis (body A frame) */
+            Vec3 local_ref_b;  /* the same axis in body B's frame */
+            bool enable_cone;
+            bool enable_twist;
+            double cone_max_angle; /* rad, half-angle of the swing cone */
+            double twist_lower;    /* rad */
+            double twist_upper;    /* rad */
+            double acc_cone;       /* accumulated angular impulse on the swing push-back row */
+            double acc_twist;      /* accumulated angular impulse about the twist axis */
+            /* T2.3: target-orientation PD drive (scheme A). target_rot is B's orientation
+               expressed in A's frame, so the target follows A around. */
+            Quat target_rot;
+            double drive_stiffness;   /* N*m/rad */
+            double drive_damping;     /* N*m*s/rad */
+            double drive_max_impulse; /* N*m*s, per step clamp on the accumulated drive impulse */
+            bool enable_drive;
+            Vec3 acc_drive;           /* accumulated drive angular impulse, world space */
         } ball;
         struct
         {

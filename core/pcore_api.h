@@ -136,7 +136,31 @@ PCORE_API int  pcore_sdk_add_slider_joint(PCoreWorld* w, int body_a, int body_b,
 PCORE_API void pcore_sdk_set_joint_softness(PCoreWorld* w, int joint_id, double freq_hz, double damping, bool tension_only);
 PCORE_API void pcore_sdk_set_joint_limit(PCoreWorld* w, int joint_id, bool enable, double lower_limit, double upper_limit);
 PCORE_API void pcore_sdk_set_joint_collide_connected(PCoreWorld* w, int joint_id, bool enable);
+/* T2.4 -- general 6-DOF joint. Axis convention: 0..2 = A-frame X/Y/Z translation (metres),
+   3..5 = A-frame X/Y/Z rotation (radians). A locked axis is just limit [0,0]. */
+PCORE_API int  pcore_sdk_add_6dof_joint(PCoreWorld* w, int body_a, int body_b,
+                                        PCoreVec3 anchor_a, PCoreVec3 anchor_b,
+                                        PCoreQuat frame_a, PCoreQuat frame_b);
+PCORE_API void pcore_sdk_set_6dof_axis_limit(PCoreWorld* w, int joint_id, int axis, bool enable, double lower, double upper);
+PCORE_API void pcore_sdk_set_6dof_axis_soft(PCoreWorld* w, int joint_id, int axis, double frequency_hz, double damping_ratio);
+PCORE_API void pcore_sdk_set_6dof_axis_drive(PCoreWorld* w, int joint_id, int axis, bool enable,
+                                             double target_pos, double target_vel,
+                                             double stiffness, double damping, double max_impulse);
 PCORE_API void pcore_sdk_set_joint_motor(PCoreWorld* w, int joint_id, bool enable, double motor_speed, double max_motor_force);
+/* T2.1/T2.2 -- ball-socket swing (cone) and twist limits. The reference axis pair defines both the
+   centre of the swing cone and the twist axis. Both limits are opt-in: leaving them false keeps the
+   plain ball joint bit-identical. Angles are radians. */
+PCORE_API void pcore_sdk_set_ball_joint_limit(PCoreWorld* w, int joint_id,
+                                             bool enable_cone, double cone_max_angle,
+                                             bool enable_twist, double twist_lower, double twist_upper,
+                                             PCoreVec3 ref_axis_a, PCoreVec3 ref_axis_b);
+/* T2.3 -- target-orientation PD drive. target_rot is body B's orientation expressed in body A's
+   frame (so it follows A). max_impulse is an angular impulse cap in N*m*s; the equivalent torque cap
+   is max_impulse / dt. Velocity layer only: with frequency_hz > 0 the position solver keeps the
+   soft constraint and the drive never fights it. */
+PCORE_API void pcore_sdk_set_ball_joint_drive(PCoreWorld* w, int joint_id, bool enable,
+                                              PCoreQuat target_rot, double stiffness,
+                                              double damping, double max_impulse);
 
 // State query & atomic force/impulse
 PCORE_API void   pcore_sdk_apply_impulse(PCoreWorld* w, int body_id, PCoreVec3 impulse, PCoreVec3 world_offset);

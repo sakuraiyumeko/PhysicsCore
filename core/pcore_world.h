@@ -184,6 +184,9 @@ typedef struct PCoreWorld
     PCorePlane planes[PCORE_MAX_PLANES];
     int plane_count;
     PCoreJoint joints[PCORE_MAX_JOINTS];
+    /* T2.4: cold, parallel to joints[] (1:1 index, same slot lifecycle). Only joints of type
+       PCORE_JOINT_6DOF read it, so the hot joint array keeps its exact old size. */
+    PCoreJoint6DOFData joint6[PCORE_MAX_JOINTS];
     int joint_count;
     int free_joints[PCORE_MAX_JOINTS];
     int free_joint_count;
@@ -242,11 +245,24 @@ int pcore_world_add_ball_joint(PCoreWorld *w, int body_a, int body_b, Vec3 ancho
 int pcore_world_add_distance_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anchor_a, Vec3 anchor_b, double rest_length);
 int pcore_world_add_hinge_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anchor_a, Vec3 anchor_b, Vec3 axis_a, Vec3 axis_b);
 int pcore_world_add_slider_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anchor_a, Vec3 anchor_b, Vec3 axis_a, Vec3 axis_b, double rest_offset);
+int pcore_world_add_6dof_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anchor_a, Vec3 anchor_b, Quat frame_a, Quat frame_b);
+void pcore_world_set_6dof_axis_limit(PCoreWorld *w, int joint_id, int axis, bool enable, double lower, double upper);
+void pcore_world_set_6dof_axis_soft(PCoreWorld *w, int joint_id, int axis, double frequency_hz, double damping_ratio);
+void pcore_world_set_6dof_axis_drive(PCoreWorld *w, int joint_id, int axis, bool enable, double target_pos,
+                                     double target_vel, double stiffness, double damping, double max_impulse);
 bool pcore_world_remove_joint(PCoreWorld *w, int joint_id);
 void pcore_world_set_joint_softness(PCoreWorld *w, int joint_id, double frequency_hz, double damping, bool tension_only);
 void pcore_world_set_joint_limit(PCoreWorld *w, int joint_id, bool enable, double lower_limit, double upper_limit);
 void pcore_world_set_joint_collide_connected(PCoreWorld *w, int joint_id, bool enable);
 void pcore_world_set_joint_motor(PCoreWorld *w, int joint_id, bool enable, double motor_speed, double max_motor_force);
+/* T2.1/T2.2: ball-socket swing (cone) + twist limits about a reference axis pair per body. */
+void pcore_world_set_ball_joint_limit(PCoreWorld *w, int joint_id, bool enable_cone, double cone_max_angle,
+                                      bool enable_twist, double twist_lower, double twist_upper,
+                                      Vec3 ref_axis_a, Vec3 ref_axis_b);
+/* T2.3: target-orientation PD drive. target_rot is B's orientation in A's frame; max_impulse is an
+   angular impulse cap in N*m*s (the equivalent torque cap is max_impulse/dt). */
+void pcore_world_set_ball_joint_drive(PCoreWorld *w, int joint_id, bool enable, Quat target_rot, double stiffness,
+                                      double damping, double max_impulse);
 void pcore_world_set_mass(PCoreWorld *w, int body_id, double mass);
 /* Batch TA per-body policy overrides. Defaults: allow_sleep = true, gravity_scale = 1.0,
    damping sentinels = -1.0 (use the material path). */

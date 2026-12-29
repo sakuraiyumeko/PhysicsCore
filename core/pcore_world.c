@@ -13,6 +13,9 @@
 #include "pcore_shape.h"
 #include "pcore_surface.h"
 
+static void joint_wake_dynamic_sides(PCoreWorld *w, int body_a, int body_b);
+
+
 
 /* The clock always goes through the platform layer (pcore_platform.h): QPC / CLOCK_MONOTONIC /
    timespec_get by default, and pcore_sdk_set_clock can inject one. Only this forwarder is kept
@@ -1453,6 +1456,88 @@ int pcore_world_add_ball_joint(PCoreWorld *w, int body_a, int body_b, Vec3 ancho
     j->local_anchor_b = anchor_b;
     return id;
 }
+int pcore_world_add_6dof_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anchor_a, Vec3 anchor_b, Quat frame_a,
+                              Quat frame_b)
+{
+    if (!validate_joint_bodies(w, body_a, body_b))
+        return PCORE_INVALID_INDEX;
+    int id = alloc_joint_slot(w);
+    if (id < 0)
+        return PCORE_INVALID_INDEX;
+    PCoreJoint *j = &w->joints[id];
+    memset(j, 0, sizeof(PCoreJoint));
+    j->active = true;
+    j->type = PCORE_JOINT_6DOF;
+    j->body_a = body_a;
+    j->body_b = body_b;
+    j->local_anchor_a = anchor_a;
+    j->local_anchor_b = anchor_b;
+    PCoreJoint6DOFData *d = &w->joint6[id];
+    memset(d, 0, sizeof(*d));
+    d->frame_a = frame_a;
+    d->frame_b = frame_b;
+    return id;
+}
+static PCoreJoint6DOFData *joint6_of(PCoreWorld *w, int joint_id)
+{
+    if (!w || joint_id < 0 || joint_id >= w->joint_count || !w->joints[joint_id].active)
+        return NULL;
+    if (w->joints[joint_id].type != PCORE_JOINT_6DOF)
+        return NULL;
+    return &w->joint6[joint_id];
+}
+void pcore_world_set_6dof_axis_limit(PCoreWorld *w, int joint_id, int axis, bool enable, double lower, double upper)
+{
+    PCoreJoint6DOFData *d = joint6_of(w, joint_id);
+    if (!d || axis < 0 || axis >= PCORE_6DOF_AXES)
+        return;
+    if (lower > upper)
+    {
+        double t = lower;
+        lower = upper;
+        upper = t;
+    }
+    d->lower[axis] = lower;
+    d->upper[axis] = upper;
+    if (enable)
+        d->locked_mask = (unsigned char)(d->locked_mask | (1u << axis));
+    else
+        d->locked_mask = (unsigned char)(d->locked_mask & ~(1u << axis));
+    d->acc[axis] = 0.0;
+    joint_wake_dynamic_sides(w, w->joints[joint_id].body_a, w->joints[joint_id].body_b);
+}
+void pcore_world_set_6dof_axis_soft(PCoreWorld *w, int joint_id, int axis, double frequency_hz, double damping_ratio)
+{
+    PCoreJoint6DOFData *d = joint6_of(w, joint_id);
+    if (!d || axis < 0 || axis >= PCORE_6DOF_AXES)
+        return;
+    d->soft_freq[axis] = (frequency_hz > 0.0) ? frequency_hz : 0.0;
+    d->soft_ratio[axis] = (damping_ratio > 0.0) ? damping_ratio : 0.0;
+    if (d->soft_freq[axis] > 0.0)
+        d->soft_mask = (unsigned char)(d->soft_mask | (1u << axis));
+    else
+        d->soft_mask = (unsigned char)(d->soft_mask & ~(1u << axis));
+    d->acc[axis] = 0.0;
+    joint_wake_dynamic_sides(w, w->joints[joint_id].body_a, w->joints[joint_id].body_b);
+}
+void pcore_world_set_6dof_axis_drive(PCoreWorld *w, int joint_id, int axis, bool enable, double target_pos,
+                                     double target_vel, double stiffness, double damping, double max_impulse)
+{
+    PCoreJoint6DOFData *d = joint6_of(w, joint_id);
+    if (!d || axis < 0 || axis >= PCORE_6DOF_AXES)
+        return;
+    d->tgt_pos[axis] = target_pos;
+    d->tgt_vel[axis] = target_vel;
+    d->stiff[axis] = (stiffness > 0.0) ? stiffness : 0.0;
+    d->damp[axis] = (damping > 0.0) ? damping : 0.0;
+    d->max_imp[axis] = (max_impulse > 0.0) ? max_impulse : 0.0;
+    if (enable)
+        d->drive_mask = (unsigned char)(d->drive_mask | (1u << axis));
+    else
+        d->drive_mask = (unsigned char)(d->drive_mask & ~(1u << axis));
+    d->acc[axis] = 0.0;
+    joint_wake_dynamic_sides(w, w->joints[joint_id].body_a, w->joints[joint_id].body_b);
+}
 int pcore_world_add_distance_joint(PCoreWorld *w, int body_a, int body_b, Vec3 anchor_a, Vec3 anchor_b, double rest_length)
 {
     if (!validate_joint_bodies(w, body_a, body_b))
@@ -1655,6 +1740,67 @@ void pcore_world_set_joint_motor(PCoreWorld *w, int joint_id, bool enable, doubl
     j->enable_motor = enable;
     j->motor_speed = motor_speed;
     j->max_motor_force = max_motor_force;
+    joint_wake_dynamic_sides(w, j->body_a, j->body_b);
+}
+void pcore_world_set_ball_joint_limit(PCoreWorld *w, int joint_id, bool enable_cone, double cone_max_angle,
+                                      bool enable_twist, double twist_lower, double twist_upper,
+                                      Vec3 ref_axis_a, Vec3 ref_axis_b)
+{
+    if (!w || joint_id < 0 || joint_id >= w->joint_count || !w->joints[joint_id].active)
+        return;
+    PCoreJoint *j = &w->joints[joint_id];
+    if (j->type != PCORE_JOINT_BALL)
+        return;
+    double la = v3_len(ref_axis_a);
+    double lb = v3_len(ref_axis_b);
+    if (la <= PCORE_JOINT_AXIS_EPS || lb <= PCORE_JOINT_AXIS_EPS)
+        return; /* a zero reference axis would make the cone undefined */
+    if (cone_max_angle < 0.0)
+        cone_max_angle = 0.0;
+    if (cone_max_angle > PCORE_PI)
+        cone_max_angle = PCORE_PI;
+    if (twist_lower > twist_upper)
+    {
+        double t = twist_lower;
+        twist_lower = twist_upper;
+        twist_upper = t;
+    }
+    j->data.ball.local_ref_a = v3_scale(ref_axis_a, 1.0 / la);
+    j->data.ball.local_ref_b = v3_scale(ref_axis_b, 1.0 / lb);
+    j->data.ball.enable_cone = enable_cone;
+    j->data.ball.enable_twist = enable_twist;
+    j->data.ball.cone_max_angle = cone_max_angle;
+    j->data.ball.twist_lower = twist_lower;
+    j->data.ball.twist_upper = twist_upper;
+    j->data.ball.acc_cone = 0.0;
+    j->data.ball.acc_twist = 0.0;
+    /* Reuse the generic limit flag so the position solver stops early-returning for this joint. */
+    j->enable_limit = (enable_cone || enable_twist);
+    joint_wake_dynamic_sides(w, j->body_a, j->body_b);
+}
+void pcore_world_set_ball_joint_drive(PCoreWorld *w, int joint_id, bool enable, Quat target_rot, double stiffness,
+                                      double damping, double max_impulse)
+{
+    if (!w || joint_id < 0 || joint_id >= w->joint_count || !w->joints[joint_id].active)
+        return;
+    PCoreJoint *j = &w->joints[joint_id];
+    if (j->type != PCORE_JOINT_BALL)
+        return;
+    if (enable != j->data.ball.enable_drive)
+    {
+        j->data.ball.acc_drive = (Vec3){0, 0, 0};
+    }
+    double n = sqrt(target_rot.w * target_rot.w + target_rot.x * target_rot.x + target_rot.y * target_rot.y +
+                    target_rot.z * target_rot.z);
+    if (n <= PCORE_MATH_EPS)
+        target_rot = (Quat){1.0, 0.0, 0.0, 0.0};
+    else
+        target_rot = (Quat){target_rot.w / n, target_rot.x / n, target_rot.y / n, target_rot.z / n};
+    j->data.ball.enable_drive = enable;
+    j->data.ball.target_rot = target_rot;
+    j->data.ball.drive_stiffness = (stiffness > 0.0) ? stiffness : 0.0;
+    j->data.ball.drive_damping = (damping > 0.0) ? damping : 0.0;
+    j->data.ball.drive_max_impulse = (max_impulse > 0.0) ? max_impulse : 0.0;
     joint_wake_dynamic_sides(w, j->body_a, j->body_b);
 }
 void pcore_world_set_mass(PCoreWorld *w, int body_id, double mass)
@@ -2256,7 +2402,7 @@ static void step_solve_velocity(PCoreWorld *w, double dt, int solver_iterations,
             int root = w->islands.joint_root[j];
             if (root >= 0 && w->islands.converged[root])
                 continue; /* converged island, joints stay put too */
-            double d = pcore_joint_solve_velocity(w->bodies, &w->joints[j], dt);
+            double d = pcore_joint_solve_velocity(w->bodies, &w->joints[j], dt, &w->joint6[j]);
             if (root >= 0 && d > w->islands.max_delta[root])
                 w->islands.max_delta[root] = d;
         }

@@ -182,6 +182,325 @@ static double solve_ball_3d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
     return max_d;
 }
 
+/* ---- T2.1/T2.2/T2.3: ball-socket cone + twist limits and target-orientation drive --------------
+   Everything below is reached only through the enable_cone / enable_twist / enable_drive switches,
+   which the SDK setters leave at false. A plain ball joint therefore runs exactly the code path it
+   ran before (zero-drift rule). */
+
+/* Axis carried by each body, world space. body_b may be -1 (single-ended joint against the world). */
+static Vec3 ball_ref_axis_world(const PCoreBody *b, const Vec3 ax[AX_DIM], Vec3 local_ref)
+{
+    Vec3 v = b ? dir_local_to_world(ax, local_ref) : local_ref;
+    double n = v3_len(v);
+    if (n <= PCORE_JOINT_AXIS_EPS)
+        return (Vec3){0.0, 1.0, 0.0};
+    return v3_scale(v, 1.0 / n);
+}
+
+/* Signed twist of B about A's reference axis, relative to A, in (-pi, pi].
+   Swing-twist decomposition of the relative quaternion: the twist is the component of the relative
+   rotation axis along the reference axis. */
+static double compute_ball_twist(const PCoreBody *a, const PCoreBody *b, const Vec3 ax_a[AX_DIM],
+                                 const Vec3 ax_b[AX_DIM], const PCoreJoint *j)
+{
+    Vec3 n = ball_ref_axis_world(a, ax_a, j->data.ball.local_ref_a);
+    (void)ax_b;
+    if (!b)
+        return 0.0;
+    Quat qa = a->rot;
+    Quat qb = b->rot;
+    double rw = qa.w * qb.w + qa.x * qb.x + qa.y * qb.y + qa.z * qb.z;
+    double rx = qa.w * qb.x - qb.w * qa.x - (qa.y * qb.z - qa.z * qb.y);
+    double ry = qa.w * qb.y - qb.w * qa.y - (qa.z * qb.x - qa.x * qb.z);
+    double rz = qa.w * qb.z - qb.w * qa.z - (qa.x * qb.y - qa.y * qb.x);
+    double along = rx * n.x + ry * n.y + rz * n.z;
+    return 2.0 * atan2(along, rw);
+}
+
+/* Rotation vector (world) that takes orientation q_from onto q_to. */
+static Vec3 quat_rotation_error(Quat q_from, Quat q_to)
+{
+    double w = q_to.w * q_from.w + q_to.x * q_from.x + q_to.y * q_from.y + q_to.z * q_from.z;
+    double x = -q_to.w * q_from.x + q_to.x * q_from.w - (q_to.y * q_from.z - q_to.z * q_from.y);
+    double y = -q_to.w * q_from.y + q_to.y * q_from.w - (q_to.z * q_from.x - q_to.x * q_from.z);
+    double z = -q_to.w * q_from.z + q_to.z * q_from.w - (q_to.x * q_from.y - q_to.y * q_from.x);
+    if (w < 0.0)
+    {
+        w = -w;
+        x = -x;
+        y = -y;
+        z = -z;
+    }
+    double vn = sqrt(x * x + y * y + z * z);
+    if (vn <= PCORE_MATH_EPS)
+        return (Vec3){0, 0, 0};
+    double ang = 2.0 * atan2(vn, w);
+    return (Vec3){x * ang / vn, y * ang / vn, z * ang / vn};
+}
+
+/* T2.4: one axis of a general 6-DOF joint.
+   linear: a linear row along the axis; angular: a rotational row about it. Both support
+   lock/limit ([0,0] is just a limit), a soft spring (frequency + damping ratio turned into
+   k / c from the effective mass so the units stay physical), and a position/velocity drive with
+   an impulse cap. */
+static double solve_6dof_axis(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn, const Vec3 ax_a[AX_DIM],
+                              const Vec3 ax_b[AX_DIM], Vec3 r_a, Vec3 r_b, Vec3 diff, Vec3 dir, bool angular,
+                              int axis, double dt, PCoreJoint6DOFData *d)
+{
+    double vrel;
+    double inv_m;
+    if (angular)
+    {
+        Vec3 wa = a_dyn ? pcore_single_ang_vel(a, ax_a) : (Vec3){0, 0, 0};
+        Vec3 wb = b_dyn ? pcore_single_ang_vel(b, ax_b) : (Vec3){0, 0, 0};
+        vrel = v3_dot(v3_sub(wb, wa), dir);
+        inv_m = (a_dyn ? angular_inv_inertia_along_dir(a, ax_a, dir) : 0.0) +
+                (b_dyn ? angular_inv_inertia_along_dir(b, ax_b, dir) : 0.0);
+    }
+    else
+    {
+        eval_joint_vel_and_inv_mass(a, b, ax_a, ax_b, r_a, r_b, dir, &vrel, &inv_m);
+    }
+    if (inv_m <= PCORE_JOINT_INV_MASS_EPS)
+        return 0.0;
+
+    /* Signed coordinate and its error against the joint frame. */
+    double coord;
+    if (angular)
+    {
+        Quat qa_w = pcore_quat_mul(a->rot, d->frame_a);
+        Quat qb_w = pcore_quat_mul(b ? b->rot : (Quat){1.0, 0.0, 0.0, 0.0}, d->frame_b);
+        Vec3 rv = quat_rotation_error(qa_w, qb_w);
+        coord = v3_dot(rv, dir);
+    }
+    else
+    {
+        coord = v3_dot(diff, dir);
+    }
+
+    unsigned char bit = (unsigned char)(1u << axis);
+    double j = 0.0;
+    if (d->drive_mask & bit)
+    {
+        double k = d->stiff[axis];
+        double c = d->damp[axis];
+        double cap = d->max_imp[axis];
+        double want = ((coord - d->tgt_pos[axis]) * k + (vrel - d->tgt_vel[axis]) * c) * dt;
+        want = -want;
+        double acc = d->acc[axis] + want;
+        if (cap > 0.0)
+        {
+            if (acc > cap)
+                acc = cap;
+            if (acc < -cap)
+                acc = -cap;
+        }
+        j = acc - d->acc[axis];
+        d->acc[axis] = acc;
+    }
+    else if (d->soft_mask & bit)
+    {
+        /* omega = 2*pi*f ; k = omega^2/inv_m ; c = 2*zeta*omega/inv_m  (physical spring in impulse form) */
+        double omega = 2.0 * PCORE_PI * d->soft_freq[axis];
+        double zeta = d->soft_ratio[axis];
+        double k = omega * omega / inv_m;
+        double c = 2.0 * zeta * omega / inv_m;
+        double acc = d->acc[axis] + (-(coord * k + vrel * c)) * dt;
+        j = acc - d->acc[axis];
+        d->acc[axis] = acc;
+    }
+    else if (d->locked_mask & bit)
+    {
+        double lo = d->lower[axis];
+        double hi = d->upper[axis];
+        if (coord <= lo)
+        {
+            double exceed = (lo - coord) - PCORE_JOINT_LIMIT_SLOP;
+            double bias = (exceed > 0.0) ? (PCORE_JOINT_LIMIT_BETA * exceed / dt) : 0.0;
+            double d_imp = (bias - vrel) / inv_m;
+            double old = d->acc[axis];
+            double nw = (old + d_imp > 0.0) ? (old + d_imp) : 0.0;
+            d->acc[axis] = nw;
+            j = nw - old;
+        }
+        else if (coord >= hi)
+        {
+            double exceed = (coord - hi) - PCORE_JOINT_LIMIT_SLOP;
+            double bias = (exceed > 0.0) ? (PCORE_JOINT_LIMIT_BETA * exceed / dt) : 0.0;
+            double d_imp = (-bias - vrel) / inv_m;
+            double old = d->acc[axis];
+            double nw = (old + d_imp < 0.0) ? (old + d_imp) : 0.0;
+            d->acc[axis] = nw;
+            j = nw - old;
+        }
+        else
+        {
+            d->acc[axis] = 0.0;
+            return 0.0;
+        }
+    }
+    else
+    {
+        d->acc[axis] = 0.0;
+        return 0.0;
+    }
+
+    if (angular)
+        apply_angular_impulse(a, b, a_dyn, b_dyn, v3_scale(dir, j));
+    else
+        apply_joint_impulse(a, b, a_dyn, b_dyn, r_a, r_b, v3_scale(dir, j));
+    return fabs(j);
+}
+
+static double solve_6dof(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn, const Vec3 ax_a[AX_DIM],
+                         const Vec3 ax_b[AX_DIM], Vec3 r_a, Vec3 r_b, Vec3 diff, PCoreJoint *j,
+                         PCoreJoint6DOFData *d, double dt)
+{
+    (void)j;
+    double md = 0.0;
+    Vec3 basis[3] = {{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}};
+    for (int k = 0; k < 3; ++k)
+    {
+        Vec3 dl = dir_local_to_world(ax_a, basis[k]);
+        double v = solve_6dof_axis(a, b, a_dyn, b_dyn, ax_a, ax_b, r_a, r_b, diff, dl, false, k, dt, d);
+        if (v > md)
+            md = v;
+    }
+    for (int k = 0; k < 3; ++k)
+    {
+        Vec3 dl = dir_local_to_world(ax_a, basis[k]);
+        double v = solve_6dof_axis(a, b, a_dyn, b_dyn, ax_a, ax_b, r_a, r_b, diff, dl, true, 3 + k, dt, d);
+        if (v > md)
+            md = v;
+    }
+    return md;
+}
+
+
+/* Swing (cone) limit: one angular row along the direction that carries B's axis back towards A's. */
+static double solve_ball_cone(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn, const Vec3 ax_a[AX_DIM],
+                              const Vec3 ax_b[AX_DIM], PCoreJoint *j, Vec3 ra, Vec3 rb, double theta, double dt)
+{
+    /* Rotating about u = rb x ra moves rb towards ra, i.e. it closes the cone. */
+    Vec3 u = v3_cross(rb, ra);
+    double ul = v3_len(u);
+    if (ul <= PCORE_JOINT_AXIS_EPS)
+    {
+        j->data.ball.acc_cone = 0.0;
+        return 0.0;
+    }
+    u = v3_scale(u, 1.0 / ul);
+    /* Inactive while strictly inside the cone (leaves the free swing untouched). */
+    if (theta < j->data.ball.cone_max_angle - PCORE_JOINT_LIMIT_SLOP)
+    {
+        j->data.ball.acc_cone = 0.0;
+        return 0.0;
+    }
+    double inv_i = (a_dyn ? angular_inv_inertia_along_dir(a, ax_a, u) : 0.0) +
+                   (b_dyn ? angular_inv_inertia_along_dir(b, ax_b, u) : 0.0);
+    if (inv_i <= PCORE_JOINT_INV_MASS_EPS)
+        return 0.0;
+    Vec3 wa = a_dyn ? pcore_single_ang_vel(a, ax_a) : (Vec3){0, 0, 0};
+    Vec3 wb = b_dyn ? pcore_single_ang_vel(b, ax_b) : (Vec3){0, 0, 0};
+    double exceed = (theta - j->data.ball.cone_max_angle) - PCORE_JOINT_LIMIT_SLOP;
+    double bias = (exceed > 0.0) ? (PCORE_JOINT_LIMIT_BETA * exceed / dt) : 0.0;
+    double rel_w = v3_dot(v3_sub(wb, wa), u);
+    double d_imp = (bias - rel_w) / inv_i;
+    double old_imp = j->data.ball.acc_cone;
+    double new_imp = (old_imp + d_imp > 0.0) ? (old_imp + d_imp) : 0.0; /* one-way: push only */
+    j->data.ball.acc_cone = new_imp;
+    apply_angular_impulse(a, b, a_dyn, b_dyn, v3_scale(u, new_imp - old_imp));
+    return fabs(new_imp - old_imp);
+}
+
+/* Twist limit: same one-way biased row as the hinge angular limit, about the reference axis. */
+static double solve_ball_twist(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn, const Vec3 ax_a[AX_DIM],
+                               const Vec3 ax_b[AX_DIM], PCoreJoint *j, double dt)
+{
+    Vec3 n = ball_ref_axis_world(a, ax_a, j->data.ball.local_ref_a);
+    double inv_i = (a_dyn ? angular_inv_inertia_along_dir(a, ax_a, n) : 0.0) +
+                   (b_dyn ? angular_inv_inertia_along_dir(b, ax_b, n) : 0.0);
+    if (inv_i <= PCORE_JOINT_INV_MASS_EPS)
+        return 0.0;
+    /* Swing-twist decomposition is only meaningful while the relative rotation stays in the
+       near hemisphere: as q.w -> 0 the twist angle flips between +pi and -pi, and feeding that jump
+       into the Baumgarte bias pumps energy straight into the body (a tumbling ragdoll hits this).
+       Past the guard the swing row still owns the geometry, so nothing is left unconstrained. */
+    {
+        double w = a->rot.w * b->rot.w + a->rot.x * b->rot.x + a->rot.y * b->rot.y + a->rot.z * b->rot.z;
+        if (w < PCORE_BALL_TWIST_MIN_W)
+        {
+            j->data.ball.acc_twist = 0.0;
+            return 0.0;
+        }
+    }
+    double angle = compute_ball_twist(a, b, ax_a, ax_b, j);
+    Vec3 wa = a_dyn ? pcore_single_ang_vel(a, ax_a) : (Vec3){0, 0, 0};
+    Vec3 wb = b_dyn ? pcore_single_ang_vel(b, ax_b) : (Vec3){0, 0, 0};
+    double rel_w = v3_dot(v3_sub(wb, wa), n);
+    double old_imp = j->data.ball.acc_twist;
+    double new_imp;
+    if (angle <= j->data.ball.twist_lower)
+    {
+        /* Bias only past the slop, but the row always kills outward velocity once the limit is
+           reached -- an early return here would let the body keep spinning inside [limit, limit+slop]
+           and produce a constant drift. The hinge limit does the same. */
+        double exceed = (j->data.ball.twist_lower - angle) - PCORE_JOINT_LIMIT_SLOP;
+        double bias = (exceed > 0.0) ? (PCORE_JOINT_LIMIT_BETA * exceed / dt) : 0.0;
+        if (bias > PCORE_BALL_TWIST_MAX_BIAS)
+            bias = PCORE_BALL_TWIST_MAX_BIAS;
+        double d_imp = (bias - rel_w) / inv_i;
+        new_imp = (old_imp + d_imp > 0.0) ? (old_imp + d_imp) : 0.0;
+    }
+    else if (angle >= j->data.ball.twist_upper)
+    {
+        double exceed = (angle - j->data.ball.twist_upper) - PCORE_JOINT_LIMIT_SLOP;
+        double bias = (exceed > 0.0) ? (PCORE_JOINT_LIMIT_BETA * exceed / dt) : 0.0;
+        if (bias > PCORE_BALL_TWIST_MAX_BIAS)
+            bias = PCORE_BALL_TWIST_MAX_BIAS;
+        double d_imp = (-bias - rel_w) / inv_i;
+        new_imp = (old_imp + d_imp < 0.0) ? (old_imp + d_imp) : 0.0;
+    }
+    else
+    {
+        j->data.ball.acc_twist = 0.0;
+        return 0.0;
+    }
+    j->data.ball.acc_twist = new_imp;
+    apply_angular_impulse(a, b, a_dyn, b_dyn, v3_scale(n, new_imp - old_imp));
+    return fabs(new_imp - old_imp);
+}
+
+/* T2.3: PD drive towards target_rot (B's orientation in A's frame). Velocity layer only, so a soft
+   joint (frequency_hz > 0) keeps its own position correction and the two never fight. */
+static double solve_ball_drive(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn, const Vec3 ax_a[AX_DIM],
+                               const Vec3 ax_b[AX_DIM], PCoreJoint *j, double dt)
+{
+    if (!b || !b_dyn)
+        return 0.0;
+    if (j->data.ball.drive_stiffness <= 0.0 && j->data.ball.drive_damping <= 0.0)
+        return 0.0;
+    Quat q_target = pcore_quat_mul(a->rot, j->data.ball.target_rot);
+    Vec3 err = quat_rotation_error(b->rot, q_target);
+    Vec3 wa = a_dyn ? pcore_single_ang_vel(a, ax_a) : (Vec3){0, 0, 0};
+    Vec3 wb = pcore_single_ang_vel(b, ax_b);
+    Vec3 w_rel = v3_sub(wb, wa);
+    Vec3 torque = v3_sub(v3_scale(err, j->data.ball.drive_stiffness), v3_scale(w_rel, j->data.ball.drive_damping));
+    Vec3 want = v3_scale(torque, dt);
+    Vec3 acc = v3_add(j->data.ball.acc_drive, want);
+    double cap = j->data.ball.drive_max_impulse;
+    if (cap > 0.0)
+    {
+        double n = v3_len(acc);
+        if (n > cap)
+            acc = v3_scale(acc, cap / n);
+    }
+    Vec3 delta = v3_sub(acc, j->data.ball.acc_drive);
+    j->data.ball.acc_drive = acc;
+    apply_angular_impulse(a, b, a_dyn, b_dyn, delta);
+    return v3_len(delta);
+}
+
 static double solve_hinge_5d(PCoreBody *a, PCoreBody *b, bool a_dyn, bool b_dyn,
                            const Vec3 ax_a[AX_DIM], const Vec3 ax_b[AX_DIM],
                            Vec3 r_a, Vec3 r_b, Vec3 diff,
@@ -488,6 +807,10 @@ void pcore_joint_warm_start(PCoreBody *bodies, PCoreJoint *j, double dt)
         }
         break;
     }
+    case PCORE_JOINT_6DOF:
+        /* No warm start: the per-axis impulses live in the world's cold array, which this function
+           does not receive. Cold-starting a 6DOF joint only costs a few extra iterations. */
+        break;
     case PCORE_JOINT_BALL:
     {
         Vec3 basis[3] = {{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}};
@@ -540,7 +863,7 @@ void pcore_joint_warm_start(PCoreBody *bodies, PCoreJoint *j, double dt)
     }
 }
 
-double pcore_joint_solve_velocity(PCoreBody *bodies, PCoreJoint *j, double dt)
+double pcore_joint_solve_velocity(PCoreBody *bodies, PCoreJoint *j, double dt, PCoreJoint6DOFData *cold)
 {
     if (!j || !j->active || dt <= PCORE_JOINT_MIN_DT)
         return 0.0;
@@ -567,12 +890,45 @@ double pcore_joint_solve_velocity(PCoreBody *bodies, PCoreJoint *j, double dt)
     case PCORE_JOINT_DISTANCE:
         return solve_distance_1d(a, b, a_dyn, b_dyn, ax_a, ax_b, r_a, r_b, world_a, world_b, j, dt);
     case PCORE_JOINT_BALL:
-        return solve_ball_3d(a, b, a_dyn, b_dyn, ax_a, ax_b, r_a, r_b, diff, j->frequency_hz, j->damping,
-                             j->data.ball.acc_j, dt);
+    {
+        double md = solve_ball_3d(a, b, a_dyn, b_dyn, ax_a, ax_b, r_a, r_b, diff, j->frequency_hz, j->damping,
+                                  j->data.ball.acc_j, dt);
+        if (j->data.ball.enable_cone || j->data.ball.enable_twist)
+        {
+            Vec3 ra = ball_ref_axis_world(a, ax_a, j->data.ball.local_ref_a);
+            Vec3 rb = ball_ref_axis_world(b, ax_b, j->data.ball.local_ref_b);
+            double c = v3_dot(ra, rb);
+            c = (c > 1.0) ? 1.0 : ((c < -1.0) ? -1.0 : c);
+            double theta = acos(c);
+            if (j->data.ball.enable_cone)
+            {
+                double d = solve_ball_cone(a, b, a_dyn, b_dyn, ax_a, ax_b, j, ra, rb, theta, dt);
+                if (d > md)
+                    md = d;
+            }
+            if (j->data.ball.enable_twist)
+            {
+                double d = solve_ball_twist(a, b, a_dyn, b_dyn, ax_a, ax_b, j, dt);
+                if (d > md)
+                    md = d;
+            }
+        }
+        if (j->data.ball.enable_drive)
+        {
+            double d = solve_ball_drive(a, b, a_dyn, b_dyn, ax_a, ax_b, j, dt);
+            if (d > md)
+                md = d;
+        }
+        return md;
+    }
     case PCORE_JOINT_HINGE:
         return solve_hinge_5d(a, b, a_dyn, b_dyn, ax_a, ax_b, r_a, r_b, diff, j, dt);
     case PCORE_JOINT_SLIDER:
         return solve_slider_5d(a, b, a_dyn, b_dyn, ax_a, ax_b, r_a, r_b, diff, j, dt);
+    case PCORE_JOINT_6DOF:
+        if (!cold)
+            return 0.0;
+        return solve_6dof(a, b, a_dyn, b_dyn, ax_a, ax_b, r_a, r_b, diff, j, cold, dt);
     }
     return 0.0;
 }
@@ -689,6 +1045,61 @@ void pcore_joint_solve_position(PCoreBody *bodies, const PCoreJoint *j)
         else
         {
             quat_integrate_small_angle(&b->rot, v3_scale(axis_err, -PCORE_JOINT_POS_BETA));
+        }
+    }
+    else if (j->type == PCORE_JOINT_BALL && b)
+    {
+        /* T2.1/T2.2 position correction: rotate the pair back inside the cone / twist band.
+           Only runs when a limit is enabled, so a plain ball joint is untouched. */
+        if (j->data.ball.enable_cone)
+        {
+            Vec3 ra = ball_ref_axis_world(a, ax_a, j->data.ball.local_ref_a);
+            Vec3 rb = ball_ref_axis_world(b, ax_b, j->data.ball.local_ref_b);
+            double c = v3_dot(ra, rb);
+            c = (c > 1.0) ? 1.0 : ((c < -1.0) ? -1.0 : c);
+            double theta = acos(c);
+            if (theta > j->data.ball.cone_max_angle + 1e-5)
+            {
+                Vec3 u = v3_cross(rb, ra);
+                double ul = v3_len(u);
+                if (ul > PCORE_JOINT_AXIS_EPS)
+                {
+                    u = v3_scale(u, (theta - j->data.ball.cone_max_angle) * PCORE_JOINT_POS_BETA / ul);
+                    if (a_dyn && b_dyn)
+                    {
+                        double tm = a->mass + b->mass;
+                        quat_integrate_small_angle(&a->rot, v3_scale(u, -b->mass / tm));
+                        quat_integrate_small_angle(&b->rot, v3_scale(u, a->mass / tm));
+                    }
+                    else if (b_dyn)
+                        quat_integrate_small_angle(&b->rot, u);
+                    else if (a_dyn)
+                        quat_integrate_small_angle(&a->rot, v3_scale(u, -1.0));
+                }
+            }
+        }
+        if (j->data.ball.enable_twist)
+        {
+            Vec3 n = ball_ref_axis_world(a, ax_a, j->data.ball.local_ref_a);
+            double ang = compute_ball_twist(a, b, ax_a, ax_b, j);
+            Vec3 corr = (Vec3){0, 0, 0};
+            if (ang > j->data.ball.twist_upper + 1e-5)
+                corr = v3_scale(n, -(ang - j->data.ball.twist_upper) * PCORE_JOINT_POS_BETA);
+            else if (ang < j->data.ball.twist_lower - 1e-5)
+                corr = v3_scale(n, (j->data.ball.twist_lower - ang) * PCORE_JOINT_POS_BETA);
+            if (v3_len(corr) > 0.0)
+            {
+                if (a_dyn && b_dyn)
+                {
+                    double tm = a->mass + b->mass;
+                    quat_integrate_small_angle(&a->rot, v3_scale(corr, -b->mass / tm));
+                    quat_integrate_small_angle(&b->rot, v3_scale(corr, a->mass / tm));
+                }
+                else if (b_dyn)
+                    quat_integrate_small_angle(&b->rot, corr);
+                else if (a_dyn)
+                    quat_integrate_small_angle(&a->rot, v3_scale(corr, -1.0));
+            }
         }
     }
     else if (j->type == PCORE_JOINT_SLIDER && b)

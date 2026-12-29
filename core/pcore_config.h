@@ -221,6 +221,15 @@
    The dead zone swallows numerical jitter; factor < 1 keeps the limit from behaving like a wall. */
 #define PCORE_JOINT_LIMIT_SLOP 0.002   /* limit dead zone: linear m / angular rad */
 #define PCORE_JOINT_LIMIT_BETA 0.2     /* limit push-back ratio (dimensionless, < 1) */
+/* Minimum |cos(half relative angle)| for the ball twist limit to engage. Below it the swing-twist
+   decomposition is ill-conditioned (the twist flips sign), so the row stands down and the swing row
+   keeps the joint bounded. 0.2 corresponds to a relative rotation of about 157 deg. */
+#define PCORE_BALL_TWIST_MIN_W 0.2
+/* Ceiling on the ball twist limit's Baumgarte bias, rad/s. A tumbling pair can present a large
+   apparent twist error for one frame; without a ceiling that turns into a huge impulse. 20 rad/s is
+   above any physically plausible joint speed in this engine and below the range where the
+   velocity solver starts pumping energy. */
+#define PCORE_BALL_TWIST_MAX_BIAS 20.0
 #define PCORE_MESH_TRI_PAD 0.01 /* mesh AABB / triangle AABB outward margin m */
 #define PCORE_BVH_LEAF_SIZE 4      /* max triangles per leaf */
 #define PCORE_BVH_MAX_DEPTH 32     /* build-depth cap; keeps pathological input from degenerating into a linked list */
